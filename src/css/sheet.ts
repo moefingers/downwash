@@ -296,9 +296,20 @@ export interface ModuleRules extends NotRead {
   attributes?: Map<string, string[]>;
   /** The rules whose selector names no class, in the sheet's order, a nested one as its own selector. readModule and readStylesheet fill it. */
   elementRules?: ElementRule[];
-  /** Where the sheet's own rules start in its order, after every sheet it imports. readModule and readStylesheet fill it. */
-  ownStart?: number;
+  /**
+   * Where Tailwind writes its utilities in the sheet's order (`@tailwind utilities`, or an import of `tailwindcss` that
+   * can't be read): a block of UTILITY_PLACES places, in Tailwind's own order.
+   */
+  utilitiesAt?: number;
+  /** Where the rules after the import that brings Tailwind's reset (`tailwindcss`, its preflight) start in the sheet's order. */
+  afterReset?: number;
 }
+
+/** The places Tailwind's utilities take in a sheet's order (ModuleRules.utilitiesAt). */
+export const UTILITY_PLACES = 100_000;
+/** An import that brings Tailwind's reset: the package, or its preflight. */
+const RESET_IMPORT = /^tailwindcss(?:\/preflight(?:\.css)?)?$/;
+const RESET_FILE = /[\\/]tailwindcss[\\/]preflight\.css$/;
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
 const CLASS = /\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g;
@@ -743,8 +754,16 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const elementRules: ElementRule[] = [];
   const read = new Set<string>(file ? [file] : []);
   let order = 0;
-  /** Where the sheet's own rules start: after the sheets its imports bring. */
-  let ownStart = 0;
+  /** Where Tailwind writes its utilities, and where the rules after the reset's import start (ModuleRules). */
+  const places: Pick<ModuleRules, "utilitiesAt" | "afterReset"> = {};
+  /** Tailwind's preflight was read, in the import being read. */
+  let readReset = false;
+  /** Tailwind's utilities take their places here, once. */
+  const placeUtilities = () => {
+    if (places.utilitiesAt !== undefined) return;
+    places.utilitiesAt = order;
+    order += UTILITY_PLACES;
+  };
   let anonymous = 0;
   /** An anonymous layer's name: its sheet's, and its place there, so no two sheets' meet. */
   const anonymousLayer = (from: string | undefined) => `<anonymous ${sheetId(from)}-${anonymous++}>`;
@@ -925,6 +944,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           const path = spec ? options.importFrom(spec, from) : null;
           if (path && !read.has(path)) {
             read.add(path);
+            if (RESET_FILE.test(path)) readReset = true;
             let nodes: ChildNode[] | undefined;
             try {
               nodes = parse(readFileSync(path, "utf8"), path);
@@ -934,10 +954,15 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             // Its rules hold only where its media and supports conditions do.
             if (nodes) visit(nodes, [...at, ...tail.at], into, null, "&", path);
           } else if (!path && spec === "tailwindcss") {
+            // Unread, Tailwind still writes its utilities here.
             for (const listed of TAILWIND_LAYERS) noteLayer(within(into, listed));
+            placeUtilities();
           }
-          // An import comes before the sheet's own rules: they start after the last one's.
-          if (from === file) ownStart = order;
+          // What comes after the import that brings the reset follows it on the page.
+          if (from === file && places.afterReset === undefined && (readReset || RESET_IMPORT.test(spec ?? ""))) places.afterReset = order;
+        } else if (rule.name === "tailwind" && /^utilities\b/.test(rule.params.trim())) {
+          // Where Tailwind writes its utilities, in its own order.
+          placeUtilities();
         } else if (rule.name === "apply" && name && options.apply?.(rule.params)) {
           // Tailwind writes the classes' rules in place, under this rule's selector, in its layer.
           flush();
@@ -1004,7 +1029,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
     flush();
   };
   visit(parse(text, file), [], undefined, null, "&", file);
-  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules, ownStart };
+  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules, ...places };
 }
 
 /** Where a Module's file is, so the sheets it imports are read with it: its path, the project's root, and RootOptions. */

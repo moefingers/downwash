@@ -53,31 +53,26 @@ a:not([class]) { text-decoration: none; }
 [tabindex] { fill: #123456; }
 `;
 
-// A project whose base layer gives every element margin 0 (config.baseline) and a p its own margin below: with weight,
-// and with none, after the `*` rule the baseline stands for.
-const baseFile = join(root, "test", ".element-rules-base.tmp.css");
-const BASE = `
-@layer theme, base, components, utilities;
-@import "tailwindcss";
-@layer base {
-  p { margin-bottom: 1rem; }
-}
-`;
-const whereFile = join(root, "test", ".element-rules-where.tmp.css");
-const WHERE = `
-@layer theme, base, components, utilities;
-@import "tailwindcss";
-@layer base {
-  :where(p) { margin-bottom: 1rem; }
-}
-`;
+// Other stylesheets of the project, and sheets they import, beside the theme.
+const SHEETS: Record<string, string> = {
+  // A base layer that gives every element margin 0 (config.baseline) and a p its own margin below: with weight, and with
+  // none, after the `*` rule the baseline stands for.
+  ".element-rules-base.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@layer base {\n  p { margin-bottom: 1rem; }\n}\n`,
+  ".element-rules-where.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
+  // The baseline's `*` rule in a sheet of its own after the reset, and a base rule of no weight in a sheet after that.
+  ".element-rules-imports.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@import "./.element-rules-star.tmp.css";\n@import "./.element-rules-type.tmp.css";\n`,
+  ".element-rules-star.tmp.css": "@layer base {\n  * { margin: 0; }\n}\n",
+  ".element-rules-type.tmp.css": "@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n",
+  // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
+  ".element-rules-legacy.tmp.css": `@layer theme, base, components, utilities;\n@import "./.element-rules-legacy-part.tmp.css";\n@import "tailwindcss";\n`,
+  ".element-rules-legacy-part.tmp.css": "@layer utilities {\n  [data-tone] { margin-bottom: 1rem; }\n}\n",
+};
 
 let context: Parameters<typeof translate>[0] & Parameters<typeof verify>[0];
 
 before(async () => {
   writeFileSync(themeFile, THEME);
-  writeFileSync(baseFile, BASE);
-  writeFileSync(whereFile, WHERE);
+  for (const [name, text] of Object.entries(SHEETS)) writeFileSync(join(root, "test", name), text);
   writeFileSync(join(scratch, "tokens.css"), ":root { --foreground: hsl(0 0% 10%); }\n");
   const config: MigrateConfig = {
     root,
@@ -98,8 +93,7 @@ before(async () => {
 
 after(() => {
   rmSync(themeFile, { force: true });
-  rmSync(baseFile, { force: true });
-  rmSync(whereFile, { force: true });
+  for (const name of Object.keys(SHEETS)) rmSync(join(root, "test", name), { force: true });
   rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -253,15 +247,15 @@ test("where one side's rules set what a rule that names no class sets and outran
   provedClean(convert(`export const a = <p className="border p-2">x</p>;\n`, "Framed.tsx").check());
 });
 
+/** The proof under another of the project's stylesheets (SHEETS), with more of the config. */
+async function contextOn(stylesheet: string, more: Partial<MigrateConfig> = {}): Promise<typeof context> {
+  const config: MigrateConfig = { ...context.config, ...more, stylesheet };
+  return { ...context, config, oracle: await loadOracle({ root, stylesheet }), oldTables: readTokens([stylesheet], root, emptyTables()) };
+}
+
 /** The proof under a config whose baseline gives margin 0, with a stylesheet of the project's base rules. */
 async function basedOn(stylesheet: string) {
-  const config: MigrateConfig = { ...context.config, stylesheet, baseline: { margin: "0" } };
-  const based = {
-    ...context,
-    config,
-    oracle: await loadOracle({ root, stylesheet }),
-    oldTables: readTokens([stylesheet], root, emptyTables()),
-  };
+  const based = await contextOn(stylesheet, { baseline: { margin: "0" } });
   // A Module that leaves the margin to the baseline, as the config says one may.
   return (source: string, name: string) => {
     const draft = translate(based, file(name), source);
@@ -284,7 +278,27 @@ test("the proof reads an unset property as the config's baseline gives it, and a
   provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "BasedDiv.tsx"));
 });
 
-test("the baseline stands where the stylesheet's own rules start: a base rule of no weight after it beats it", async () => {
+test("the baseline stands right after the import that brings the reset: a base rule of no weight in a sheet imported after it beats it", async () => {
+  // The project's own `*` rule says margin 0 in a sheet after the reset; `:where(p)` in the sheet after that says 1rem.
+  const leaning = await basedOn("test/.element-rules-imports.tmp.css");
+  const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Imported.tsx");
+  assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
+  assert.equal(own.proved, 0);
+  const reached = leaning(`export const a = <div className="text-sm [&_p]:mb-0"><p>x</p></div>;\n`, "ImportedReach.tsx");
+  assert.ok(reached.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(reached));
+  // Control: no base rule but the `*` names a div, and it and the baseline give what mb-0 did.
+  provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "ImportedDiv.tsx"));
+});
+
+test("Tailwind's utilities stand where the stylesheet imports Tailwind: a sheet imported ahead of it comes before them", async () => {
+  // Modules go in the components layer, below the utilities layer that `[data-tone]` and the utilities share.
+  const legacy = await contextOn("test/.element-rules-legacy.tmp.css", { layers: [{ match: /Legacy/, layer: "components" }] });
+  const report = convert(`export const a = <p data-tone="x" className="mb-0">x</p>;\n`, "Legacy.tsx", legacy).check();
+  // Before, mb-0 came after `[data-tone]` and beat it; after, `[data-tone]` beats the Module's rule, a layer down.
+  assert.ok(report.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(report));
+});
+
+test("a base rule of no weight in the stylesheet's own rules, after the reset, beats the baseline", async () => {
   const leaning = await basedOn("test/.element-rules-where.tmp.css");
   // `:where(p)` weighs what the baseline's `*` does, and comes after it in the stylesheet: the p says 16px after.
   const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Wherever.tsx");

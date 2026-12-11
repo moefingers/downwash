@@ -99,12 +99,21 @@ const SHEET_ORDER = 10_000_000;
 const COMPOSED_ORDER = -1_000_000;
 
 /**
- * Where what the project's base layer gives every element (config.baseline) stands: as its stylesheet's `*` rule, after
- * the sheets the stylesheet imports (the reset among them) and before its own rules. `start` is where the stylesheet's
- * rules start in the order they're placed on.
+ * Where what the project's base layer gives every element (config.baseline) stands: as its stylesheet's `*` rule, right
+ * after the import that brings Tailwind's reset, before anything the stylesheet says or imports after it; at its start
+ * where it imports no reset. `start` is where the stylesheet's rules start in the order they're placed on.
  */
 export function baselineOrder(context: VerifyContext, start = GLOBAL_ORDER): number {
-  return start + (globalSheet(context)?.ownStart ?? 0) - 0.5;
+  return start + (globalSheet(context)?.afterReset ?? 0) - 0.5;
+}
+
+/**
+ * Where Tailwind's utilities start in the order rules are placed on: where the stylesheet writes them (`@tailwind
+ * utilities`, its import of `tailwindcss`), each then in Tailwind's own order; before the stylesheet where it doesn't say.
+ */
+export function utilitiesOrder(context: VerifyContext, start = GLOBAL_ORDER): number {
+  const at = globalSheet(context)?.utilitiesAt;
+  return at === undefined ? 0 : start + at;
 }
 
 const NEW_DARK = /^:where\(\s*:global\(\.dark\)\s*,\s*:global\(\.dark\)\s*\*\s*\)$/;
@@ -299,9 +308,10 @@ function ledgerFor(context: VerifyContext, prop: string, before: string, after: 
   return undefined;
 }
 
-/** Tailwind's rules for some classes, in its utilities layer. */
-function utilities(oracle: Oracle, tokens: string[]): Entry[] {
-  return entriesFor(oracle, tokens).map((entry) => ({ ...entry, layer: UTILITIES }));
+/** Tailwind's rules for some classes, in its utilities layer, where the stylesheet writes them (utilitiesOrder). */
+function utilities(context: VerifyContext, tokens: string[]): Entry[] {
+  const start = utilitiesOrder(context);
+  return entriesFor(context.oracle, tokens).map((entry) => ({ ...entry, order: start + entry.order, layer: UTILITIES }));
 }
 
 export interface Comparison {
@@ -318,7 +328,7 @@ const REVERT_LAYER = /^revert-layer\b/;
 
 /** Old classes against new rules, for one element. */
 export function compare(tokens: string[], newEntries: Entry[], context: VerifyContext, where: { line: number; classes: string }): Comparison {
-  return compareEntries(utilities(context.oracle, tokens), newEntries, context, where);
+  return compareEntries(utilities(context, tokens), newEntries, context, where);
 }
 
 /**
@@ -1285,7 +1295,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
           }
         }
       }
-      const sides: Entry[][] = [utilities(oracle, tokens), utilities(oracle, stayed)];
+      const sides: Entry[][] = [utilities(context, tokens), utilities(context, stayed)];
       const naming: Other[] = [];
       // Each word's rules from the project's stylesheet, on the side it's on (projectRules). The pieces of a name
       // built at run time are no class of their own: that name is said as what it is.

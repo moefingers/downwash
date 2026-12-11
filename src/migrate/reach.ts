@@ -19,9 +19,8 @@ import { globalsUnwrapped, kindOf, readModule, type ElementRule, type ModuleRule
 import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
-import type { Oracle } from "./oracle.ts";
 import { builtCouldReach, combinations, presences, readSites, splitBuilt, type BuiltName, type ClassTree, type Presence, type Site } from "./sites.ts";
-import { baselineOrder, compareEntries, newValues, unsetReading, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { baselineOrder, compareEntries, newValues, unsetReading, utilitiesOrder, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -1454,11 +1453,12 @@ function boxed(entry: Entry, weight: number, pseudo: string, at: string[], state
   };
 }
 
-/** Each list's Tailwind classes ranked together, as one stylesheet holds them. */
-function jointUtilities(oracle: Oracle, lists: string[][]): Entry[][] {
+/** Each list's Tailwind classes ranked together, as one stylesheet holds them, where it writes them (utilitiesOrder). */
+function jointUtilities(context: VerifyContext, lists: string[][]): Entry[][] {
+  const { oracle } = context;
   const all = [...new Set(lists.flat())];
   const start = new Map<string, number>();
-  let n = 0;
+  let n = utilitiesOrder(context);
   for (const token of oracle.sorted(all)) {
     start.set(token, n);
     n += oracle.classCss(token)?.entries.length ?? 0;
@@ -1721,7 +1721,7 @@ function landingOf(
   const fromCaller: Entry[] = [];
   for (const combo of given?.combos ?? []) {
     if (!combo) return undefined;
-    for (const side of [combo.old, combo.new]) fromCaller.push(...jointUtilities(oracle, [side.tokens])[0]!, ...side.extra);
+    for (const side of [combo.old, combo.new]) fromCaller.push(...jointUtilities(context, [side.tokens])[0]!, ...side.extra);
   }
   const own = (entries: Entry[]) => asElementConditions(entries).filter((entry) => entry.subject === "" || entry.subject.startsWith("::"));
   // One the config says puts its className straight on one element (of a tag not known here).
@@ -1817,7 +1817,7 @@ function straightRoot(input: ReachInput, component: Element): RootClasses | unde
       if (project.unknown) return undefined;
       mine.extra.push(...project.entries);
     }
-    const [utilities] = jointUtilities(oracle, [mine.tokens]);
+    const [utilities] = jointUtilities(context, [mine.tokens]);
     if (asElementConditions([...utilities!, ...mine.extra]).some((entry) => readReach(entry) === null)) return undefined;
     if (own && JSON.stringify(own) !== JSON.stringify(mine)) return undefined;
     own = mine;
@@ -1889,7 +1889,7 @@ export function checkReach(input: ReachInput): ReachReport {
         // Most sites have no rule that leaves the element: nothing to sort.
         const any = combo[side].extra.some(leaves) || combo[side].tokens.some((token) => oracle.classCss(token)?.entries.some(leaves));
         if (!any) continue;
-        const [utilities] = jointUtilities(oracle, [combo[side].tokens]);
+        const [utilities] = jointUtilities(context, [combo[side].tokens]);
         for (const entry of rulesFor(combo[side], utilities!)) {
           const reach = readReach(entry);
           if (reach === "own") continue;
@@ -1962,7 +1962,7 @@ export function checkReach(input: ReachInput): ReachReport {
   const rootIncoming = new Map<Element, { from: Element; root: RootClasses; reach: Reach; landing: Landing[] }[]>();
   for (const [from, root] of straightRoots) {
     if (!root) continue;
-    const [utilities] = jointUtilities(oracle, [root.tokens]);
+    const [utilities] = jointUtilities(context, [root.tokens]);
     const followed = new Set<string>();
     for (const entry of asElementConditions([...utilities!, ...root.extra])) {
       const reach = readReach(entry);
@@ -2112,7 +2112,7 @@ export function checkReach(input: ReachInput): ReachReport {
       const classesOn = {} as Record<"old" | "new", Classes>;
       for (const side of ["old", "new"] as const) {
         // A straight root's own utilities sit in the same sheet as the sites', after theirs in the lists.
-        const utilities = jointUtilities(oracle, [...combos.map((combo) => combo[side].tokens), ...rootRows.map((row) => row.root.tokens)]);
+        const utilities = jointUtilities(context, [...combos.map((combo) => combo[side].tokens), ...rootRows.map((row) => row.root.tokens)]);
         const add = (pseudo: string, entry: Tagged) => {
           const list = boxes[side].get(pseudo);
           if (list) list.push(entry);
