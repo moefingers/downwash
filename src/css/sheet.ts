@@ -437,6 +437,11 @@ export function localMentions(text: string): Set<string> {
 
 /** A selector's last compound: what follows its last combinator outside brackets, parentheses and quotes. */
 function lastCompound(selector: string): string {
+  return selector.slice(subjectStart(selector)).trim();
+}
+
+/** Where a selector's last compound, the element it styles, starts. */
+function subjectStart(selector: string): number {
   let depth = 0;
   let quote = "";
   let start = 0;
@@ -451,7 +456,7 @@ function lastCompound(selector: string): string {
     else if (ch === ")" || ch === "]") depth--;
     else if (depth === 0 && /[\s>+~]/.test(ch)) start = i + 1;
   }
-  return selector.slice(start).trim();
+  return start;
 }
 
 /** Tailwind's own layers, in its order: what `@import "tailwindcss"` declares. */
@@ -964,11 +969,17 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             const root = scope ? /^\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)/.exec(rule.params)?.[1]?.trim() || "*" : ":root";
             const loose = scope ? root : "*";
             // A selector put where `&` or `:scope` stands: one compound that starts one stands for itself; anything
-            // else inside `:is()`, as `&` stands for it.
-            const put = (text: string, token: RegExp, selector: string) =>
-              text.replace(token, (_match, offset: number) =>
-                (offset === 0 || /[\s>+~(,]/.test(text[offset - 1]!)) && /^[^\s>+~,]+$/.test(selector) ? selector : `:is(${selector})`,
-              );
+            // else inside `:is()`, as `&` stands for it. Around or beside the element, one that names a class stands
+            // for any element: the rule lands on elements without that class. Only as the element itself does it
+            // name the class, and then the rule is that class's.
+            const put = (text: string, token: RegExp, selector: string) => {
+              const subject = subjectStart(text);
+              const around = namesNone(selector) ? selector : "*";
+              return text.replace(token, (_match, offset: number) => {
+                const stands = offset >= subject ? selector : around;
+                return (offset === 0 || /[\s>+~(,]/.test(text[offset - 1]!)) && /^[^\s>+~,]+$/.test(stands) ? stands : `:is(${stands})`;
+              });
+            };
             const selectors = new Set<string>();
             const collect = (nodes: ChildNode[], parent: string | undefined) => {
               for (const child of nodes) {

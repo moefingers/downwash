@@ -782,8 +782,21 @@ const HYPHENATED = new Set([
   "vertAdvY", "vertOriginX", "vertOriginY", "wordSpacing", "writingMode", "xHeight",
 ]);
 
-/** The DOM attribute React writes for a JSX prop, lowercased, as an attribute selector compares an HTML one. */
-function domName(prop: string): string {
+/**
+ * Props React writes as an attribute on some elements only: `defaultValue` and `defaultChecked` on an `<input>` alone
+ * (a `<textarea>`'s is its text, a `<select>`'s picks an option), and `value` on every element but a `<textarea>` or a
+ * `<select>`, which take it as their state.
+ */
+const WRITTEN_ON: Record<string, (tag: string) => boolean> = {
+  defaultValue: (tag) => tag === "input",
+  defaultChecked: (tag) => tag === "input",
+  value: (tag) => tag !== "textarea" && tag !== "select",
+};
+
+/** The DOM attribute React writes for a JSX prop on an element of a tag, lowercased, as an attribute selector compares an HTML one; undefined where it writes none. */
+function domName(prop: string, tag: string): string | undefined {
+  const writes = WRITTEN_ON[prop];
+  if (writes && !writes(tag.toLowerCase())) return undefined;
   const known = DOM_NAMES[prop];
   if (known) return known;
   if (HYPHENATED.has(prop)) return prop.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
@@ -792,7 +805,7 @@ function domName(prop: string): string {
 
 /** What an element's JSX says of the attribute with this DOM name (lowercased): undefined where no prop sets it. */
 function domAttribute(element: Facts, name: string): string | true | null | undefined {
-  for (const [prop, value] of element.attributes) if (domName(prop) === name) return value;
+  for (const [prop, value] of element.attributes) if (domName(prop, element.tag) === name) return value;
   return undefined;
 }
 

@@ -382,6 +382,9 @@ test("a JSX prop is read as the attribute React writes: defaultValue as value, a
   assert.ok(focus.differences.some((row) => row.prop === "fill" && row.before === "#123456"), JSON.stringify(focus));
   // Control: one without it.
   provedClean(convert(`export const a = <circle className="fill-white" />;\n`, "Dot.tsx").check());
+  // defaultValue writes `value` on an <input> alone; a <textarea>'s is its text, and a <select> writes no value at all.
+  provedClean(convert(`export const a = <textarea defaultValue="draft" className="bg-white" />;\n`, "Memo.tsx").check());
+  provedClean(convert(`export const a = <select value="draft" className="bg-white" />;\n`, "Picker.tsx").check());
 });
 
 test("a rule naming a class only as one alternative of :is() ranks on an element without that class", () => {
@@ -408,6 +411,15 @@ test("every rule inside such an at-rule is kept, nested in a rule or in another 
   const reasons = report.unproved.filter((row) => row.line === 2).map((row) => row.reason);
   assert.ok(reasons.includes("@scope (article) isn't read here, so what `section span` gives the element can't be compared"), JSON.stringify(reasons));
   assert.ok(reasons.includes("@scope (.card) isn't read here, so what `span` gives the element can't be compared"), JSON.stringify(reasons));
+  assert.equal(report.proved, 0);
+});
+
+test("around or beside the element, a scope's root or a parent that names a class is any element there: the rule is kept", () => {
+  writeFileSync(file("Rooms.module.css"), "@scope (.card) {\n  :scope > span {\n    font-weight: 900;\n  }\n}\n@scope (article) {\n  .lead {\n    span {\n      font-weight: 900;\n    }\n  }\n}\n");
+  const report = convert(`import rooms from "./Rooms.module.css";\nexport const a = <span className="font-bold">x</span>;\n`, "Around.tsx").check();
+  const reasons = report.unproved.filter((row) => row.line === 2).map((row) => row.reason);
+  assert.ok(reasons.includes("@scope (.card) isn't read here, so what `* > span` gives the element can't be compared"), JSON.stringify(reasons));
+  assert.ok(reasons.includes("@scope (article) isn't read here, so what `* span` gives the element can't be compared"), JSON.stringify(reasons));
   assert.equal(report.proved, 0);
 });
 
