@@ -950,12 +950,35 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             otherRules.push({ selector: text, at, ...(layer ? { layer } : {}), classes: [...names], subjectClasses: [...names], unread: head });
           }
           if (!name) {
+            // Every rule in it, however deep, nested in another or in an at-rule, as its own selector. `:scope`, and
+            // `&` outside a rule, is the scope's root: what `@scope` names first (any element where it names none),
+            // else the page's root. What stands outside any rule styles the scope's root in `@scope`, and in an
+            // at-rule this reader can't read, any element.
+            const scope = rule.name === "scope";
+            const root = scope ? /^\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)/.exec(rule.params)?.[1]?.trim() || "*" : ":root";
+            const loose = scope ? root : "*";
+            // A selector put where `&` or `:scope` stands: one compound that starts one stands for itself; anything
+            // else inside `:is()`, as `&` stands for it.
+            const put = (text: string, token: RegExp, selector: string) =>
+              text.replace(token, (_match, offset: number) =>
+                (offset === 0 || /[\s>+~(,]/.test(text[offset - 1]!)) && /^[^\s>+~,]+$/.test(selector) ? selector : `:is(${selector})`,
+              );
             const selectors = new Set<string>();
-            for (const child of rule.nodes ?? []) {
-              if (child.type === "rule") {
-                for (const raw of (child as Rule).selectors) if (namesNone(raw.trim())) selectors.add(raw.trim());
-              } else if ((child.type === "decl" || child.type === "atrule") && names.size === 0) selectors.add("*");
-            }
+            const collect = (nodes: ChildNode[], parent: string | undefined) => {
+              for (const child of nodes) {
+                if (child.type === "rule") {
+                  for (const raw of child.selectors) {
+                    const part = put(raw.trim(), /:scope\b/g, root);
+                    const full = parent === undefined ? put(part, /&/g, root) : put(part.includes("&") ? part : `& ${part}`, /&/g, parent);
+                    if (namesNone(full)) selectors.add(full);
+                    collect(child.nodes, full);
+                  }
+                } else if (child.type === "atrule" && INERT.has(child.name)) continue;
+                else if (child.type === "atrule" && child.nodes) collect(child.nodes, parent);
+                else if ((child.type === "decl" || child.type === "atrule") && parent === undefined && namesNone(loose)) selectors.add(loose);
+              }
+            };
+            collect(rule.nodes ?? [], undefined);
             for (const each of selectors) elementRules.push({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head });
           }
         }

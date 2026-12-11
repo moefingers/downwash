@@ -281,6 +281,23 @@ test("a top-level at-rule this reader doesn't read is kept, through each rule in
   assert.equal(report.proved, 0);
 });
 
+test("every rule inside such an at-rule is kept, nested in a rule or in another at-rule", () => {
+  writeFileSync(
+    file("Nests.module.css"),
+    "@scope (article) {\n  section {\n    span {\n      font-weight: 900;\n    }\n  }\n}\n@scope (.card) {\n  @media (width >= 40rem) {\n    span {\n      font-weight: 900;\n    }\n  }\n}\n",
+  );
+  const report = convert(`import nests from "./Nests.module.css";\nexport const a = <span className="font-bold">x</span>;\n`, "Deep.tsx").check();
+  const reasons = report.unproved.filter((row) => row.line === 2).map((row) => row.reason);
+  assert.ok(reasons.includes("@scope (article) isn't read here, so what `section span` gives the element can't be compared"), JSON.stringify(reasons));
+  assert.ok(reasons.includes("@scope (.card) isn't read here, so what `span` gives the element can't be compared"), JSON.stringify(reasons));
+  assert.equal(report.proved, 0);
+});
+
+test("`:scope` in such an at-rule is the scope's root: `@scope (.card) { :scope { … } }` styles a .card, not every element", () => {
+  writeFileSync(file("Scoping.module.css"), "@scope (.card) {\n  :scope {\n    font-weight: 900;\n  }\n}\n");
+  provedClean(convert(`import scoping from "./Scoping.module.css";\nexport const a = <span className="font-bold">x</span>;\n`, "Rooted.tsx").check());
+});
+
 test("a component beside an element may render nothing: it leaves first and last open", () => {
   const source = `import { Tooltip } from "@example/kit";
 export const a = (
