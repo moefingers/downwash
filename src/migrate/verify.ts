@@ -145,7 +145,7 @@ function setTransition(out: Map<string, string>, value: string, winner: Winner |
 }
 
 /** What a longhand is where nothing sets it, where the comparison needs it: the reset's, or the shorthand's resets. */
-function unset(longhand: string): string | undefined {
+export function unset(longhand: string): string | undefined {
   const initial = TRANSITION_RESETS.get(longhand);
   return baseline(longhand) ?? (initial === undefined ? undefined : comparable(initial));
 }

@@ -13,15 +13,15 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type ts from "typescript";
 import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type Condition, type Decl, type Entry, type LayerOrder } from "../css/cascade.ts";
-import { longhandsOf } from "../css/longhands.ts";
+import { canonical, expand, longhandsOf } from "../css/longhands.ts";
 import { specificity, writeSelector } from "../css/selector.ts";
 import { globalsUnwrapped, kindOf, readModule, type ElementRule, type ModuleRules } from "../css/sheet.ts";
-import { closingParen, mapVars, tidy } from "../css/values.ts";
+import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import type { Oracle } from "./oracle.ts";
 import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
-import { compareEntries, newValues, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { compareEntries, newValues, unset, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -1022,7 +1022,9 @@ const ruleKey = (rule: ElementRule) => JSON.stringify([rule.selector, rule.at, r
  * wherever it does, wins where nothing does, and otherwise loses in the conditions of what does. It counts where that
  * differs between the sides, or where it wins on both and sets a custom property the element's rules read. One that
  * fares alike on both sides gives both the same wherever it wins, and nothing where it loses, so leaving it out changes
- * no comparison. A rule only one side loads counts.
+ * no comparison. Where one side sets the longhand and outranks it, and nothing sets it on the other, that side's rule
+ * shows either way and the other reads as unset: it counts only where it gives otherwise than unset says. A rule only
+ * one side loads counts.
  */
 export function relevantRules<T extends RuleEntry>(sides: { old: T[]; new: T[] }, others: { old: Entry[]; new: Entry[] }, layers: LayerOrder | undefined): { old: T[]; new: T[] } {
   const settersOf = (entries: Entry[]) => {
@@ -1034,19 +1036,32 @@ export function relevantRules<T extends RuleEntry>(sides: { old: T[]; new: T[] }
   };
   const setters = { old: settersOf(others.old), new: settersOf(others.new) };
   const reads = new Set([...others.old, ...others.new].flatMap((entry) => entry.decls.flatMap((decl) => [...decl.value.matchAll(/var\(\s*(--[\w-]+)/g)].map((match) => match[1]!))));
-  /** How a rule fares for one longhand on one side: "wins", "loses", or the conditions it loses in. */
+  /** How a rule fares for one longhand on one side: "unset" where nothing there sets it, "wins", "loses", or the conditions it loses in. */
   const fares = (side: "old" | "new", item: RuleEntry, decl: Decl, longhand: string): string => {
-    const over = (setters[side].get(longhand) ?? []).filter((setter) => outranks(setter, { entry: item.entry, decl }, layers));
+    const all = setters[side].get(longhand) ?? [];
+    if (all.length === 0) return "unset";
+    const over = all.filter((setter) => outranks(setter, { entry: item.entry, decl }, layers));
     if (over.length === 0) return "wins";
     if (over.some((setter) => holdsIn(setter.entry, item.entry))) return "loses";
     return JSON.stringify([...new Set(over.map((setter) => conditionKey(setter.entry)))].sort());
   };
+  /** Whether a declaration gives a longhand otherwise than the comparison reads it where nothing sets it (unset). */
+  const unlike = (decl: Decl, longhand: string): boolean => {
+    const fallback = unset(longhand);
+    if (fallback === undefined) return false;
+    const parts = expand(canonical(decl.prop), decl.value).filter(([prop]) => longhandsOf(prop).includes(longhand));
+    const value = parts.length === 1 && longhandsOf(parts[0]![0]).length === 1 ? parts[0]![1] : undefined;
+    return value === undefined || (value !== fallback && comparable(value) !== fallback);
+  };
+  const free = (status: string) => status === "unset" || status === "wins";
   const counts = (before: RuleEntry, after: RuleEntry) =>
     before.rule.decls.some((decl) =>
       longhandsOf(decl.prop).some((longhand) => {
         const x = fares("old", before, decl, longhand);
         const y = fares("new", after, decl, longhand);
-        return x !== y || (x === "wins" && longhand.startsWith("--") && reads.has(longhand));
+        if (free(x) && free(y)) return longhand.startsWith("--") && reads.has(longhand);
+        if (x === "unset" || y === "unset") return unlike(decl, longhand);
+        return x !== y;
       }),
     );
   // Each rule paired with its twin on the other side, in order; one left over is one side's alone.

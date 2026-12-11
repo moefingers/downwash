@@ -205,6 +205,16 @@ test("where the file doesn't show the element a component's classes land on, a r
   assert.ok(!reasons.some((reason) => reason.startsWith("`h2`")), JSON.stringify(reasons));
 });
 
+test("where one side's rules set what a rule that names no class sets and outrank it, and the other's leave it unset, it isn't ranked: the row says what the classes give", () => {
+  // The reset's `* { margin: 0 }` lands on the p on both sides; the old classes leave margin unset, the new Module sets it.
+  const oldSource = `export const a = <p className="font-bold">x</p>;\n`;
+  const newSource = `import styles from "./Filled.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`;
+  const report = verify(context, { file: file("Filled.tsx"), oldSource, newSource, moduleCss: [".c0 {\n  font-weight: 700;\n  margin: 1rem;\n}\n"], oldModuleCss: "" });
+  assert.ok(report.differences.some((row) => row.prop === "margin-top" && row.before === undefined && row.after === "16px"), JSON.stringify(report.differences));
+  // The reset's `border: 0 solid` reads by value: a Module that leaves the style to it, as the utility said it, proves.
+  provedClean(convert(`export const a = <p className="border p-2">x</p>;\n`, "Framed.tsx").check());
+});
+
 test("a rule that matches no element of the file changes nothing", () => {
   // `table td` and `:where(li)` set what these classes set, on elements the file doesn't have.
   provedClean(convert(`export const a = <div className="p-4"><p className="mb-2">x</p></div>;\n`, "Cells.tsx").check());
