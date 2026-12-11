@@ -309,6 +309,31 @@ test("an element with no class attribute has none: `:not([class])` lands on it; 
   assert.ok(!classed.differences.some((row) => /text-decoration/.test(row.prop)), JSON.stringify(classed));
 });
 
+test("whether a class site writes a class attribute is each combination's: a part that renders nothing writes none", () => {
+  // Where on fails, the a has no class: `a:not([class])` beat the parent's utility before and loses to `.c0 a` after.
+  const toggled = convert(`export const a = (on: boolean) => <div className="[&_a]:underline"><a href="#" className={on ? "font-bold" : undefined}>x</a></div>;\n`, "Toggled.tsx").check();
+  const rows = toggled.differences.filter((row) => /text-decoration/.test(row.prop));
+  assert.ok(rows.some((row) => row.before === "none" && !/font-bold/.test(row.classes)), JSON.stringify(toggled));
+  // Where it holds, the a has a class, and the rule lands on neither side.
+  assert.ok(!rows.some((row) => /font-bold/.test(row.classes)), JSON.stringify(rows));
+  // `!off && …` renders nothing where `!off` fails.
+  const negated = convert(`export const a = (off: boolean) => <div className="[&_a]:underline"><a href="#" className={!off && "font-bold"}>x</a></div>;\n`, "Negated.tsx").check();
+  assert.ok(negated.differences.some((row) => /text-decoration/.test(row.prop) && row.before === "none"), JSON.stringify(negated));
+  // A prop alone may write one or not.
+  const passed = convert(`export const a = (cls?: string) => <div className="[&_a]:underline"><a href="#" className={cls}>x</a></div>;\n`, "Passed.tsx").check();
+  const said = [...passed.differences.map((row) => row.condition), ...passed.unproved.map((row) => row.reason)];
+  assert.ok(said.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(passed));
+  // On the site itself: `""` writes an empty class attribute and `undefined` none, so trading one for the other changes what lands.
+  const emptied = verify(context, {
+    file: file("Emptied.tsx"),
+    oldSource: `export const a = (on: boolean) => <a href="#" className={on ? "font-bold" : ""}>x</a>;\n`,
+    newSource: `import styles from "./Emptied.module.css";\nexport const a = (on: boolean) => <a href="#" className={on ? styles.c0 : undefined}>x</a>;\n`,
+    moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(emptied.differences.some((row) => /text-decoration/.test(row.prop) && row.after === "none"), JSON.stringify(emptied));
+});
+
 test("a rule that matches no element of the file changes nothing", () => {
   // `table td` and `:where(li)` set what these classes set, on elements the file doesn't have.
   provedClean(convert(`export const a = <div className="p-4"><p className="mb-2">x</p></div>;\n`, "Cells.tsx").check());

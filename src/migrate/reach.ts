@@ -20,7 +20,7 @@ import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import type { Oracle } from "./oracle.ts";
-import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
+import { builtCouldReach, combinations, presences, readSites, splitBuilt, type BuiltName, type ClassTree, type Presence, type Site } from "./sites.ts";
 import { baselineOrder, compareEntries, newValues, unsetReading, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
@@ -303,6 +303,8 @@ interface Side {
   words: string[];
   open: boolean;
   hashed: boolean;
+  /** Whether it writes a class attribute at all (sites.ts presences). */
+  present: Presence;
   /**
    * Why some of its rules can't all be known: a sheet its Module classes' Modules import that wasn't read, a
    * class neither the project's stylesheet nor Tailwind defines.
@@ -403,6 +405,10 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const oldModules = input.readModules(site.tree, "old");
   const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
   const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
+  const present = {
+    old: presences(site.tree, (text, at) => input.isStyleRead(text, "old", at)),
+    new: presences(tree, (text, at) => input.isStyleRead(text, "new", at)),
+  };
   const known = (word: string) => Boolean(oracle.classCss(word));
   let changed = false;
   const combos = oldCombos.map((combo, index): Combo | null => {
@@ -436,7 +442,7 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const { whole, built } = splitBuilt(combo);
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
     // Each word's rules from the project's stylesheet, Tailwind's name or not, as verify reads them.
-    const sideOf = (tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, hashed: boolean): Side => {
+    const sideOf = (tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, hashed: boolean, present: Presence): Side => {
       const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word));
       return {
         tokens,
@@ -444,17 +450,18 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
         words: all,
         open: open || built.length > 0,
         hashed,
+        present,
         unknown: [...module.unread, ...found.flatMap((row) => (row.unknown ? [row.unknown] : []))],
         built,
       };
     };
     const view: Combo = {
       text,
-      old: sideOf(words.filter(known), words, oldModule, opaqueOld, before.classes.length > 0),
-      new: sideOf(stayed, [...stayed, ...keptNew], newModule, opaqueNew, after.classes.length > 0),
+      old: sideOf(words.filter(known), words, oldModule, opaqueOld, before.classes.length > 0, present.old[index] ?? "unknown"),
+      new: sideOf(stayed, [...stayed, ...keptNew], newModule, opaqueNew, after.classes.length > 0, present.new[index] ?? "unknown"),
     };
     const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
-    if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra)) changed = true;
+    if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra) || view.old.present !== view.new.present) changed = true;
     return view;
   });
   return { site, line, combos, changed };
@@ -692,8 +699,11 @@ export interface Classes {
   open: boolean;
   /** A Module's class joins them: a name the bundler writes, never a word of yours, though it may hold one's letters. */
   hashed?: boolean;
-  /** Whether it has a class attribute at all: absent with no class site and no spread, unknown with a spread. Present unless said. */
-  present?: boolean | "unknown";
+  /**
+   * Whether it has a class attribute at all: as its site's combination writes one (sites.ts presences); with no class
+   * site, none, or unknown where a spread may pass one. Present unless said.
+   */
+  present?: Presence;
 }
 
 function and(a: Tri, b: Tri): Tri {
@@ -2099,7 +2109,9 @@ export function checkReach(input: ReachInput): ReachReport {
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
         // No class site of its own: no class, unless a spread can pass one.
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        const classes: Classes = own ? { words: own.words, open: own.open, hashed: own.hashed } : { words: [], open: element.spread, present: element.spread ? "unknown" : false };
+        const classes: Classes = own
+          ? { words: own.words, open: own.open, hashed: own.hashed, present: own.present }
+          : { words: [], open: element.spread, present: element.spread ? "unknown" : false };
         classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {

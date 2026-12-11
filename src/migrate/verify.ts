@@ -12,7 +12,7 @@ import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/val
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, baselineReading, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
-import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
+import { combinations, presences, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
 import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
   asElementConditions,
@@ -1029,7 +1029,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const landerFor = (place: Place | undefined) => {
     const landings = new Map<string, RuleLanding | false>();
     return (rule: PlacedRule, classes: Classes | undefined): RuleLanding | false => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}` : rule.selector;
+      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
       let found = landings.get(key);
       if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout.parents)));
       return found;
@@ -1229,6 +1229,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const newPassed = opaqueTexts(newTree);
     const passedBefore = oldPassed.filter((part) => !isStyleRead(part.text, "old", part.at)).map((part) => part.text).sort();
     const passedAfter = newPassed.filter((part) => !isStyleRead(part.text, "new", part.at)).map((part) => part.text).sort();
+    const oldPresent = presences(oldSite.tree, (text, at) => isStyleRead(text, "old", at));
+    const newPresent = presences(newTree, (text, at) => isStyleRead(text, "new", at));
     if (passedBefore.join("\n") !== passedAfter.join("\n")) {
       unproved.push({ line, reason: `what's passed through changed: ${passedBefore.join(", ")} / ${passedAfter.join(", ")}`, kind: "change", site });
       return;
@@ -1262,10 +1264,12 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       const oldRules = lookUp("old", before.classes);
       const newRules = lookUp("new", after.classes);
       const entriesOf = (rows: typeof oldRules) => JSON.stringify(rows.map((row) => row.found?.entries ?? null));
-      // A site that stayed as it was, its Module classes saying what they said, has nothing to prove. A read by
-      // a computed key, or into a class, says what it said where its sheet does, every class of it.
+      // A site that stayed as it was, its Module classes saying what they said and its class attribute there or not as
+      // before, has nothing to prove. A read by a computed key, or into a class, says what it said where its sheet does,
+      // every class of it.
       const sameKeyed = keyedOn("old", oldImports, [...before.keyed, ...before.nested]) === keyedOn("new", newImports, [...after.keyed, ...after.nested]);
-      if (sameModules && sameKeyed && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
+      const samePresence = oldPresent[index] === newPresent[index];
+      if (sameModules && sameKeyed && samePresence && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
       for (const { text } of [...before.keyed, ...after.keyed]) {
         reasons.add(`${text} reads a class by a key that can't be read here, so what it gives can't be compared`);
       }
@@ -1321,9 +1325,20 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       compared = true;
       // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
       // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
+      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none.
       const classes: Record<Side, Classes> = {
-        old: { words, open: passedBefore.length + built.length > 0, hashed: before.classes.length + before.keyed.length + before.nested.length > 0 },
-        new: { words: [...stayed, ...plainAfter], open: passedAfter.length + built.length > 0, hashed: after.classes.length + after.keyed.length + after.nested.length > 0 },
+        old: {
+          words,
+          open: passedBefore.length + built.length > 0,
+          hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
+          present: oldPresent[index] ?? "unknown",
+        },
+        new: {
+          words: [...stayed, ...plainAfter],
+          open: passedAfter.length + built.length > 0,
+          hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
+          present: newPresent[index] ?? "unknown",
+        },
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
