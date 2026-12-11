@@ -5,14 +5,14 @@ import type ts from "typescript";
 
 export type ClassTree =
   | { kind: "literal"; leaf: Leaf }
-  /** Everything here applies together, in order. */
-  | { kind: "all"; items: ClassTree[] }
+  /** Everything here applies together, in order, written as one string; `none` where it renders nothing (`undefined`, `null`, `false`). */
+  | { kind: "all"; items: ClassTree[]; none?: true }
   /** One of these applies. */
   | { kind: "either"; items: ClassTree[] }
-  /** This applies, or doesn't. */
-  | { kind: "maybe"; item: ClassTree }
-  /** Something this file can't see, such as a prop. */
-  | { kind: "opaque"; text: string };
+  /** This applies, or doesn't; `none` where, when it doesn't, nothing renders (`!x && "a"`, a condition that is a boolean). */
+  | { kind: "maybe"; item: ClassTree; none?: true }
+  /** Something this file can't see, such as a prop; `at` is where it starts in its file, for what its names are bound to there. */
+  | { kind: "opaque"; text: string; at?: number };
 
 /** A piece of source text that holds class names. */
 export interface Leaf {
@@ -105,7 +105,7 @@ export function readSites(typescript: typeof ts, sourceFile: ts.SourceFile, opti
     return undefined;
   };
 
-  const opaque = (node: ts.Node): ClassTree => ({ kind: "opaque", text: node.getText(sourceFile) });
+  const opaque = (node: ts.Node): ClassTree => ({ kind: "opaque", text: node.getText(sourceFile), at: node.getStart(sourceFile) });
 
   const walk = (node: ts.Expression, seen: Set<ts.Node>): ClassTree => {
     consumed.add(node);
@@ -126,7 +126,10 @@ export function readSites(typescript: typeof ts, sourceFile: ts.SourceFile, opti
     }
     if (t.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
-      if (op === t.SyntaxKind.AmpersandAmpersandToken) return { kind: "maybe", item: walk(node.right, seen) };
+      if (op === t.SyntaxKind.AmpersandAmpersandToken) {
+        // Where the condition fails, what renders is its own value: nothing for `false`, `0` or `""` for others.
+        return { kind: "maybe", item: walk(node.right, seen), ...(isBoolean(t, node.left) ? { none: true as const } : {}) };
+      }
       if (op === t.SyntaxKind.BarBarToken || op === t.SyntaxKind.QuestionQuestionToken) {
         return { kind: "either", items: [walk(node.left, seen), walk(node.right, seen)] };
       }
@@ -152,13 +155,18 @@ export function readSites(typescript: typeof ts, sourceFile: ts.SourceFile, opti
           followedNames.add(node.expression.text);
           through.add(node.expression.text);
           const returned = returnsOf(t, target);
-          if (returned.length > 0) return { kind: "either", items: returned.map((r) => walk(r, next)) };
+          // Where its body can finish without a value (a bare `return`, or running off its end), it renders nothing.
+          if (returned.length > 0) {
+            const items = returned.map((r) => walk(r, next));
+            const nothing: ClassTree = { kind: "all", items: [], none: true };
+            return { kind: "either", items: endsEmpty(t, target) ? [...items, nothing] : items };
+          }
         }
       }
       return opaque(node);
     }
     if (t.isIdentifier(node)) {
-      if (node.text === "undefined") return { kind: "all", items: [] };
+      if (node.text === "undefined") return { kind: "all", items: [], none: true };
       const declared = declaration(node);
       if (declared && t.isVariableDeclaration(declared) && declared.initializer && constant(t, declared) && !seen.has(declared)) {
         followed.add(node);
@@ -174,7 +182,7 @@ export function readSites(typescript: typeof ts, sourceFile: ts.SourceFile, opti
       return opaque(node);
     }
     if (node.kind === t.SyntaxKind.NullKeyword || node.kind === t.SyntaxKind.FalseKeyword) {
-      return { kind: "all", items: [] };
+      return { kind: "all", items: [], none: true };
     }
     return opaque(node);
   };
@@ -426,14 +434,57 @@ export interface MemberRead {
  */
 export function memberRead(t: typeof ts, node: ts.Node): MemberRead | undefined {
   const inner = t.isExpression(node) ? unwrap(t, node) : node;
-  if (t.isPropertyAccessExpression(inner) && t.isIdentifier(inner.expression) && t.isIdentifier(inner.name)) {
-    return { binding: inner.expression.text, name: inner.name.text };
+  if (!t.isPropertyAccessExpression(inner) && !t.isElementAccessExpression(inner)) return undefined;
+  // `(styles as Styles).x` reads `styles` as `styles.x` does.
+  const base = unwrap(t, inner.expression);
+  if (!t.isIdentifier(base)) return undefined;
+  if (t.isPropertyAccessExpression(inner)) return t.isIdentifier(inner.name) ? { binding: base.text, name: inner.name.text } : undefined;
+  const key = unwrap(t, inner.argumentExpression);
+  return { binding: base.text, name: t.isStringLiteralLike(key) ? key.text : undefined };
+}
+
+/**
+ * What an expression reads off a name: the name, each step after it (a property's name, or undefined for a computed
+ * key), and whether a call follows. Parentheses and type assertions change nothing. Undefined where it starts from
+ * anything but a name.
+ */
+export interface ReadPath {
+  root: string;
+  steps: (string | undefined)[];
+  call: boolean;
+}
+
+export function readPath(t: typeof ts, node: ts.Expression): ReadPath | undefined {
+  const inner = unwrap(t, node);
+  if (t.isIdentifier(inner)) return { root: inner.text, steps: [], call: false };
+  if (t.isPropertyAccessExpression(inner)) {
+    const before = readPath(t, inner.expression);
+    return before && { ...before, steps: [...before.steps, inner.name.text] };
   }
-  if (t.isElementAccessExpression(inner) && t.isIdentifier(inner.expression)) {
+  if (t.isElementAccessExpression(inner)) {
+    const before = readPath(t, inner.expression);
     const key = unwrap(t, inner.argumentExpression);
-    return { binding: inner.expression.text, name: t.isStringLiteralLike(key) ? key.text : undefined };
+    return before && { ...before, steps: [...before.steps, t.isStringLiteralLike(key) ? key.text : undefined] };
+  }
+  if (t.isCallExpression(inner)) {
+    const before = readPath(t, inner.expression);
+    return before && { ...before, call: true };
   }
   return undefined;
+}
+
+const readPaths = new Map<string, ReadPath | null>();
+
+/** readPath, from an expression's text: what a class tree holds as `opaque`. Read once per text. */
+export function readPathOf(t: typeof ts, text: string): ReadPath | undefined {
+  let found = readPaths.get(text);
+  if (found === undefined) {
+    const sourceFile = t.createSourceFile("read.tsx", `(${text}\n);`, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+    const [statement, ...rest] = sourceFile.statements;
+    found = (statement && rest.length === 0 && t.isExpressionStatement(statement) ? readPath(t, statement.expression) : undefined) ?? null;
+    readPaths.set(text, found);
+  }
+  return found ?? undefined;
 }
 
 /** memberRead, from an expression's text: what a class tree holds as `opaque`. */
@@ -452,7 +503,8 @@ function rootName(t: typeof ts, node: ts.Expression): string | null {
   return t.isIdentifier(inner) ? inner.text : null;
 }
 
-function unwrap(t: typeof ts, node: ts.Expression): ts.Expression {
+/** An expression without the parentheses, type assertions and non-null marks around it. */
+export function unwrap(t: typeof ts, node: ts.Expression): ts.Expression {
   let inner = node;
   while (t.isParenthesizedExpression(inner) || t.isAsExpression(inner) || t.isNonNullExpression(inner) || t.isSatisfiesExpression(inner)) {
     inner = inner.expression;
@@ -517,6 +569,62 @@ function returnsOf(t: typeof ts, fn: ts.FunctionLikeDeclaration): ts.Expression[
   return out;
 }
 
+/** Whether a function can finish without a value: a bare `return`, or a block body whose end it can reach. */
+function endsEmpty(t: typeof ts, fn: ts.FunctionLikeDeclaration): boolean {
+  const body = fn.body;
+  if (!body || !t.isBlock(body)) return false;
+  let bare = false;
+  const visit = (node: ts.Node) => {
+    if (t.isFunctionLike(node)) return;
+    if (t.isReturnStatement(node) && !node.expression) bare = true;
+    t.forEachChild(node, visit);
+  };
+  visit(body);
+  /**
+   * Whether a statement always leaves the function: a return or a throw, an if both of whose branches do, a block one of
+   * whose statements does, a switch with a default each of whose cases does or falls into one that does.
+   */
+  const leaves = (statement: ts.Statement): boolean => {
+    if (t.isReturnStatement(statement) || t.isThrowStatement(statement)) return true;
+    if (t.isBlock(statement)) return statement.statements.some(leaves);
+    if (t.isIfStatement(statement)) return statement.elseStatement !== undefined && leaves(statement.thenStatement) && leaves(statement.elseStatement);
+    if (t.isSwitchStatement(statement)) {
+      const clauses = statement.caseBlock.clauses;
+      const last = clauses.length - 1;
+      return (
+        clauses.some((clause) => t.isDefaultClause(clause)) &&
+        clauses.every((clause, index) => (clause.statements.length === 0 && index < last) || (!clause.statements.some((each) => t.isBreakStatement(each)) && clause.statements.some(leaves)))
+      );
+    }
+    return false;
+  };
+  return bare || !body.statements.some(leaves);
+}
+
+/** Whether an expression is a boolean as written: `true`, `false`, `!x`, a comparison, `Boolean(x)`, or those joined by `&&` and `||`. */
+function isBoolean(t: typeof ts, node: ts.Expression): boolean {
+  const inner = unwrap(t, node);
+  if (inner.kind === t.SyntaxKind.TrueKeyword || inner.kind === t.SyntaxKind.FalseKeyword) return true;
+  if (t.isPrefixUnaryExpression(inner)) return inner.operator === t.SyntaxKind.ExclamationToken;
+  if (t.isCallExpression(inner)) return t.isIdentifier(inner.expression) && inner.expression.text === "Boolean";
+  if (!t.isBinaryExpression(inner)) return false;
+  const op = inner.operatorToken.kind;
+  if (op === t.SyntaxKind.AmpersandAmpersandToken || op === t.SyntaxKind.BarBarToken) return isBoolean(t, inner.left) && isBoolean(t, inner.right);
+  const comparisons: ts.SyntaxKind[] = [
+    t.SyntaxKind.EqualsEqualsEqualsToken,
+    t.SyntaxKind.ExclamationEqualsEqualsToken,
+    t.SyntaxKind.EqualsEqualsToken,
+    t.SyntaxKind.ExclamationEqualsToken,
+    t.SyntaxKind.LessThanToken,
+    t.SyntaxKind.GreaterThanToken,
+    t.SyntaxKind.LessThanEqualsToken,
+    t.SyntaxKind.GreaterThanEqualsToken,
+    t.SyntaxKind.InstanceOfKeyword,
+    t.SyntaxKind.InKeyword,
+  ];
+  return comparisons.includes(op);
+}
+
 function containsCall(t: typeof ts, node: ts.Node, names: string[], sourceFile: ts.SourceFile): boolean {
   if (t.isCallExpression(node) && names.includes(node.expression.getText(sourceFile))) return true;
   let found = false;
@@ -559,6 +667,46 @@ export function combinations(tree: ClassTree, cap = 256): Leaf[][] | null {
         }
         return out;
       }
+    }
+  };
+  return go(tree);
+}
+
+/** Whether a combination writes a class attribute on its element: "unknown" where only what's passed in can say. */
+export type Presence = boolean | "unknown";
+
+/**
+ * For each combination of a tree, in combinations' order, whether it writes a class attribute at all: none where it
+ * renders nothing (`undefined`, `null`, `false`, a condition's empty branch, `!x && "a"` where `!x` fails); one wherever
+ * a string, a template or a joining call writes it (`""` too), or a Module's class (`isModuleRead`); unknown for any
+ * other expression standing alone (a prop), and for `x && "a"` where x fails, as x may be `0` or `""`.
+ */
+export function presences(tree: ClassTree, isModuleRead: (text: string, at?: number) => boolean = () => false): Presence[] {
+  const count = (node: ClassTree): number => {
+    switch (node.kind) {
+      case "literal":
+      case "opaque":
+        return 1;
+      case "maybe":
+        return 1 + count(node.item);
+      case "either":
+        return node.items.reduce((sum, item) => sum + count(item), 0);
+      case "all":
+        return node.items.reduce((product, item) => product * count(item), 1);
+    }
+  };
+  const go = (node: ClassTree): Presence[] => {
+    switch (node.kind) {
+      case "literal":
+        return [true];
+      case "opaque":
+        return [isModuleRead(node.text, node.at) ? true : "unknown"];
+      case "maybe":
+        return [node.none ? false : "unknown", ...go(node.item)];
+      case "either":
+        return node.items.flatMap(go);
+      case "all":
+        return node.none ? [false] : Array.from({ length: count(node) }, () => true);
     }
   };
   return go(tree);

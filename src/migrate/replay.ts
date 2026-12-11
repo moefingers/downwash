@@ -1915,14 +1915,19 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
     const own = new Set(files.flatMap((file) => [...file.own]));
     const verifyContext: VerifyContext = { ...context, own, layers: layerOrder };
     const mapper: TokenMap = tokenMapper(ledgerless, undefined, false, own);
-    const utilitiesLayer = (entries: Entry[]) => entries.map((entry) => ({ ...entry, layer: UTILITIES }));
-    // Utilities on the element as the model writes them. An important one (`p-4!`) keeps its weight, as it does in Tailwind's sheet.
+    // Tailwind's utilities stand in the stylesheet where it writes them, its kept classes in their own places there
+    // (verify's utilitiesOrder); before them where it doesn't say.
+    const utilitiesAt = globalSheet()?.utilitiesAt;
+    const utilitiesStart = utilitiesAt === undefined ? 0 : KEPT_ORDER + utilitiesAt;
+    const utilitiesLayer = (entries: Entry[]) => entries.map((entry) => ({ ...entry, order: utilitiesStart + entry.order, layer: UTILITIES }));
+    // Utilities on the element as the model writes them. An important one (`p-4!`) keeps its weight, as it does in Tailwind's
+    // sheet, after the others.
     const written = (tokens: string[]): Placed => {
       const strong = (token: string) => oracle.classCss(token)?.entries.some((entry) => entry.decls.some((decl) => decl.important)) ?? false;
       const normal = writeRules(entriesFor(oracle, tokens.filter((token) => !strong(token))), oracle, mapper);
       const important = writeRules(entriesFor(oracle, tokens.filter(strong)), oracle, mapper).map((entry) => ({
         ...entry,
-        order: SHEET_GAP / 4 + entry.order,
+        order: (utilitiesAt === undefined ? SHEET_GAP / 4 : normal.length) + entry.order,
         decls: entry.decls.map((decl) => ({ ...decl, important: true })),
       }));
       return { sheet: GLOBAL, entries: utilitiesLayer([...normal, ...important]) };
@@ -2088,15 +2093,22 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
         }
         return order.map(sheetLabel).join(" before ");
       };
-      const flatten = (groups: Placed[], order: string[]): Entry[] => {
+      const positions = (order: string[]): Map<string, number> => {
         const position = new Map(order.map((sheet, index) => [sheet, index]));
         for (const sheet of all) if (!position.has(sheet)) position.set(sheet, position.size);
+        return position;
+      };
+      const flatten = (groups: Placed[], order: string[]): Entry[] => {
+        const position = positions(order);
         return groups.flatMap(({ sheet, entries }) => entries.map((entry) => ({ ...entry, order: position.get(sheet)! * SHEET_GAP + entry.order })));
       };
+      // What the project's base layer gives every element stands in the stylesheet right after the import that brings
+      // Tailwind's reset (verify's baselineOrder).
+      const baselineAt = (order: string[]): number => (positions(order).get(GLOBAL) ?? -1) * SHEET_GAP + KEPT_ORDER + (globalSheet()?.afterReset ?? 0) - 0.5;
 
       compared = true;
       // The model must give the element as it is before it can say what changes.
-      const itself = compareEntries(flatten(oldSide, orders[0]!), flatten([written(before), ...fixed], orders[0]!), verifyContext, where);
+      const itself = compareEntries(flatten(oldSide, orders[0]!), flatten([written(before), ...fixed], orders[0]!), verifyContext, where, undefined, baselineAt(orders[0]!));
       const cutAt = (cut: { at: string[]; states: string[] }[], when: string) => {
         if (cut.length === 0) return;
         const named = cut.map((condition) => [...condition.at, ...condition.states].join(" ")).join("; ");
@@ -2113,7 +2125,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
       for (const run of runs) {
         const seen = new Map<string, { difference: Difference; orders: number[] }>();
         orders.forEach((order, index) => {
-          const result = compareEntries(flatten(oldSide, order), flatten(run.groups, order), verifyContext, where);
+          const result = compareEntries(flatten(oldSide, order), flatten(run.groups, order), verifyContext, where, undefined, baselineAt(order));
           cutAt(result.cut, `when the ${run.scenario} converts`);
           for (const reason of result.unproved) say("unmodelled", `when the ${run.scenario} converts, ${reason}`);
           for (const difference of result.differences) {

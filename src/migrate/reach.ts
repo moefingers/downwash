@@ -19,9 +19,8 @@ import { globalsUnwrapped, kindOf, readModule, type ElementRule, type ModuleRule
 import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
-import type { Oracle } from "./oracle.ts";
-import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
-import { compareEntries, newValues, unset, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { builtCouldReach, combinations, presences, readSites, splitBuilt, type BuiltName, type ClassTree, type Presence, type Site } from "./sites.ts";
+import { baselineOrder, compareEntries, newValues, unsetReading, utilitiesOrder, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -271,9 +270,11 @@ export interface Element {
    */
   closed: boolean;
   line: number;
-  /** Each attribute: its text when a literal, true when bare, null when an expression. */
+  /** Each attribute: its text when a literal, true when bare, null when an expression or a spread after it may pass another. */
   attributes: Map<string, string | true | null>;
   spread: boolean;
+  /** A spread after its className, which may pass another or none. */
+  spreadOverClass?: boolean;
   /** Its `className` site, when it has one. */
   site?: SiteView;
   /** Whether it's the first, the last child of its parent, as far as the JSX shows. */
@@ -299,9 +300,12 @@ interface Side {
   tokens: string[];
   /** Its other rules: kept global classes, Module classes. */
   extra: Entry[];
-  /** The words its class attribute holds, and whether more it can't see join them (a prop, a Module's hashed name). */
+  /** The words its class attribute holds; whether more it can't see join them (a prop, a name built at run time); whether a Module's class does. */
   words: string[];
   open: boolean;
+  hashed: boolean;
+  /** Whether it writes a class attribute at all (sites.ts presences). */
+  present: Presence;
   /**
    * Why some of its rules can't all be known: a sheet its Module classes' Modules import that wasn't read, a
    * class neither the project's stylesheet nor Tailwind defines.
@@ -357,15 +361,17 @@ export interface ReachInput {
   projectRules: (word: string) => { entries: Entry[]; unknown?: string };
   /** Whether the project's stylesheet has a class starting so whose rules style other elements than its own. */
   projectReaches: (start: string) => boolean;
-  /** Whether an opaque part reads a Module. */
-  isStyleRead: (text: string) => boolean;
-  /** The rules that name no class each side's document loads, in its order (verify's). */
-  elementRules: { old: PlacedRule[]; new: PlacedRule[] };
+  /** Whether an opaque part of one side's tree reads a Module, as the names where it stands (`at`) are bound. */
+  isStyleRead: (text: string, side: "old" | "new", at?: number) => boolean;
+  /** The rules that name no class the sides' documents load, paired (pairRules), and those with an at-rule this reader doesn't read. */
+  elementRules: { pairs: RulePair[]; unread: PlacedRule[] };
 }
 
 export interface ReachReport {
   differences: Difference[];
   unproved: { line: number; reason: string; site?: string }[];
+  /** The class sites, by id, whose rules a difference or a row here is about: none of them proves. */
+  sites: number[];
 }
 
 const UTILITIES = "utilities";
@@ -373,15 +379,20 @@ const UTILITIES = "utilities";
 const CAP = 256;
 
 function opaqueParts(tree: ClassTree): string[] {
+  return opaquePieces(tree).map((piece) => piece.text);
+}
+
+/** A tree's parts this file can't see, each with where it stands in its file. */
+function opaquePieces(tree: ClassTree): { text: string; at?: number }[] {
   switch (tree.kind) {
     case "opaque":
-      return [tree.text];
+      return [tree.at === undefined ? { text: tree.text } : { text: tree.text, at: tree.at }];
     case "literal":
       return [];
     case "maybe":
-      return opaqueParts(tree.item);
+      return opaquePieces(tree.item);
     default:
-      return tree.items.flatMap(opaqueParts);
+      return tree.items.flatMap(opaquePieces);
   }
 }
 
@@ -393,8 +404,12 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const newCombos = input.readModules(tree, "new");
   if (!oldCombos || oldCombos.length !== newCombos.length) return { site, line, combos: null, changed: true };
   const oldModules = input.readModules(site.tree, "old");
-  const opaqueOld = opaqueParts(site.tree).some((text) => !input.isStyleRead(text));
-  const opaqueNew = opaqueParts(tree).some((text) => !input.isStyleRead(text));
+  const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
+  const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
+  const present = {
+    old: presences(site.tree, (text, at) => input.isStyleRead(text, "old", at)),
+    new: presences(tree, (text, at) => input.isStyleRead(text, "new", at)),
+  };
   const known = (word: string) => Boolean(oracle.classCss(word));
   let changed = false;
   const combos = oldCombos.map((combo, index): Combo | null => {
@@ -428,24 +443,26 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const { whole, built } = splitBuilt(combo);
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
     // Each word's rules from the project's stylesheet, Tailwind's name or not, as verify reads them.
-    const sideOf = (tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean): Side => {
+    const sideOf = (tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, hashed: boolean, present: Presence): Side => {
       const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word));
       return {
         tokens,
         extra: [...found.flatMap((row) => row.entries), ...module.entries],
         words: all,
         open: open || built.length > 0,
+        hashed,
+        present,
         unknown: [...module.unread, ...found.flatMap((row) => (row.unknown ? [row.unknown] : []))],
         built,
       };
     };
     const view: Combo = {
       text,
-      old: sideOf(words.filter(known), words, oldModule, opaqueOld || before.classes.length > 0),
-      new: sideOf(stayed, [...stayed, ...keptNew], newModule, opaqueNew || after.classes.length > 0),
+      old: sideOf(words.filter(known), words, oldModule, opaqueOld, before.classes.length > 0, present.old[index] ?? "unknown"),
+      new: sideOf(stayed, [...stayed, ...keptNew], newModule, opaqueNew, after.classes.length > 0, present.new[index] ?? "unknown"),
     };
     const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
-    if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra)) changed = true;
+    if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra) || view.old.present !== view.new.present) changed = true;
     return view;
   });
   return { site, line, combos, changed };
@@ -464,21 +481,36 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
     const opening = t.isJsxElement(node) ? node.openingElement : node;
     const tag = opening.tagName.getText(file);
     const attributes = new Map<string, string | true | null>();
-    let spread = false;
-    for (const property of opening.attributes.properties) {
-      if (t.isJsxSpreadAttribute(property)) {
-        spread = true;
-        continue;
-      }
+    const properties = opening.attributes.properties;
+    // A spread written after an attribute may pass that one too, or drop it: what the attribute says is unknown.
+    const lastSpread = properties.reduce((last, property, index) => (t.isJsxSpreadAttribute(property) ? index : last), -1);
+    let spreadOverClass = false;
+    properties.forEach((property, index) => {
+      if (t.isJsxSpreadAttribute(property)) return;
       const name = property.name.getText(file);
       const init = property.initializer;
-      if (!init) attributes.set(name, true);
+      if (index < lastSpread) {
+        attributes.set(name, null);
+        if (name === "className" || name === "class") spreadOverClass = true;
+      } else if (!init) attributes.set(name, true);
       else if (t.isStringLiteral(init)) attributes.set(name, init.text);
       else if (t.isJsxExpression(init) && init.expression && t.isStringLiteralLike(init.expression)) attributes.set(name, init.expression.text);
       else attributes.set(name, null);
-    }
+    });
     const intrinsic = isIntrinsic(tag);
-    const element: Element = { node, opening, tag, intrinsic, closed: intrinsic || passThrough.includes(tag), line: lineOf(opening), attributes, spread, first: "unknown", last: "unknown" };
+    const element: Element = {
+      node,
+      opening,
+      tag,
+      intrinsic,
+      closed: intrinsic || passThrough.includes(tag),
+      line: lineOf(opening),
+      attributes,
+      spread: lastSpread >= 0,
+      ...(spreadOverClass ? { spreadOverClass } : {}),
+      first: "unknown",
+      last: "unknown",
+    };
     elements.set(node, element);
     byOpening.set(opening, element);
     return element;
@@ -620,7 +652,8 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
       const element = kid.element;
       const side = (others: Kid[]): Tri => {
         if (kid.repeated) return "unknown";
-        if (others.some((other) => "element" in other && !other.dynamic)) return false;
+        // A component may render nothing: only an element the file shows rendering settles it.
+        if (others.some((other) => "element" in other && !other.dynamic && other.element.closed)) return false;
         return others.length === 0 ? true : "unknown";
       };
       const first = side(kids.slice(0, index));
@@ -653,7 +686,10 @@ function parentsOf(all: Element[], kidsOf: (element: Element) => Kid[]): Map<Ele
   for (const parent of all) {
     if (!parent.closed) continue;
     for (const kid of kidsOf(parent)) {
-      if ("element" in kid) parents.set(kid.element, [...(parents.get(kid.element) ?? []), parent]);
+      if (!("element" in kid)) continue;
+      const list = parents.get(kid.element);
+      if (list) list.push(parent);
+      else parents.set(kid.element, [parent]);
     }
   }
   return parents;
@@ -675,7 +711,15 @@ export function placements(t: typeof ts, file: ts.SourceFile, passThrough: strin
 /** The class attribute an element has on one side of one combination. */
 export interface Classes {
   words: string[];
+  /** More the file can't see join them: a prop, a name built at run time. Any word may be among them. */
   open: boolean;
+  /** A Module's class joins them: a name the bundler writes, never a word of yours, though it may hold one's letters. */
+  hashed?: boolean;
+  /**
+   * Whether it has a class attribute at all: as its site's combination writes one (sites.ts presences); with no class
+   * site, none, or unknown where a spread may pass one. Present unless said.
+   */
+  present?: Presence;
 }
 
 function and(a: Tri, b: Tri): Tri {
@@ -720,6 +764,67 @@ function attributeMatches(op: string | undefined, actual: string, wanted: string
 /** What reading a selector against an element knows of it. */
 type Facts = Pick<Element, "tag" | "intrinsic" | "attributes" | "spread" | "first" | "last">;
 
+/** JSX props React writes as an attribute of another name. */
+const DOM_NAMES: Record<string, string> = {
+  className: "class",
+  htmlFor: "for",
+  acceptCharset: "accept-charset",
+  httpEquiv: "http-equiv",
+  defaultValue: "value",
+  defaultChecked: "checked",
+  xlinkActuate: "xlink:actuate",
+  xlinkArcrole: "xlink:arcrole",
+  xlinkHref: "xlink:href",
+  xlinkRole: "xlink:role",
+  xlinkShow: "xlink:show",
+  xlinkTitle: "xlink:title",
+  xlinkType: "xlink:type",
+  xmlBase: "xml:base",
+  xmlLang: "xml:lang",
+  xmlSpace: "xml:space",
+  xmlnsXlink: "xmlns:xlink",
+};
+/** SVG's presentation attributes: React writes these props hyphenated (`strokeWidth` is `stroke-width`), on any element. */
+const HYPHENATED = new Set([
+  "accentHeight", "alignmentBaseline", "arabicForm", "baselineShift", "capHeight", "clipPath", "clipRule", "colorInterpolation",
+  "colorInterpolationFilters", "colorProfile", "colorRendering", "dominantBaseline", "enableBackground", "fillOpacity", "fillRule",
+  "floodColor", "floodOpacity", "fontFamily", "fontSize", "fontSizeAdjust", "fontStretch", "fontStyle", "fontVariant", "fontWeight",
+  "glyphName", "glyphOrientationHorizontal", "glyphOrientationVertical", "horizAdvX", "horizOriginX", "imageRendering",
+  "letterSpacing", "lightingColor", "markerEnd", "markerMid", "markerStart", "overlinePosition", "overlineThickness", "paintOrder",
+  "pointerEvents", "renderingIntent", "shapeRendering", "stopColor", "stopOpacity", "strikethroughPosition",
+  "strikethroughThickness", "strokeDasharray", "strokeDashoffset", "strokeLinecap", "strokeLinejoin", "strokeMiterlimit",
+  "strokeOpacity", "strokeWidth", "textAnchor", "textDecoration", "textRendering", "underlinePosition", "underlineThickness",
+  "unicodeBidi", "unicodeRange", "unitsPerEm", "vAlphabetic", "vHanging", "vIdeographic", "vMathematical", "vectorEffect",
+  "vertAdvY", "vertOriginX", "vertOriginY", "wordSpacing", "writingMode", "xHeight",
+]);
+
+/**
+ * Props React writes as an attribute on some elements only: `defaultValue` and `defaultChecked` on an `<input>` alone
+ * (a `<textarea>`'s is its text, a `<select>`'s picks an option), and `value` on every element but a `<textarea>` or a
+ * `<select>`, which take it as their state.
+ */
+const WRITTEN_ON: Record<string, (tag: string) => boolean> = {
+  defaultValue: (tag) => tag === "input",
+  defaultChecked: (tag) => tag === "input",
+  value: (tag) => tag !== "textarea" && tag !== "select",
+};
+
+/** The DOM attribute React writes for a JSX prop on an element of a tag, lowercased, as an attribute selector compares an HTML one; undefined where it writes none. */
+function domName(prop: string, tag: string): string | undefined {
+  const writes = WRITTEN_ON[prop];
+  if (writes && !writes(tag.toLowerCase())) return undefined;
+  const known = DOM_NAMES[prop];
+  if (known) return known;
+  if (HYPHENATED.has(prop)) return prop.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+  return prop.toLowerCase();
+}
+
+/** What an element's JSX says of the attribute with this DOM name (lowercased): undefined where no prop sets it. */
+function domAttribute(element: Facts, name: string): string | true | null | undefined {
+  for (const [prop, value] of element.attributes) if (domName(prop, element.tag) === name) return value;
+  return undefined;
+}
+
 /** Whether one simple selector holds for an element; classes undefined where the side isn't known yet. */
 function simpleHolds(simple: string, element: Facts, classes: Classes | undefined): Tri {
   if (simple === "*") return true;
@@ -727,6 +832,7 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
   if (/^[a-zA-Z]/.test(simple)) return element.intrinsic ? simple.toLowerCase() === element.tag.toLowerCase() : "unknown";
   if (simple.startsWith(".")) {
     if (!classes) return "unknown";
+    if (classes.present === false) return false;
     const name = simple.slice(1).replace(/\\(.)/g, "$1");
     if (classes.words.includes(name)) return true;
     return classes.open ? "unknown" : false;
@@ -741,16 +847,20 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     const insensitive = flag === "i";
     if (name === "class") {
       if (!classes) return "unknown";
+      // No class attribute: nothing about it holds, `[class]` itself neither; one a spread may pass, unknown.
+      if (classes.present === false) return false;
+      if (classes.present === "unknown") return "unknown";
       const text = classes.words.join(" ");
+      const more = classes.open || Boolean(classes.hashed);
       if (attributeMatches(op, text, wanted, insensitive)) {
         // More classes can only add to a containing match; an exact or anchored one they could break.
-        return !classes.open || op === undefined || op === "~=" || op === "*=" ? true : "unknown";
+        return !more || op === undefined || op === "~=" || op === "*=" ? true : "unknown";
       }
-      return classes.open ? "unknown" : false;
+      // A Module's name is never one of your words (`~=`), but may hold its letters or start the attribute.
+      return classes.open || (classes.hashed && op !== "~=") ? "unknown" : false;
     }
     if (!element.intrinsic) return "unknown";
-    const jsxName = name === "for" ? "htmlFor" : name;
-    const value = element.attributes.has(jsxName) ? element.attributes.get(jsxName) : element.attributes.get(rawName!);
+    const value = domAttribute(element, name);
     if (value === undefined) return element.spread ? "unknown" : false;
     if (value === null) return "unknown";
     return attributeMatches(op, value === true ? "" : value, wanted, insensitive);
@@ -822,12 +932,13 @@ function compoundOn(simples: string[], element: Facts, classes: Classes | undefi
   return { pseudo, open };
 }
 
-// Rules that name no class: `h1`, `[data-open]`, `*`, `article p`, `:where(h1)`. Each styles whatever element it
-// matches, so it ranks on each element of the file it lands on, against that element's own rules and every rule
-// reaching it. A part of its selector the file shows but can't settle (an attribute an expression sets, a state) is a
-// condition the element is compared in both ways, as a variant's is. A part only the page around the file can settle
-// (an ancestor or a sibling outside it, the tag of an element the file doesn't show) is compared on its own, and said
-// where it changes what wins, as what a rule reaches that the file can't show is.
+// Rules that name no class: `h1`, `[data-open]`, `*`, `article p`, `:where(h1)`, and `:is(h1, .title)`, which names one
+// only as an alternative. Each styles whatever element it matches, so it ranks on each element of the file it lands
+// on, against that element's own rules and every rule reaching it. A part of its selector the file shows but can't
+// settle (an attribute an expression sets, a state) is a condition the element is compared in both ways, as a
+// variant's is. A part only the page around the file can settle (an ancestor or a sibling outside it, the tag of an
+// element the file doesn't show) is compared over the rest, and said where it changes what wins, as what a rule
+// reaches that the file can't show is.
 
 /** A rule that names no class as one side's document holds it: its order there, and its selector's weight. */
 export interface PlacedRule extends ElementRule {
@@ -869,21 +980,6 @@ function partsOf(selector: string): Part[] | null {
   }
   parsedSelectors.set(selector, parts);
   return parts;
-}
-
-const boxOfSelector = new Map<string, string>();
-
-/** The box a rule that names no class styles where it lands: "" for the element (or where its selector can't be read), else its pseudo-element. */
-export function boxOf(selector: string): string {
-  let box = boxOfSelector.get(selector);
-  if (box === undefined) {
-    const parts = partsOf(selector);
-    const simples = parts && splitCompound(parts.at(-1)!.compound);
-    const at = simples ? simples.findIndex((simple) => isPseudoElement(simple) || LEGACY_PSEUDO.test(simple)) : -1;
-    box = simples && at >= 0 ? simples.slice(at).map(asPseudo).join("") : "";
-    boxOfSelector.set(selector, box);
-  }
-  return box;
 }
 
 /** 1 for a compound that is the page's root (`html`, `:root`), 2 for its `body`, 0 for anything else. */
@@ -1006,109 +1102,240 @@ export function landOn(
   return { pseudo, states, ...(why.length > 0 ? { uncertain: why.join(", and ") } : {}) };
 }
 
-/** A rule that names no class with the entry it ranks as on one side, and, where only the page around the file says whether it lands, why. */
-export interface RuleEntry {
-  rule: PlacedRule;
-  entry: Entry;
+/** Where a rule that names no class lands on an element (landOn): its box, its states, and why only the page around says, where that's so. */
+export interface RuleLanding {
+  pseudo: string;
+  states: string[];
   uncertain?: string;
 }
 
-/** A rule's identity across the sides: its twin on the other side says the same. */
-const ruleKey = (rule: ElementRule) => JSON.stringify([rule.selector, rule.at, rule.layer ?? null, rule.decls]);
-
 /**
- * The rules that name no class, of those that may land on an element, that could change what it ends up with, per
- * side. For each longhand one sets: it loses on a side where something setting it there outranks it and holds
- * wherever it does, wins where nothing does, and otherwise loses in the conditions of what does. It counts where that
- * differs between the sides, or where it wins on both and sets a custom property the element's rules read. One that
- * fares alike on both sides gives both the same wherever it wins, and nothing where it loses, so leaving it out changes
- * no comparison. Where one side sets the longhand and outranks it, and nothing sets it on the other, that side's rule
- * shows either way and the other reads as unset: it counts only where it gives otherwise than unset says. A rule only
- * one side loads counts.
+ * A rule that names no class, with its twin where the other side loads it too (the same selector, conditions, layer
+ * and declarations): read once per proof.
  */
-export function relevantRules<T extends RuleEntry>(sides: { old: T[]; new: T[] }, others: { old: Entry[]; new: Entry[] }, layers: LayerOrder | undefined): { old: T[]; new: T[] } {
-  const settersOf = (entries: Entry[]) => {
-    const out = new Map<string, { entry: Entry; decl: Decl }[]>();
-    for (const entry of entries) {
-      for (const decl of entry.decls) for (const longhand of longhandsOf(decl.prop)) out.set(longhand, [...(out.get(longhand) ?? []), { entry, decl }]);
-    }
-    return out;
-  };
-  const setters = { old: settersOf(others.old), new: settersOf(others.new) };
-  const reads = new Set([...others.old, ...others.new].flatMap((entry) => entry.decls.flatMap((decl) => [...decl.value.matchAll(/var\(\s*(--[\w-]+)/g)].map((match) => match[1]!))));
-  /** How a rule fares for one longhand on one side: "unset" where nothing there sets it, "wins", "loses", or the conditions it loses in. */
-  const fares = (side: "old" | "new", item: RuleEntry, decl: Decl, longhand: string): string => {
-    const all = setters[side].get(longhand) ?? [];
-    if (all.length === 0) return "unset";
-    const over = all.filter((setter) => outranks(setter, { entry: item.entry, decl }, layers));
-    if (over.length === 0) return "wins";
-    if (over.some((setter) => holdsIn(setter.entry, item.entry))) return "loses";
-    return JSON.stringify([...new Set(over.map((setter) => conditionKey(setter.entry)))].sort());
-  };
-  /** Whether a declaration gives a longhand otherwise than the comparison reads it where nothing sets it (unset). */
-  const unlike = (decl: Decl, longhand: string): boolean => {
-    const fallback = unset(longhand);
-    if (fallback === undefined) return false;
-    const parts = expand(canonical(decl.prop), decl.value).filter(([prop]) => longhandsOf(prop).includes(longhand));
-    const value = parts.length === 1 && longhandsOf(parts[0]![0]).length === 1 ? parts[0]![1] : undefined;
-    return value === undefined || (value !== fallback && comparable(value) !== fallback);
-  };
-  const free = (status: string) => status === "unset" || status === "wins";
-  const counts = (before: RuleEntry, after: RuleEntry) =>
-    before.rule.decls.some((decl) =>
-      longhandsOf(decl.prop).some((longhand) => {
-        const x = fares("old", before, decl, longhand);
-        const y = fares("new", after, decl, longhand);
-        if (free(x) && free(y)) return longhand.startsWith("--") && reads.has(longhand);
-        if (x === "unset" || y === "unset") return unlike(decl, longhand);
-        return x !== y;
-      }),
-    );
-  // Each rule paired with its twin on the other side, in order; one left over is one side's alone.
-  const twins = new Map<string, T[]>();
-  for (const item of sides.new) twins.set(ruleKey(item.rule), [...(twins.get(ruleKey(item.rule)) ?? []), item]);
-  const out = { old: [] as T[], new: [] as T[] };
-  for (const item of sides.old) {
-    const twin = twins.get(ruleKey(item.rule))?.shift();
-    if (!twin) out.old.push(item);
-    else if (counts(item, twin)) {
-      out.old.push(item);
-      out.new.push(twin);
-    }
+export interface RulePair {
+  old?: PlacedRule;
+  new?: PlacedRule;
+  selector: string;
+  /** The longhands its declarations set. */
+  longhands: Set<string>;
+  /** Where it lands turns on the element's classes: it selects on the class attribute, or names a class as an alternative. */
+  byClass: boolean;
+}
+
+/** Each side's rules that name no class, each paired with its twin in order; one only a side loads stands alone. */
+export function pairRules(old: PlacedRule[], next: PlacedRule[]): RulePair[] {
+  const key = (rule: ElementRule) => JSON.stringify([rule.selector, rule.at, rule.layer ?? null, rule.decls, rule.unread ?? null]);
+  const twins = new Map<string, PlacedRule[]>();
+  for (const rule of next) {
+    const list = twins.get(key(rule));
+    if (list) list.push(rule);
+    else twins.set(key(rule), [rule]);
   }
-  for (const rest of twins.values()) out.new.push(...rest);
+  const pair = (before: PlacedRule | undefined, after: PlacedRule | undefined): RulePair => {
+    const rule = (before ?? after)!;
+    return {
+      ...(before ? { old: before } : {}),
+      ...(after ? { new: after } : {}),
+      selector: rule.selector,
+      longhands: new Set(rule.decls.flatMap((decl) => longhandsOf(decl.prop))),
+      byClass: /class|\./i.test(rule.selector),
+    };
+  };
+  const out: RulePair[] = [];
+  for (const rule of old) out.push(pair(rule, twins.get(key(rule))?.shift()));
+  for (const rest of twins.values()) for (const rule of rest) out.push(pair(undefined, rule));
   return out;
 }
 
-const differenceKey = (row: Difference) => JSON.stringify([row.theme, row.subject, row.condition, row.prop, row.before, row.after]);
+/** Why a rule that names no class, with an at-rule this reader doesn't read in or around it, leaves an element unproved. */
+export function unreadReason(rule: ElementRule, element = "the element"): string {
+  return `${rule.unread} isn't read here, so what \`${rule.selector}\` gives ${element} can't be compared`;
+}
+
+/** A rule that names no class as it lands on one side: the entry it ranks as, its box, whether it counts itself, and why only the page around says, where that's so. */
+export interface Landed {
+  pair: RulePair;
+  entry: Entry;
+  box: string;
+  counts: boolean;
+  uncertain?: string;
+}
+
+const sameLanding = (a: RuleLanding, b: RuleLanding) =>
+  a.pseudo === b.pseudo && a.uncertain === b.uncertain && a.states.length === b.states.length && a.states.every((state, index) => state === b.states[index]);
+
+type Setters = Map<string, { entry: Entry; decl: Decl }[]>;
 
 /**
- * A comparison with the rules that name no class that land on the element (relevantRules first): those that land for
- * certain, or in a state, ranked in it; each that lands only where the page around the file says, compared on its own
- * over those, and returned with the properties where it changes what wins.
+ * The rules that name no class to rank on an element, each landed first on each side (`land`). A twin that lands
+ * otherwise on the two sides (on one alone, on another box, in other states, or only as the page says on one) counts.
+ * One that lands alike counts where it fares otherwise against the element's own rules on its box. For each longhand it
+ * sets: it loses on a side where something setting it there outranks it and holds wherever it does, wins where nothing
+ * does, and otherwise loses in the conditions of what does. It counts where that differs between the sides; where it
+ * wins on both and sets a custom property the element's rules read; or where one side leaves the longhand unset, the
+ * other's rules outrank it, and it gives otherwise than the comparison reads an unset longhand there (`reading`: the
+ * project's base layer, the reset), or the comparison reads nothing there. Every other rule landed for certain alike
+ * that sets a longhand a counted one sets on its box is kept too, as it may outrank that one there. A rule left out
+ * gives both sides the same wherever it wins and nothing where it loses: leaving it out can never hide a difference, and
+ * can show one the page doesn't where it would win over rules that differ.
  */
-export function withElementRules(
+export function rankOn(
+  pairs: RulePair[],
+  land: (side: "old" | "new", rule: PlacedRule, pair: RulePair) => RuleLanding | false,
+  entryOf: (rule: PlacedRule, landing: RuleLanding) => Entry,
+  others: (side: "old" | "new", box: string) => Entry[],
+  layers: LayerOrder | undefined,
+  reading: (longhand: string, box: string) => string | undefined,
+): { old: Landed[]; new: Landed[] } {
+  const boxes = new Map<string, { old: Setters; new: Setters; reads: Set<string> }>();
+  /** The element's own rules on a box, per longhand they set, and the custom properties they read: read once per box. */
+  const on = (box: string) => {
+    let found = boxes.get(box);
+    if (!found) {
+      const reads = new Set<string>();
+      const index = (entries: Entry[]): Setters => {
+        const out: Setters = new Map();
+        for (const entry of entries) {
+          for (const decl of entry.decls) {
+            for (const match of decl.value.matchAll(/var\(\s*(--[\w-]+)/g)) reads.add(match[1]!);
+            for (const longhand of longhandsOf(decl.prop)) {
+              const list = out.get(longhand);
+              if (list) list.push({ entry, decl });
+              else out.set(longhand, [{ entry, decl }]);
+            }
+          }
+        }
+        return out;
+      };
+      found = { old: index(others("old", box)), new: index(others("new", box)), reads };
+      boxes.set(box, found);
+    }
+    return found;
+  };
+  /** How a rule fares for one longhand on one side: "unset" where nothing there sets it, "wins", "loses", or the conditions it loses in. */
+  const fares = (setters: Setters, entry: Entry, decl: Decl, longhand: string): string => {
+    const all = setters.get(longhand);
+    if (!all) return "unset";
+    const over = all.filter((setter) => outranks(setter, { entry, decl }, layers));
+    if (over.length === 0) return "wins";
+    if (over.some((setter) => holdsIn(setter.entry, entry))) return "loses";
+    return JSON.stringify([...new Set(over.map((setter) => conditionKey(setter.entry)))].sort());
+  };
+  /**
+   * Whether a declaration gives a longhand of a box otherwise than the comparison reads it where nothing sets it
+   * (`reading`): so wherever it reads nothing, or the declaration can't be read for that longhand alone.
+   */
+  const unlike = (decl: Decl, longhand: string, box: string): boolean => {
+    const fallback = reading(longhand, box);
+    if (fallback === undefined) return true;
+    const parts = expand(canonical(decl.prop), decl.value).filter(([prop]) => longhandsOf(prop).includes(longhand));
+    const value = parts.length === 1 && longhandsOf(parts[0]![0]).length === 1 ? parts[0]![1] : undefined;
+    return value === undefined || (value !== fallback && comparable(value) !== comparable(fallback));
+  };
+  const free = (status: string) => status === "unset" || status === "wins";
+  const counts = (rule: PlacedRule, before: Landed, after: Landed) => {
+    const box = on(before.box);
+    return rule.decls.some((decl) =>
+      longhandsOf(decl.prop).some((longhand) => {
+        const x = fares(box.old, before.entry, decl, longhand);
+        const y = fares(box.new, after.entry, decl, longhand);
+        if (free(x) && free(y)) return longhand.startsWith("--") && box.reads.has(longhand);
+        if (x === "unset" || y === "unset") return unlike(decl, longhand, before.box);
+        return x !== y;
+      }),
+    );
+  };
+  const out = { old: [] as Landed[], new: [] as Landed[] };
+  /** Per box, the longhands a counted rule sets there. */
+  const wanted = new Map<string, Set<string>>();
+  const want = (box: string, longhands: Set<string>) => {
+    let set = wanted.get(box);
+    if (!set) wanted.set(box, (set = new Set()));
+    for (const longhand of longhands) set.add(longhand);
+  };
+  const alike: { old: Landed; new: Landed }[] = [];
+  for (const pair of pairs) {
+    if ((pair.old ?? pair.new)!.unread) continue;
+    const before = pair.old ? land("old", pair.old, pair) : false;
+    const after = pair.new ? land("new", pair.new, pair) : false;
+    if (!before && !after) continue;
+    const landed = (rule: PlacedRule, at: RuleLanding): Landed => ({ pair, entry: entryOf(rule, at), box: at.pseudo, counts: true, ...(at.uncertain ? { uncertain: at.uncertain } : {}) });
+    const o = before ? landed(pair.old!, before) : undefined;
+    const n = after ? landed(pair.new!, after) : undefined;
+    if (o && n && before && after && sameLanding(before, after) && !counts(pair.old!, o, n)) {
+      if (!o.uncertain) alike.push({ old: { ...o, counts: false }, new: { ...n, counts: false } });
+      continue;
+    }
+    if (o) {
+      out.old.push(o);
+      want(o.box, pair.longhands);
+    }
+    if (n) {
+      out.new.push(n);
+      want(n.box, pair.longhands);
+    }
+  }
+  for (const row of alike) {
+    const set = wanted.get(row.old.box);
+    if (!set || ![...row.old.pair.longhands].some((longhand) => set.has(longhand))) continue;
+    out.old.push(row.old);
+    out.new.push(row.new);
+  }
+  return out;
+}
+
+/** A difference by what changes, its condition aside: one a comparison already shows, under another condition too. */
+const changeKey = (row: Difference) => JSON.stringify([row.theme, row.subject, row.prop, row.before, row.after]);
+
+/**
+ * A comparison with the ranked rules (rankOn): those landed for certain, or in a state, in it. Those that land only where
+ * the page around the file says are compared over those, as few at once as keep them apart: rules that set no longhand
+ * in common, and no custom property, share one comparison. Each is returned with the properties it sets where what wins
+ * changes past what the comparison without them shows.
+ */
+export function compareRanked(
   run: (oldExtra: Entry[], newExtra: Entry[]) => Comparison,
-  landed: { old: RuleEntry[]; new: RuleEntry[] },
+  landed: { old: Landed[]; new: Landed[] },
 ): { result: Comparison; uncertain: { selector: string; why: string; props: string[] }[] } {
-  const sure = (list: RuleEntry[]) => list.filter((item) => !item.uncertain).map((item) => item.entry);
-  const base = { old: sure(landed.old), new: sure(landed.new) };
-  const result = run(base.old, base.new);
-  const known = new Set(result.differences.map(differenceKey));
-  const rows = new Map<string, { selector: string; why: string; old: Entry[]; new: Entry[] }>();
+  const base = { old: [] as Entry[], new: [] as Entry[] };
+  const rows = new Map<RulePair, { why: string; old: Entry[]; new: Entry[] }>();
   for (const side of ["old", "new"] as const) {
     for (const item of landed[side]) {
-      if (!item.uncertain) continue;
-      const row = rows.get(ruleKey(item.rule)) ?? { selector: item.rule.selector, why: item.uncertain, old: [], new: [] };
+      if (!item.uncertain) {
+        base[side].push(item.entry);
+        continue;
+      }
+      let row = rows.get(item.pair);
+      if (!row) rows.set(item.pair, (row = { why: item.uncertain, old: [], new: [] }));
       row[side].push(item.entry);
-      rows.set(ruleKey(item.rule), row);
+    }
+  }
+  const result = run(base.old, base.new);
+  if (rows.size === 0) return { result, uncertain: [] };
+  const known = new Set(result.differences.map(changeKey));
+  const custom = (longhands: Set<string>) => [...longhands].some((longhand) => longhand.startsWith("--"));
+  const groups: { pairs: RulePair[]; longhands: Set<string> }[] = [];
+  for (const pair of rows.keys()) {
+    const group = custom(pair.longhands) ? undefined : groups.find((each) => !custom(each.longhands) && ![...pair.longhands].some((longhand) => each.longhands.has(longhand)));
+    if (!group) groups.push({ pairs: [pair], longhands: new Set(pair.longhands) });
+    else {
+      group.pairs.push(pair);
+      for (const longhand of pair.longhands) group.longhands.add(longhand);
     }
   }
   const uncertain: { selector: string; why: string; props: string[] }[] = [];
-  for (const row of rows.values()) {
-    const alone = run([...base.old, ...row.old], [...base.new, ...row.new]);
-    const props = [...new Set(alone.differences.filter((difference) => !known.has(differenceKey(difference))).map((difference) => difference.prop))];
-    if (props.length > 0) uncertain.push({ selector: row.selector, why: row.why, props });
+  for (const group of groups) {
+    const extra = { old: [...base.old], new: [...base.new] };
+    for (const pair of group.pairs) {
+      extra.old.push(...rows.get(pair)!.old);
+      extra.new.push(...rows.get(pair)!.new);
+    }
+    const changes = run(extra.old, extra.new).differences.filter((difference) => !known.has(changeKey(difference)));
+    for (const pair of group.pairs) {
+      const props = [...new Set(changes.filter((difference) => longhandsOf(difference.prop).some((longhand) => pair.longhands.has(longhand))).map((difference) => difference.prop))];
+      if (props.length > 0) uncertain.push({ selector: pair.selector, why: rows.get(pair)!.why, props });
+    }
   }
   return { result, uncertain };
 }
@@ -1192,7 +1419,7 @@ function follow(
           else if (kid.element.closed) candidates.push({ element: kid.element, path: [...path, ...absent] });
           else note(`<${kid.element.tag}>`, kid.element);
           if (hop.combinator !== "+") continue;
-          if ("element" in kid && !kid.dynamic) break;
+          if ("element" in kid && !kid.dynamic && kid.element.closed) break;
           absent.push("element" in kid ? `no ${labelOf(kid.element)} before it` : `nothing from ${kid.unknown} before it`);
         }
       }
@@ -1243,11 +1470,12 @@ function boxed(entry: Entry, weight: number, pseudo: string, at: string[], state
   };
 }
 
-/** Each list's Tailwind classes ranked together, as one stylesheet holds them. */
-function jointUtilities(oracle: Oracle, lists: string[][]): Entry[][] {
+/** Each list's Tailwind classes ranked together, as one stylesheet holds them, where it writes them (utilitiesOrder). */
+function jointUtilities(context: VerifyContext, lists: string[][]): Entry[][] {
+  const { oracle } = context;
   const all = [...new Set(lists.flat())];
   const start = new Map<string, number>();
-  let n = 0;
+  let n = utilitiesOrder(context);
   for (const token of oracle.sorted(all)) {
     start.set(token, n);
     n += oracle.classCss(token)?.entries.length ?? 0;
@@ -1510,7 +1738,7 @@ function landingOf(
   const fromCaller: Entry[] = [];
   for (const combo of given?.combos ?? []) {
     if (!combo) return undefined;
-    for (const side of [combo.old, combo.new]) fromCaller.push(...jointUtilities(oracle, [side.tokens])[0]!, ...side.extra);
+    for (const side of [combo.old, combo.new]) fromCaller.push(...jointUtilities(context, [side.tokens])[0]!, ...side.extra);
   }
   const own = (entries: Entry[]) => asElementConditions(entries).filter((entry) => entry.subject === "" || entry.subject.startsWith("::"));
   // One the config says puts its className straight on one element (of a tag not known here).
@@ -1606,7 +1834,7 @@ function straightRoot(input: ReachInput, component: Element): RootClasses | unde
       if (project.unknown) return undefined;
       mine.extra.push(...project.entries);
     }
-    const [utilities] = jointUtilities(oracle, [mine.tokens]);
+    const [utilities] = jointUtilities(context, [mine.tokens]);
     if (asElementConditions([...utilities!, ...mine.extra]).some((entry) => readReach(entry) === null)) return undefined;
     if (own && JSON.stringify(own) !== JSON.stringify(mine)) return undefined;
     own = mine;
@@ -1629,8 +1857,15 @@ export function checkReach(input: ReachInput): ReachReport {
   const { oracle } = context;
   const differences: Difference[] = [];
   const unproved = new Map<string, { line: number; reason: string; site?: string }>();
+  /** The sites a difference or a row here is about. */
+  const touched = new Set<number>();
+  /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
+  const reading = unsetReading(context.config);
+  /** Where the project's base layer stands (verify's baselineOrder), as a box of no weight. */
+  const baselineAt = baselineOrder(context) + SHIFT;
   /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
   const report = (line: number, reason: string, view?: SiteView) => {
+    if (view) touched.add(view.site.id);
     const site = view ? siteKey(view.site.node, oldFile, t) : undefined;
     // One row per line, site and reason: two sites on one line with the same reason are two rows.
     unproved.set(JSON.stringify([line, site ?? null, reason]), { line, reason, ...(site !== undefined ? { site } : {}) });
@@ -1671,7 +1906,7 @@ export function checkReach(input: ReachInput): ReachReport {
         // Most sites have no rule that leaves the element: nothing to sort.
         const any = combo[side].extra.some(leaves) || combo[side].tokens.some((token) => oracle.classCss(token)?.entries.some(leaves));
         if (!any) continue;
-        const [utilities] = jointUtilities(oracle, [combo[side].tokens]);
+        const [utilities] = jointUtilities(context, [combo[side].tokens]);
         for (const entry of rulesFor(combo[side], utilities!)) {
           const reach = readReach(entry);
           if (reach === "own") continue;
@@ -1744,7 +1979,7 @@ export function checkReach(input: ReachInput): ReachReport {
   const rootIncoming = new Map<Element, { from: Element; root: RootClasses; reach: Reach; landing: Landing[] }[]>();
   for (const [from, root] of straightRoots) {
     if (!root) continue;
-    const [utilities] = jointUtilities(oracle, [root.tokens]);
+    const [utilities] = jointUtilities(context, [root.tokens]);
     const followed = new Set<string>();
     for (const entry of asElementConditions([...utilities!, ...root.extra])) {
       const reach = readReach(entry);
@@ -1791,25 +2026,30 @@ export function checkReach(input: ReachInput): ReachReport {
   }
 
   /**
-   * Whether a rule that names no class may land on a component's root and could change what wins there against a
-   * rule reaching it (relevantRules), or is one this reader doesn't read.
+   * Whether a rule that names no class may land on a component's root and count against a rule reaching it there
+   * (rankOn), or is one this reader doesn't read.
    */
   const rootRulesCompete = (roots: Element[], row: { old: Entry[]; new: Entry[] }): boolean => {
     const onRoot = (entry: Entry): Entry => ({ ...entry, subject: "", specificity: entrySpecificity(entry) });
     const others = { old: row.old.map(onRoot), new: row.new.map(onRoot) };
+    const reaching = [...row.old, ...row.new];
     for (const root of roots) {
-      const landed = { old: [] as RuleEntry[], new: [] as RuleEntry[] };
-      for (const side of ["old", "new"] as const) {
-        for (const rule of input.elementRules[side]) {
-          const at = landOn(rule.selector, { element: root, exact: true }, undefined, parents);
-          if (at === false || at.pseudo !== "") continue;
-          if (rule.unread) return true;
-          const entry: Entry = { at: rule.at, states: at.states, subject: "", decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) };
-          landed[side].push({ rule, entry });
-        }
-      }
-      const relevant = relevantRules(landed, others, context.layers);
-      if ([...relevant.old, ...relevant.new].some((item) => touch([...row.old, ...row.new], [item.entry]))) return true;
+      const landings = new Map<string, RuleLanding | false>();
+      const landAt = (selector: string) => {
+        let found = landings.get(selector);
+        if (found === undefined) landings.set(selector, (found = landOn(selector, { element: root, exact: true }, undefined, parents)));
+        return found;
+      };
+      if (input.elementRules.unread.some((rule) => landAt(rule.selector) !== false)) return true;
+      const ranked = rankOn(
+        input.elementRules.pairs,
+        (_side, rule) => landAt(rule.selector),
+        (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
+        (side, box) => (box === "" ? others[side] : []),
+        context.layers,
+        reading,
+      );
+      if ([...ranked.old, ...ranked.new].some((item) => item.counts && item.box === "" && touch(reaching, [item.entry]))) return true;
     }
     return false;
   };
@@ -1856,21 +2096,17 @@ export function checkReach(input: ReachInput): ReachReport {
         for (const name of combo!.old.built) if (view === element.site || couldReach(name)) report(line, builtReason(name, view, element), view);
       }
     }
-    // Rules that name no class may land on it: each read once per side and its classes (landOn).
-    const landings = new Map<string, ReturnType<typeof landOn>>();
-    const landedOn = (rule: PlacedRule, classes: Classes) => {
-      const key = /\[\s*class\b/i.test(rule.selector) ? `${rule.selector}\u0000${JSON.stringify(classes)}` : rule.selector;
-      const cached = landings.get(key);
-      if (cached !== undefined) return cached;
-      const landed = landOn(rule.selector, { element, exact: true }, classes, parents);
-      landings.set(key, landed);
-      return landed;
+    // Rules that name no class may land on it: each read once, and once per side's classes for one that turns on them.
+    const landings = new Map<string, RuleLanding | false>();
+    const landedOn = (rule: PlacedRule, classes: Classes | undefined) => {
+      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
+      let found = landings.get(key);
+      if (found === undefined) landings.set(key, (found = landOn(rule.selector, { element, exact: true }, classes, parents)));
+      return found;
     };
     // One with an at-rule this reader doesn't read could give it anything.
-    for (const rule of [...input.elementRules.old, ...input.elementRules.new]) {
-      if (rule.unread && landOn(rule.selector, { element, exact: true }, undefined, parents) !== false) {
-        report(line, `${labelOf(element)}: ${rule.selector} { ${rule.unread} }: ${rule.unread.split(" ")[0]} isn't read here, so what it gives it can't be compared`, element.site);
-      }
+    for (const rule of input.elementRules.unread) {
+      if (landedOn(rule, undefined) !== false) report(line, unreadReason(rule, labelOf(element)), element.site);
     }
     const tuples = product(sources.map((view) => view.combos!.length));
     const fromLines = [...new Set([...rows.map((row) => row.view.line), ...(rootIncoming.get(element) ?? []).map((row) => row.from.line)])].sort((a, b) => a - b);
@@ -1889,16 +2125,27 @@ export function checkReach(input: ReachInput): ReachReport {
     for (const tuple of tuples) {
       const combos = sources.map((view, index) => view.combos![tuple[index]!]!);
       const boxes = { old: new Map<string, Tagged[]>(), new: new Map<string, Tagged[]>() };
-      /** The rules that name no class that may land on it, by box. */
-      const unclassed = { old: new Map<string, RuleEntry[]>(), new: new Map<string, RuleEntry[]>() };
+      /** The class attribute it has on each side. */
+      const classesOn = {} as Record<"old" | "new", Classes>;
       for (const side of ["old", "new"] as const) {
         // A straight root's own utilities sit in the same sheet as the sites', after theirs in the lists.
-        const utilities = jointUtilities(oracle, [...combos.map((combo) => combo[side].tokens), ...rootRows.map((row) => row.root.tokens)]);
-        const add = (pseudo: string, entry: Tagged) => boxes[side].set(pseudo, [...(boxes[side].get(pseudo) ?? []), entry]);
+        const utilities = jointUtilities(context, [...combos.map((combo) => combo[side].tokens), ...rootRows.map((row) => row.root.tokens)]);
+        const add = (pseudo: string, entry: Tagged) => {
+          const list = boxes[side].get(pseudo);
+          if (list) list.push(entry);
+          else boxes[side].set(pseudo, [entry]);
+        };
         const ownView = element.site;
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
         // No class site of its own: no class, unless a spread can pass one.
-        const classes: Classes = ownIndex >= 0 ? { words: combos[ownIndex]![side].words, open: combos[ownIndex]![side].open } : { words: [], open: element.spread };
+        const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
+        // A spread after its className may pass another, or none.
+        const classes: Classes = !own
+          ? { words: [], open: element.spread, present: element.spread ? "unknown" : false }
+          : element.spreadOverClass
+            ? { words: own.words, open: true, hashed: own.hashed, present: "unknown" }
+            : { words: own.words, open: own.open, hashed: own.hashed, present: own.present };
+        classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {
             if (entry.subject !== "" && !entry.subject.startsWith("::")) continue;
@@ -1946,42 +2193,46 @@ export function checkReach(input: ReachInput): ReachReport {
             }
           }
         });
-        // Rules that name no class, where they may land on it, each one box of its own weight.
-        for (const rule of input.elementRules[side]) {
-          if (rule.unread) continue;
-          const landed = landedOn(rule, classes);
-          if (landed === false) continue;
-          const own: Entry = { at: rule.at, states: [], subject: "", decls: rule.decls, order: rule.order, ...(rule.layer ? { layer: rule.layer } : {}) };
-          const entry = boxed(own, rule.weight, landed.pseudo, rule.at, landed.states, ELEMENT, false);
-          const list = unclassed[side].get(landed.pseudo) ?? [];
-          list.push({ rule, entry, ...(landed.uncertain ? { uncertain: landed.uncertain } : {}) });
-          unclassed[side].set(landed.pseudo, list);
-        }
       }
+      // The rules that name no class that count here (rankOn), each one box of its own weight: a source of their own.
+      const ranked = rankOn(
+        input.elementRules.pairs,
+        (side, rule, pair) => landedOn(rule, pair.byClass ? classesOn[side] : undefined),
+        (rule, at) => boxed({ at: rule.at, states: [], subject: "", decls: rule.decls, order: rule.order, ...(rule.layer ? { layer: rule.layer } : {}) }, rule.weight, at.pseudo, rule.at, at.states, ELEMENT, false),
+        (side, box) => boxes[side].get(box) ?? [],
+        context.layers,
+        reading,
+      );
       for (const pseudo of new Set([...boxes.old.keys(), ...boxes.new.keys()])) {
         const a = boxes.old.get(pseudo) ?? [];
         const b = boxes.new.get(pseudo) ?? [];
-        // The rules that name no class that could change what wins here: a source of their own.
-        const landed = relevantRules({ old: unclassed.old.get(pseudo) ?? [], new: unclassed.new.get(pseudo) ?? [] }, { old: a, new: b }, context.layers);
+        const here = { old: ranked.old.filter((item) => item.box === pseudo), new: ranked.new.filter((item) => item.box === pseudo) };
         // A box one rule alone styles: nothing competes there, and the site it comes from compares it. Its own rules
         // and the rules that name no class alone are compared at its own site.
-        const bySource = (list: Tagged[]) => {
-          const out = new Map<string, Entry[]>();
-          for (const entry of list) out.set(entry[SOURCE] ?? "", [...(out.get(entry[SOURCE] ?? "") ?? []), entry]);
-          return out;
-        };
-        const groups = [...bySource([...a, ...b, ...[...landed.old, ...landed.new].map((item) => item.entry as Tagged)])];
+        const bySource = new Map<string, Entry[]>();
+        for (const entry of [...a, ...b, ...[...here.old, ...here.new].map((item) => item.entry as Tagged)]) {
+          const source = entry[SOURCE] ?? "";
+          const list = bySource.get(source);
+          if (list) list.push(entry);
+          else bySource.set(source, [entry]);
+        }
+        const groups = [...bySource];
         const reaching = (source: string) => source !== "own" && source !== ELEMENT;
         if (!groups.some(([x, gx], i) => groups.some(([y, gy], j) => i < j && (reaching(x) || reaching(y)) && touch(gx, gy)))) continue;
         const text = combos.map((combo, index) => `${sources[index] === element.site ? "" : `L${sources[index]!.line}: `}${combo.text}`).join(" | ");
         // As verify compares an element, a held utility valued as the old side values it. A change the ledger
-        // allows passes, uncounted here: the sites' own comparisons count theirs.
-        const ranked = withElementRules((oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues), landed);
-        const result = ranked.result;
-        for (const row of ranked.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
+        // allows passes, uncounted here: the sites' own comparisons count theirs. The project's base layer stands where
+        // verify puts it, as one box of no weight.
+        const compared = compareRanked(
+          (oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, baselineAt),
+          here,
+        );
+        const result = compared.result;
+        for (const row of compared.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
         for (const when of result.cut) cut.set(conditionKey(when), when);
         for (const reason of result.unproved) report(line, `${labelOf(element)}: ${reason}`, element.site);
         for (const difference of result.differences) {
+          for (const view of sources) touched.add(view.site.id);
           const key = JSON.stringify([pseudo, difference.theme, difference.condition, difference.prop, difference.before, difference.after]);
           if (seen.has(key)) continue;
           seen.add(key);
@@ -1994,5 +2245,5 @@ export function checkReach(input: ReachInput): ReachReport {
       report(line, `more than ${COMBINED_CONDITIONS} conditions where rules reach ${labelOf(element)}: where these meet another, nothing was worked out: ${named}`, element.site);
     }
   }
-  return { differences, unproved: [...unproved.values()] };
+  return { differences, unproved: [...unproved.values()], sites: [...touched] };
 }

@@ -399,7 +399,8 @@ test("verify --base proves against the file's own Module as the base had it", ()
     const shared = spawnSync(process.execPath, [join(repo, "src", "cli.ts"), "verify", "Shared.tsx", "--base", base, "--config", join(dir, "downwash.config.mjs")], { cwd: dir, encoding: "utf8" });
     assert.equal(shared.status, 1, shared.stdout + shared.stderr);
     assert.match(shared.stdout, /FAIL Shared\.tsx: 1 sites proved/);
-    assert.match(shared.stdout, /line 4 \[light\] \(always\) margin-top: \(none\) -> 16px/);
+    // The reset's margin 0 is what the p had: the proof reads an unset margin as nothing, so the reset ranks.
+    assert.match(shared.stdout, /line 4 \[light\] \(always\) margin-top: 0 -> 16px/);
     // Without the base text, the old side could read .box only from the new one, where the join proves
     // against itself: no difference shows, so the site is unproved instead of passed.
     const blind = verify(context, { file: join(dir, "Box.tsx"), oldSource: OLD_BOX, newSource: NEW_BOX, moduleCss: [joined] });

@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import postcss, { type AtRule, type ChildNode, type Root, type Rule } from "postcss";
 import valueParser from "postcss-value-parser";
 import { readSelector, writeSelector } from "./selector.ts";
-import { closingParen } from "./values.ts";
+import { closingParen, splitTopLevel } from "./values.ts";
 import type { Decl, Entry } from "./cascade.ts";
 
 /** An `@import` a reader didn't follow, and why: the sheet it's in, and the path as written. */
@@ -296,7 +296,20 @@ export interface ModuleRules extends NotRead {
   attributes?: Map<string, string[]>;
   /** The rules whose selector names no class, in the sheet's order, a nested one as its own selector. readModule and readStylesheet fill it. */
   elementRules?: ElementRule[];
+  /**
+   * Where Tailwind writes its utilities in the sheet's order (`@tailwind utilities`, or an import of `tailwindcss` that
+   * can't be read): a block of UTILITY_PLACES places, in Tailwind's own order.
+   */
+  utilitiesAt?: number;
+  /** Where the rules after the import that brings Tailwind's reset (`tailwindcss`, its preflight) start in the sheet's order. */
+  afterReset?: number;
 }
+
+/** The places Tailwind's utilities take in a sheet's order (ModuleRules.utilitiesAt). */
+export const UTILITY_PLACES = 100_000;
+/** An import that brings Tailwind's reset: the package, or its preflight. */
+const RESET_IMPORT = /^tailwindcss(?:\/preflight(?:\.css)?)?$/;
+const RESET_FILE = /[\\/]tailwindcss[\\/]preflight\.css$/;
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
 const CLASS = /\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g;
@@ -319,6 +332,51 @@ const INERT = new Set([
   "property",
   "view-transition",
 ]);
+
+/** Tailwind's at-rules that style no element where they stand: they define, configure or load. */
+const DIRECTIVES = new Set(["theme", "tailwind", "custom-variant", "utility", "source", "plugin", "config", "reference"]);
+
+/** A number for each sheet, the same for one path at every read: what an anonymous layer's name is unique by. */
+const sheetIds = new Map<string, number>();
+let pathless = 0;
+function sheetId(file: string | undefined): string {
+  if (file === undefined) return `t${pathless++}`;
+  let id = sheetIds.get(file);
+  if (id === undefined) sheetIds.set(file, (id = sheetIds.size));
+  return String(id);
+}
+
+/**
+ * A selector with each alternative of an `:is()`, `:where()` or `:matches()` that names a class taken out, where one
+ * that names none stays, and, with `words` (a global sheet, whose classes are the words in class attributes), each
+ * `:not()` and `:has()` taken out whole: what it must match on an element that has none of those classes. A class
+ * a rule rules out, or asks of another element, is one an element without it matches it with; a Module's own class is
+ * a name its bundler writes, so where it's ruled out on an element can't be read from the element's words.
+ */
+function withoutClassAlternatives(selector: string, named: (text: string) => string[], words: boolean): string {
+  let out = "";
+  for (let i = 0; i < selector.length; ) {
+    const head = (words ? /^:(?:is|where|matches|not|has)\(/i : /^:(?:is|where|matches)\(/i).exec(selector.slice(i));
+    if (!head) {
+      out += selector[i];
+      i++;
+      continue;
+    }
+    const open = i + head[0].length - 1;
+    const close = closingParen(selector, open);
+    if (close < 0) return out + selector.slice(i);
+    if (/^:(?:not|has)\(/i.test(head[0])) {
+      i = close + 1;
+      continue;
+    }
+    const kept = splitTopLevel(selector.slice(open + 1, close), ",")
+      .map((alternative) => withoutClassAlternatives(alternative, named, words))
+      .filter((alternative) => named(alternative).length === 0);
+    out += kept.length > 0 ? `${head[0]}${kept.join(", ")})` : selector.slice(i, close + 1);
+    i = close + 1;
+  }
+  return out;
+}
 
 /**
  * A selector with what it says is global taken out: `:global(…)`, parentheses nested in it included, and, after a
@@ -397,6 +455,28 @@ export function localMentions(text: string): Set<string> {
 
 /** A selector's last compound: what follows its last combinator outside brackets, parentheses and quotes. */
 function lastCompound(selector: string): string {
+  return selector.slice(subjectStart(selector)).trim();
+}
+
+/** The functional pseudo-class a place in a selector sits inside, innermost (`not` in `p:not(&)`); undefined outside any. */
+function enclosingFunction(selector: string, offset: number): string | undefined {
+  const open: string[] = [];
+  let quote = "";
+  for (let i = 0; i < offset; i++) {
+    const ch = selector[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+    } else if (ch === "\\") i++;
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") open.push(/:([\w-]+)$/.exec(selector.slice(0, i))?.[1]?.toLowerCase() ?? "");
+    else if (ch === ")") open.pop();
+  }
+  return open.at(-1);
+}
+
+/** Where a selector's last compound, the element it styles, starts. */
+function subjectStart(selector: string): number {
   let depth = 0;
   let quote = "";
   let start = 0;
@@ -411,7 +491,7 @@ function lastCompound(selector: string): string {
     else if (ch === ")" || ch === "]") depth--;
     else if (depth === 0 && /[\s>+~]/.test(ch)) start = i + 1;
   }
-  return selector.slice(start).trim();
+  return start;
 }
 
 /** Tailwind's own layers, in its order: what `@import "tailwindcss"` declares. */
@@ -698,7 +778,19 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const elementRules: ElementRule[] = [];
   const read = new Set<string>(file ? [file] : []);
   let order = 0;
+  /** Where Tailwind writes its utilities, and where the rules after the reset's import start (ModuleRules). */
+  const places: Pick<ModuleRules, "utilitiesAt" | "afterReset"> = {};
+  /** Tailwind's preflight was read, in the import being read. */
+  let readReset = false;
+  /** Tailwind's utilities take their places here, once. */
+  const placeUtilities = () => {
+    if (places.utilitiesAt !== undefined) return;
+    places.utilitiesAt = order;
+    order += UTILITY_PLACES;
+  };
   let anonymous = 0;
+  /** An anonymous layer's name: its sheet's, and its place there, so no two sheets' meet. */
+  const anonymousLayer = (from: string | undefined) => `<anonymous ${sheetId(from)}-${anonymous++}>`;
 
   /** What a selector names: its classes, wherever they sit, a word `[class~="…"]` selects, and the attributes it selects on. */
   const mention = (text: string) => {
@@ -731,6 +823,8 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   };
   const within = (layer: string | undefined, name: string) => (layer ? `${layer}.${name}` : name);
   const named = (selector: string) => localClasses(options.global ? globalsUnwrapped(selector) : selector);
+  /** Whether a selector can match an element that has no class it names: it names none outside a `:is()` alternative. */
+  const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named, options.global === true)).length === 0;
 
   const add = (name: string, at: string[], layer: string | undefined, selector: string, decls: Decl[]) => {
     if (decls.length === 0) return;
@@ -771,7 +865,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
    * nested rule that names none too, as its own selector. One nested in it that names a class is read with the
    * classes (addOther took its names).
    */
-  const visitElement = (nodes: ChildNode[], at: string[], layer: string | undefined, selector: string) => {
+  const visitElement = (nodes: ChildNode[], at: string[], layer: string | undefined, selector: string, from: string | undefined) => {
     const decls: Decl[] = [];
     const flush = () => {
       if (decls.length > 0) elementRules.push({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ });
@@ -784,7 +878,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
         for (const raw of (node as Rule).selectors) {
           const part = raw.trim();
           const full = (part.includes("&") ? part : `& ${part}`).replaceAll("&", selector);
-          if (named(full).length === 0) visitElement(node.nodes, at, layer, full);
+          if (namesNone(full)) visitElement(node.nodes, at, layer, full, from);
         }
       } else if (node.type === "atrule") {
         const rule = node as AtRule;
@@ -793,13 +887,13 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           if (!rule.nodes) {
             for (const listed of rule.params.split(",").map((entry) => entry.trim()).filter(Boolean)) noteLayer(within(layer, listed));
           } else {
-            const full = within(layer, rule.params.trim() || `<anonymous ${anonymous++}>`);
+            const full = within(layer, rule.params.trim() || anonymousLayer(from));
             noteLayer(full);
-            visitElement(rule.nodes, at, full, selector);
+            visitElement(rule.nodes, at, full, selector, from);
           }
         } else if (CONDITIONS.has(rule.name)) {
           flush();
-          visitElement(rule.nodes ?? [], [...at, `@${rule.name} ${rule.params}`], layer, selector);
+          visitElement(rule.nodes ?? [], [...at, `@${rule.name} ${rule.params}`], layer, selector, from);
         } else if (rule.name === "apply" && options.apply?.(rule.params)) {
           // Tailwind writes the classes' rules in place, under this rule's selector, in its layer.
           flush();
@@ -847,7 +941,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             if (single && !namesAnother(`&${single[2]}`)) visit(node.nodes, at, layer, single[1]!, `&${single[2]}`, from);
             else {
               addOther(node as Rule, part, at, layer, []);
-              if (named(part).length === 0) visitElement(node.nodes, at, layer, part);
+              if (namesNone(part)) visitElement(node.nodes, at, layer, part, from);
             }
           }
         }
@@ -858,7 +952,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           if (!rule.nodes) {
             for (const listed of rule.params.split(",").map((entry) => entry.trim()).filter(Boolean)) noteLayer(within(layer, listed));
           } else {
-            const full = within(layer, rule.params.trim() || `<anonymous ${anonymous++}>`);
+            const full = within(layer, rule.params.trim() || anonymousLayer(from));
             noteLayer(full);
             visit(rule.nodes, at, full, name, selector, from);
           }
@@ -869,11 +963,12 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           const tail = readImport(rule.params);
           if (!tail) continue;
           const spec = tail.spec;
-          const into = tail.layer === undefined ? layer : within(layer, tail.layer ?? `<anonymous ${anonymous++}>`);
+          const into = tail.layer === undefined ? layer : within(layer, tail.layer ?? anonymousLayer(from));
           if (into) noteLayer(into);
           const path = spec ? options.importFrom(spec, from) : null;
           if (path && !read.has(path)) {
             read.add(path);
+            if (RESET_FILE.test(path)) readReset = true;
             let nodes: ChildNode[] | undefined;
             try {
               nodes = parse(readFileSync(path, "utf8"), path);
@@ -883,28 +978,77 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             // Its rules hold only where its media and supports conditions do.
             if (nodes) visit(nodes, [...at, ...tail.at], into, null, "&", path);
           } else if (!path && spec === "tailwindcss") {
+            // Unread, Tailwind still writes its utilities here.
             for (const listed of TAILWIND_LAYERS) noteLayer(within(into, listed));
+            placeUtilities();
           }
+          // What comes after the import that brings the reset follows it on the page.
+          if (from === file && places.afterReset === undefined && (readReset || RESET_IMPORT.test(spec ?? ""))) places.afterReset = order;
+        } else if (rule.name === "tailwind" && /^utilities\b/.test(rule.params.trim())) {
+          // Where Tailwind writes its utilities, in its own order.
+          placeUtilities();
         } else if (rule.name === "apply" && name && options.apply?.(rule.params)) {
           // Tailwind writes the classes' rules in place, under this rule's selector, in its layer.
           flush();
           for (const entry of options.apply(rule.params)!) {
             add(name, [...at, ...entry.at], layer, writeSelector(entry.states, entry.subject).replaceAll("&", selector), entry.decls);
           }
-        } else if (!INERT.has(rule.name)) {
+        } else if (!INERT.has(rule.name) && (name || !DIRECTIVES.has(rule.name))) {
           // One this reader doesn't read (`@scope`, an `@apply` it can't expand, a preprocessor's): never
-          // dropped. Inside a class's rule it can give that class anything; outside, whatever class it names.
+          // dropped. Inside a class's rule it can give that class anything; outside, whatever class it names,
+          // and, through each rule in it that names none, whatever element that rule's selector matches.
+          flush();
+          const head = `@${rule.name}${rule.params ? ` ${rule.params}` : ""}`;
           const names = new Set(name ? [name] : []);
           if (rule.name === "scope") for (const each of named(rule.params)) names.add(each);
           rule.walkRules((inner) => {
             for (const each of named(inner.selector)) names.add(each);
           });
           if (names.size > 0) {
-            flush();
-            const head = `@${rule.name}${rule.params ? ` ${rule.params}` : ""}`;
             const text = name ? `${selector.replaceAll("&", `.${name}`)} { ${head} }` : head;
             other.push(text);
             otherRules.push({ selector: text, at, ...(layer ? { layer } : {}), classes: [...names], subjectClasses: [...names], unread: head });
+          }
+          if (!name) {
+            // Every rule in it, however deep, nested in another or in an at-rule, as its own selector. `:scope`, and
+            // `&` outside a rule, is the scope's root: what `@scope` names first (any element where it names none),
+            // else the page's root. What stands outside any rule styles the scope's root in `@scope`, and in an
+            // at-rule this reader can't read, any element.
+            const scope = rule.name === "scope";
+            const root = scope ? /^\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)/.exec(rule.params)?.[1]?.trim() || "*" : ":root";
+            const loose = scope ? root : "*";
+            // A selector put where `&` or `:scope` stands: one compound that starts one stands for itself; anything
+            // else inside `:is()`, as `&` stands for it. Around or beside the element, one that names a class stands
+            // for any element: the rule lands on elements without that class. Only as the element itself, in the
+            // selector's last compound and outside any parentheses, does it name the class, and then the rule is that
+            // class's. Inside `:not()` it's what the rule rules out; inside another function (`:is(:scope > p)`,
+            // `:has(…)`) an element around or beside the one that function matches.
+            const put = (text: string, token: RegExp, selector: string) => {
+              const subject = subjectStart(text);
+              const around = namesNone(selector) ? selector : "*";
+              return text.replace(token, (_match, offset: number) => {
+                const inside = enclosingFunction(text, offset);
+                const stands = inside === undefined ? (offset >= subject ? selector : around) : inside === "not" ? selector : around;
+                return (offset === 0 || /[\s>+~(,]/.test(text[offset - 1]!)) && /^[^\s>+~,]+$/.test(stands) ? stands : `:is(${stands})`;
+              });
+            };
+            const selectors = new Set<string>();
+            const collect = (nodes: ChildNode[], parent: string | undefined) => {
+              for (const child of nodes) {
+                if (child.type === "rule") {
+                  for (const raw of child.selectors) {
+                    const part = put(raw.trim(), /:scope\b/g, root);
+                    const full = parent === undefined ? put(part, /&/g, root) : put(part.includes("&") ? part : `& ${part}`, /&/g, parent);
+                    if (namesNone(full)) selectors.add(full);
+                    collect(child.nodes, full);
+                  }
+                } else if (child.type === "atrule" && INERT.has(child.name)) continue;
+                else if (child.type === "atrule" && child.nodes) collect(child.nodes, parent);
+                else if ((child.type === "decl" || child.type === "atrule") && parent === undefined && namesNone(loose)) selectors.add(loose);
+              }
+            };
+            collect(rule.nodes ?? [], undefined);
+            for (const each of selectors) elementRules.push({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head });
           }
         }
       }
@@ -912,7 +1056,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
     flush();
   };
   visit(parse(text, file), [], undefined, null, "&", file);
-  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules };
+  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules, ...places };
 }
 
 /** Where a Module's file is, so the sheets it imports are read with it: its path, the project's root, and RootOptions. */
