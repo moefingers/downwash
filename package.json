@@ -1,6 +1,6 @@
 {
   "name": "downwash",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Modern CSS foundations: scales and levers (token × app × scope) as plain custom properties, a reset, checks that hold a stylesheet to them, and a proved migration off Tailwind.",
   "type": "module",
   "main": "./dist/index.js",
