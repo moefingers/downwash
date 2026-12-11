@@ -12,16 +12,16 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type ts from "typescript";
-import { cascadeWinners, conditionKey, type Condition, type Entry } from "../css/cascade.ts";
+import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type Condition, type Decl, type Entry, type LayerOrder } from "../css/cascade.ts";
 import { longhandsOf } from "../css/longhands.ts";
 import { specificity, writeSelector } from "../css/selector.ts";
-import { kindOf, readModule, type ModuleRules } from "../css/sheet.ts";
+import { globalsUnwrapped, kindOf, readModule, type ElementRule, type ModuleRules } from "../css/sheet.ts";
 import { closingParen, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import type { Oracle } from "./oracle.ts";
 import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
-import { compareEntries, newValues, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { compareEntries, newValues, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -257,9 +257,9 @@ function readReach(entry: Entry): Reach | "own" | null {
 
 // The file's elements, as its JSX shows them.
 
-type Tri = boolean | "unknown";
+export type Tri = boolean | "unknown";
 
-interface Element {
+export interface Element {
   node: ts.JsxElement | ts.JsxSelfClosingElement;
   opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement;
   tag: string;
@@ -351,6 +351,8 @@ export interface ReachInput {
   projectReaches: (start: string) => boolean;
   /** Whether an opaque part reads a Module. */
   isStyleRead: (text: string) => boolean;
+  /** The rules that name no class each side's document loads, in its order (verify's). */
+  elementRules: { old: PlacedRule[]; new: PlacedRule[] };
 }
 
 export interface ReachReport {
@@ -634,13 +636,36 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
     if (element && (site.attribute === "className" || site.attribute === "class") && !element.site) element.site = view;
     else if (element) elsewhere.push({ view, on: element });
   }
-  return { all, kidsOf, elsewhere };
+  return { all, kidsOf, elsewhere, byOpening };
+}
+
+/** The elements each element sits in, as the JSX shows them: one rendered in two places has two. */
+function parentsOf(all: Element[], kidsOf: (element: Element) => Kid[]): Map<Element, Element[]> {
+  const parents = new Map<Element, Element[]>();
+  for (const parent of all) {
+    if (!parent.closed) continue;
+    for (const kid of kidsOf(parent)) {
+      if ("element" in kid) parents.set(kid.element, [...(parents.get(kid.element) ?? []), parent]);
+    }
+  }
+  return parents;
+}
+
+/** A file's elements as the proof reads them: each by its opening tag's node, and the elements each sits in. */
+export interface Placements {
+  at: (opening: ts.Node) => Element | undefined;
+  parents: Map<Element, Element[]>;
+}
+
+export function placements(t: typeof ts, file: ts.SourceFile, passThrough: string[]): Placements {
+  const { all, kidsOf, byOpening } = readElements(t, file, [], passThrough);
+  return { at: (opening) => byOpening.get(opening), parents: parentsOf(all, kidsOf) };
 }
 
 // Matching a compound against an element, as far as the file can tell.
 
 /** The class attribute an element has on one side of one combination. */
-interface Classes {
+export interface Classes {
   words: string[];
   open: boolean;
 }
@@ -684,8 +709,11 @@ function attributeMatches(op: string | undefined, actual: string, wanted: string
   }
 }
 
+/** What reading a selector against an element knows of it. */
+type Facts = Pick<Element, "tag" | "intrinsic" | "attributes" | "spread" | "first" | "last">;
+
 /** Whether one simple selector holds for an element; classes undefined where the side isn't known yet. */
-function simpleHolds(simple: string, element: Element, classes: Classes | undefined): Tri {
+function simpleHolds(simple: string, element: Facts, classes: Classes | undefined): Tri {
   if (simple === "*") return true;
   if (simple === "&") return "unknown";
   if (/^[a-zA-Z]/.test(simple)) return element.intrinsic ? simple.toLowerCase() === element.tag.toLowerCase() : "unknown";
@@ -726,13 +754,16 @@ function simpleHolds(simple: string, element: Element, classes: Classes | undefi
     if (name === "first-child") return element.first;
     if (name === "last-child") return element.last;
     if (name === "only-child") return and(element.first, element.last);
+    if (name === "root") return element.intrinsic ? element.tag.toLowerCase() === "html" : "unknown";
+    // A page's stylesheet styles no shadow host.
+    if (name === "host" || name === "host-context") return false;
     return "unknown";
   }
   return "unknown";
 }
 
 /** A selector list of compounds against an element; a complex one in the list is unknown. */
-function listHolds(list: string, element: Element, classes: Classes | undefined): Tri {
+function listHolds(list: string, element: Facts, classes: Classes | undefined): Tri {
   const results: Tri[] = [];
   for (const item of splitList(list)) {
     const parts = splitComplex(item);
@@ -768,7 +799,7 @@ function splitList(list: string): string[] {
 }
 
 /** A compound on an element: false where it can't hold, else the parts that may or may not, as conditions. */
-function compoundOn(simples: string[], element: Element, classes: Classes | undefined): { pseudo: string; open: string[] } | false {
+function compoundOn(simples: string[], element: Facts, classes: Classes | undefined): { pseudo: string; open: string[] } | false {
   const open: string[] = [];
   let pseudo = "";
   for (const simple of simples) {
@@ -781,6 +812,287 @@ function compoundOn(simples: string[], element: Element, classes: Classes | unde
     if (held === "unknown") open.push(simple);
   }
   return { pseudo, open };
+}
+
+// Rules that name no class: `h1`, `[data-open]`, `*`, `article p`, `:where(h1)`. Each styles whatever element it
+// matches, so it ranks on each element of the file it lands on, against that element's own rules and every rule
+// reaching it. A part of its selector the file shows but can't settle (an attribute an expression sets, a state) is a
+// condition the element is compared in both ways, as a variant's is. A part only the page around the file can settle
+// (an ancestor or a sibling outside it, the tag of an element the file doesn't show) is compared on its own, and said
+// where it changes what wins, as what a rule reaches that the file can't show is.
+
+/** A rule that names no class as one side's document holds it: its order there, and its selector's weight. */
+export interface PlacedRule extends ElementRule {
+  weight: number;
+}
+
+/** Where a site's classes land: an element the file shows, and whether on it itself (a tag's className) or somewhere it renders. */
+export interface Place {
+  element: Element;
+  exact: boolean;
+}
+
+/** An element the file doesn't show (what a component renders, or wherever a class string lands): nothing is known of it. */
+const UNSHOWN: Facts = { tag: "", intrinsic: false, attributes: new Map(), spread: true, first: "unknown", last: "unknown" };
+
+/** Pseudo-elements written with one colon, as CSS 2 wrote them. */
+const LEGACY_PSEUDO = /^:(?:before|after|first-line|first-letter)$/i;
+
+/** A pseudo-element as it reads with two colons. */
+const asPseudo = (simple: string) => (LEGACY_PSEUDO.test(simple) ? `:${simple}` : simple);
+
+/** A pseudo-class the page sets as the person uses it, not by where the element is: a condition wherever the element is. */
+const RUNTIME = /^:(?!(?:root|scope|empty|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type)$)[\w-]+$/i;
+
+const parsedSelectors = new Map<string, Part[] | null>();
+
+/** A selector's compounds, `:global(…)` read as what it holds, and a whole `:is(…)` or `:where(…)` as the selector in it. */
+function partsOf(selector: string): Part[] | null {
+  const cached = parsedSelectors.get(selector);
+  if (cached !== undefined) return cached;
+  let parts = splitComplex(globalsUnwrapped(selector));
+  for (let guard = 0; parts && parts.length === 1 && guard < 8; guard++) {
+    const simples = splitCompound(parts[0]!.compound);
+    if (!simples || simples.length !== 1 || !/^:(?:is|where|matches)\(/i.test(simples[0]!)) break;
+    const inner = argumentOf(simples[0]!);
+    const read = topLevelCommas(inner) ? null : splitComplex(inner);
+    if (!read || read.length === 1) break;
+    parts = read;
+  }
+  parsedSelectors.set(selector, parts);
+  return parts;
+}
+
+const boxOfSelector = new Map<string, string>();
+
+/** The box a rule that names no class styles where it lands: "" for the element (or where its selector can't be read), else its pseudo-element. */
+export function boxOf(selector: string): string {
+  let box = boxOfSelector.get(selector);
+  if (box === undefined) {
+    const parts = partsOf(selector);
+    const simples = parts && splitCompound(parts.at(-1)!.compound);
+    const at = simples ? simples.findIndex((simple) => isPseudoElement(simple) || LEGACY_PSEUDO.test(simple)) : -1;
+    box = simples && at >= 0 ? simples.slice(at).map(asPseudo).join("") : "";
+    boxOfSelector.set(selector, box);
+  }
+  return box;
+}
+
+/** 1 for a compound that is the page's root (`html`, `:root`), 2 for its `body`, 0 for anything else. */
+function documentLevel(compound: string): number {
+  const simples = splitCompound(compound);
+  if (!simples || simples.length !== 1) return 0;
+  const simple = simples[0]!.toLowerCase();
+  if (simple === "html" || simple === ":root") return 1;
+  if (simple === "body") return 2;
+  const inner = /^:(?:is|where)\(/.test(simple) ? argumentOf(simple).trim() : "";
+  return inner && !topLevelCommas(inner) ? documentLevel(inner) : 0;
+}
+
+/** Whether compounds are the page's `html` and its `body`, in that order, as every page has them around what it renders. */
+function rootChain(parts: Part[]): boolean {
+  let level = 0;
+  for (const part of parts) {
+    const next = documentLevel(part.compound);
+    if (next <= level) return false;
+    if (part.combinator === "+" || part.combinator === "~" || (part.combinator === ">" && !(level === 1 && next === 2))) return false;
+    level = next;
+  }
+  return true;
+}
+
+/** True where every case says so, false where every one does, else unknown. */
+function agree(values: Tri[]): Tri {
+  if (values.every((value) => value === true)) return true;
+  return values.every((value) => value === false) ? false : "unknown";
+}
+
+/** Whether a compound holds on an element the file shows above another: its classes aside, unknown there. */
+function compoundAbove(part: Part, element: Element): Tri {
+  const simples = splitCompound(part.compound);
+  if (!simples) return "unknown";
+  const held = compoundOn(simples, element, undefined);
+  if (held === false || held.pseudo) return false;
+  return held.open.length === 0 ? true : "unknown";
+}
+
+/**
+ * Whether the compounds up to `index` hold above or beside an element, by the combinator after them. What the file
+ * shows is read, up through the elements it sits in. Past it, every element sits inside the page's `html` and its
+ * `body`; anything else there, and a sibling, is what the file can't say: `found.outside` notes it.
+ */
+function holdsAbove(parts: Part[], index: number, from: Place | undefined, parents: Map<Element, Element[]>, found: { outside: boolean }, depth = 0): Tri {
+  if (index < 0) return true;
+  const combinator = parts[index + 1]!.combinator;
+  const outside = (): Tri => {
+    found.outside = true;
+    return "unknown";
+  };
+  if (combinator === "+" || combinator === "~" || depth > 32) return outside();
+  const beyond = (): Tri => (combinator === " " && rootChain(parts.slice(0, index + 1)) ? true : outside());
+  if (!from) return beyond();
+  const { element, exact } = from;
+  // The page's root has nothing above it, and its body only the root.
+  const level = exact && element.intrinsic ? documentLevel(element.tag) : 0;
+  if (level === 1) return false;
+  if (level === 2) return index === 0 && documentLevel(parts[0]!.compound) === 1;
+  // Classes that land somewhere a component renders may have its own elements around them: their parent can't be told.
+  if (combinator === ">" && !exact) return outside();
+  const ups = parents.get(element) ?? [];
+  if (ups.length === 0) return beyond();
+  const placed = agree(
+    ups.map((parent): Tri => {
+      const up: Place = { element: parent, exact: true };
+      const here = compoundAbove(parts[index]!, parent);
+      const matched = here === false ? false : and(here, holdsAbove(parts, index - 1, up, parents, found, depth + 1));
+      return combinator === ">" ? matched : or([matched, holdsAbove(parts, index, up, parents, found, depth + 1)]);
+    }),
+  );
+  return exact || placed === true ? placed : outside();
+}
+
+/**
+ * Where a rule that names no class lands on an element, and what must hold for it; false where it can't. A part of its
+ * own compound the file can't settle is a state; the parts above the element, where the file shows them but can't
+ * settle them, are one state, `:is(<above> *)`, as an `<ancestor> &` rule's are. What only the page around the file
+ * could settle, or a selector this can't read, is said in `uncertain`.
+ */
+export function landOn(
+  selector: string,
+  place: Place | undefined,
+  classes: Classes | undefined,
+  parents: Map<Element, Element[]>,
+): { pseudo: string; states: string[]; uncertain?: string } | false {
+  const parts = partsOf(selector);
+  const last = parts?.at(-1);
+  const simples = last && splitCompound(last.compound);
+  if (!parts || !last || !simples) return { pseudo: "", states: [], uncertain: "this proof can't read its selector" };
+  const shown = place !== undefined && place.exact && place.element.intrinsic;
+  const facts: Facts = shown && place ? place.element : UNSHOWN;
+  const states: string[] = [];
+  const why: string[] = [];
+  let pseudo = "";
+  let unshown = false;
+  for (const simple of simples.map(asPseudo)) {
+    if (isPseudoElement(simple) || pseudo) {
+      pseudo += simple;
+      continue;
+    }
+    const held = simpleHolds(simple, facts, classes);
+    if (held === false) return false;
+    if (held === true) continue;
+    if (shown || RUNTIME.test(simple)) states.push(simple);
+    else unshown = true;
+  }
+  if (unshown) why.push("this file doesn't show what element that is");
+  if (parts.length > 1) {
+    const found = { outside: false };
+    const above = holdsAbove(parts, parts.length - 2, place, parents, found);
+    if (above === false) return false;
+    if (above === "unknown" && found.outside) why.push("what's around it is outside this file");
+    else if (above === "unknown") {
+      const before = joinParts(parts.slice(0, -1));
+      states.push(last.combinator === " " ? `:is(${before} *)` : `:is(${before} ${last.combinator} *)`);
+    }
+  }
+  return { pseudo, states, ...(why.length > 0 ? { uncertain: why.join(", and ") } : {}) };
+}
+
+/** A rule that names no class with the entry it ranks as on one side, and, where only the page around the file says whether it lands, why. */
+export interface RuleEntry {
+  rule: PlacedRule;
+  entry: Entry;
+  uncertain?: string;
+}
+
+/** A rule's identity across the sides: its twin on the other side says the same. */
+const ruleKey = (rule: ElementRule) => JSON.stringify([rule.selector, rule.at, rule.layer ?? null, rule.decls]);
+
+/**
+ * The rules that name no class, of those that may land on an element, that could change what it ends up with, per
+ * side. For each longhand one sets: it loses on a side where something setting it there outranks it and holds
+ * wherever it does, wins where nothing does, and otherwise loses in the conditions of what does. It counts where that
+ * differs between the sides, or where it wins on both and sets a custom property the element's rules read. One that
+ * fares alike on both sides gives both the same wherever it wins, and nothing where it loses, so leaving it out changes
+ * no comparison. A rule only one side loads counts.
+ */
+export function relevantRules<T extends RuleEntry>(sides: { old: T[]; new: T[] }, others: { old: Entry[]; new: Entry[] }, layers: LayerOrder | undefined): { old: T[]; new: T[] } {
+  const settersOf = (entries: Entry[]) => {
+    const out = new Map<string, { entry: Entry; decl: Decl }[]>();
+    for (const entry of entries) {
+      for (const decl of entry.decls) for (const longhand of longhandsOf(decl.prop)) out.set(longhand, [...(out.get(longhand) ?? []), { entry, decl }]);
+    }
+    return out;
+  };
+  const setters = { old: settersOf(others.old), new: settersOf(others.new) };
+  const reads = new Set([...others.old, ...others.new].flatMap((entry) => entry.decls.flatMap((decl) => [...decl.value.matchAll(/var\(\s*(--[\w-]+)/g)].map((match) => match[1]!))));
+  /** How a rule fares for one longhand on one side: "wins", "loses", or the conditions it loses in. */
+  const fares = (side: "old" | "new", item: RuleEntry, decl: Decl, longhand: string): string => {
+    const over = (setters[side].get(longhand) ?? []).filter((setter) => outranks(setter, { entry: item.entry, decl }, layers));
+    if (over.length === 0) return "wins";
+    if (over.some((setter) => holdsIn(setter.entry, item.entry))) return "loses";
+    return JSON.stringify([...new Set(over.map((setter) => conditionKey(setter.entry)))].sort());
+  };
+  const counts = (before: RuleEntry, after: RuleEntry) =>
+    before.rule.decls.some((decl) =>
+      longhandsOf(decl.prop).some((longhand) => {
+        const x = fares("old", before, decl, longhand);
+        const y = fares("new", after, decl, longhand);
+        return x !== y || (x === "wins" && longhand.startsWith("--") && reads.has(longhand));
+      }),
+    );
+  // Each rule paired with its twin on the other side, in order; one left over is one side's alone.
+  const twins = new Map<string, T[]>();
+  for (const item of sides.new) twins.set(ruleKey(item.rule), [...(twins.get(ruleKey(item.rule)) ?? []), item]);
+  const out = { old: [] as T[], new: [] as T[] };
+  for (const item of sides.old) {
+    const twin = twins.get(ruleKey(item.rule))?.shift();
+    if (!twin) out.old.push(item);
+    else if (counts(item, twin)) {
+      out.old.push(item);
+      out.new.push(twin);
+    }
+  }
+  for (const rest of twins.values()) out.new.push(...rest);
+  return out;
+}
+
+const differenceKey = (row: Difference) => JSON.stringify([row.theme, row.subject, row.condition, row.prop, row.before, row.after]);
+
+/**
+ * A comparison with the rules that name no class that land on the element (relevantRules first): those that land for
+ * certain, or in a state, ranked in it; each that lands only where the page around the file says, compared on its own
+ * over those, and returned with the properties where it changes what wins.
+ */
+export function withElementRules(
+  run: (oldExtra: Entry[], newExtra: Entry[]) => Comparison,
+  landed: { old: RuleEntry[]; new: RuleEntry[] },
+): { result: Comparison; uncertain: { selector: string; why: string; props: string[] }[] } {
+  const sure = (list: RuleEntry[]) => list.filter((item) => !item.uncertain).map((item) => item.entry);
+  const base = { old: sure(landed.old), new: sure(landed.new) };
+  const result = run(base.old, base.new);
+  const known = new Set(result.differences.map(differenceKey));
+  const rows = new Map<string, { selector: string; why: string; old: Entry[]; new: Entry[] }>();
+  for (const side of ["old", "new"] as const) {
+    for (const item of landed[side]) {
+      if (!item.uncertain) continue;
+      const row = rows.get(ruleKey(item.rule)) ?? { selector: item.rule.selector, why: item.uncertain, old: [], new: [] };
+      row[side].push(item.entry);
+      rows.set(ruleKey(item.rule), row);
+    }
+  }
+  const uncertain: { selector: string; why: string; props: string[] }[] = [];
+  for (const row of rows.values()) {
+    const alone = run([...base.old, ...row.old], [...base.new, ...row.new]);
+    const props = [...new Set(alone.differences.filter((difference) => !known.has(differenceKey(difference))).map((difference) => difference.prop))];
+    if (props.length > 0) uncertain.push({ selector: row.selector, why: row.why, props });
+  }
+  return { result, uncertain };
+}
+
+/** Why a rule that names no class, which lands only where the page around the file says, leaves an element unproved. */
+export function uncertainReason(row: { selector: string; why: string; props: string[] }, element = "the element"): string {
+  return `\`${row.selector}\` may style ${element}, and ${row.why}: where it does, what wins there changes (${row.props.join(", ")})`;
 }
 
 // Following a rule from the element with the class.
@@ -881,6 +1193,8 @@ function follow(
 
 const SOURCE = Symbol("source");
 const HELD = Symbol("held");
+/** The source the rules that name no class rank as, on a reached element. */
+const ELEMENT = "rules that name no class";
 /** On a Tailwind rule: object spreads carry it through every copy. */
 const UTILITY = Symbol("utility");
 type Tagged = Entry & { [SOURCE]?: string; [HELD]?: boolean; [UTILITY]?: boolean };
@@ -1301,13 +1615,7 @@ export function checkReach(input: ReachInput): ReachReport {
 
   const views = input.pairs.map((pair) => viewOf(input, pair));
   const { all, kidsOf, elsewhere } = readElements(t, oldFile, views, context.config.passThrough ?? []);
-  const parents = new Map<Element, Element[]>();
-  for (const parent of all) {
-    if (!parent.closed) continue;
-    for (const kid of kidsOf(parent)) {
-      if ("element" in kid) parents.set(kid.element, [...(parents.get(kid.element) ?? []), parent]);
-    }
-  }
+  const parents = parentsOf(all, kidsOf);
 
   /** Whether `inner` is among the elements `outer` holds, as the JSX shows them. */
   const holds = new Map<Element, Set<Element>>();
@@ -1459,8 +1767,33 @@ export function checkReach(input: ReachInput): ReachReport {
     }
   }
 
+  /**
+   * Whether a rule that names no class may land on a component's root and could change what wins there against a
+   * rule reaching it (relevantRules), or is one this reader doesn't read.
+   */
+  const rootRulesCompete = (roots: Element[], row: { old: Entry[]; new: Entry[] }): boolean => {
+    const onRoot = (entry: Entry): Entry => ({ ...entry, subject: "", specificity: entrySpecificity(entry) });
+    const others = { old: row.old.map(onRoot), new: row.new.map(onRoot) };
+    for (const root of roots) {
+      const landed = { old: [] as RuleEntry[], new: [] as RuleEntry[] };
+      for (const side of ["old", "new"] as const) {
+        for (const rule of input.elementRules[side]) {
+          const at = landOn(rule.selector, { element: root, exact: true }, undefined, parents);
+          if (at === false || at.pseudo !== "") continue;
+          if (rule.unread) return true;
+          const entry: Entry = { at: rule.at, states: at.states, subject: "", decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) };
+          landed[side].push({ rule, entry });
+        }
+      }
+      const relevant = relevantRules(landed, others, context.layers);
+      if ([...relevant.old, ...relevant.new].some((item) => touch([...row.old, ...row.new], [item.entry]))) return true;
+    }
+    return false;
+  };
+
   // A component reached in one step, read from its file: not reported where its root sets none of what the
-  // rule sets, in any state, and no other rule of this file reaching it competes, from its site or another.
+  // rule sets, in any state, no rule that names no class could win there otherwise than before, and no other rule
+  // of this file reaching it competes, from its site or another.
   for (const [component, list] of hits) {
     const all = (hit: (typeof list)[number]) => [...hit.row.old, ...hit.row.new];
     // Any two rules that reach it, from one site or two, rank against each other there.
@@ -1470,7 +1803,7 @@ export function checkReach(input: ReachInput): ReachReport {
       if (landing) {
         const simples = splitCompound(hit.reach.hops[0]!.compound);
         const lands = !simples || landing.elements.some((element) => compoundOn(simples, element, undefined) !== false);
-        if (!lands || !touch(all(hit), landing.entries)) continue;
+        if (!lands || (!touch(all(hit), landing.entries) && !rootRulesCompete(landing.elements, hit.row))) continue;
       }
       report(hit.view.line, `reaches ${hit.what} ${describe(hit.selector, hit.row)}`, hit.view);
     }
@@ -1500,6 +1833,22 @@ export function checkReach(input: ReachInput): ReachReport {
         for (const name of combo!.old.built) if (view === element.site || couldReach(name)) report(line, builtReason(name, view, element), view);
       }
     }
+    // Rules that name no class may land on it: each read once per side and its classes (landOn).
+    const landings = new Map<string, ReturnType<typeof landOn>>();
+    const landedOn = (rule: PlacedRule, classes: Classes) => {
+      const key = /\[\s*class\b/i.test(rule.selector) ? `${rule.selector}\u0000${JSON.stringify(classes)}` : rule.selector;
+      const cached = landings.get(key);
+      if (cached !== undefined) return cached;
+      const landed = landOn(rule.selector, { element, exact: true }, classes, parents);
+      landings.set(key, landed);
+      return landed;
+    };
+    // One with an at-rule this reader doesn't read could give it anything.
+    for (const rule of [...input.elementRules.old, ...input.elementRules.new]) {
+      if (rule.unread && landOn(rule.selector, { element, exact: true }, undefined, parents) !== false) {
+        report(line, `${labelOf(element)}: ${rule.selector} { ${rule.unread} }: ${rule.unread.split(" ")[0]} isn't read here, so what it gives it can't be compared`, element.site);
+      }
+    }
     const tuples = product(sources.map((view) => view.combos!.length));
     const fromLines = [...new Set([...rows.map((row) => row.view.line), ...(rootIncoming.get(element) ?? []).map((row) => row.from.line)])].sort((a, b) => a - b);
     const label = `<${element.tag}>, reached from line ${fromLines.join(", ")}`;
@@ -1517,6 +1866,8 @@ export function checkReach(input: ReachInput): ReachReport {
     for (const tuple of tuples) {
       const combos = sources.map((view, index) => view.combos![tuple[index]!]!);
       const boxes = { old: new Map<string, Tagged[]>(), new: new Map<string, Tagged[]>() };
+      /** The rules that name no class that may land on it, by box. */
+      const unclassed = { old: new Map<string, RuleEntry[]>(), new: new Map<string, RuleEntry[]>() };
       for (const side of ["old", "new"] as const) {
         // A straight root's own utilities sit in the same sheet as the sites', after theirs in the lists.
         const utilities = jointUtilities(oracle, [...combos.map((combo) => combo[side].tokens), ...rootRows.map((row) => row.root.tokens)]);
@@ -1572,22 +1923,39 @@ export function checkReach(input: ReachInput): ReachReport {
             }
           }
         });
+        // Rules that name no class, where they may land on it, each one box of its own weight.
+        for (const rule of input.elementRules[side]) {
+          if (rule.unread) continue;
+          const landed = landedOn(rule, classes);
+          if (landed === false) continue;
+          const own: Entry = { at: rule.at, states: [], subject: "", decls: rule.decls, order: rule.order, ...(rule.layer ? { layer: rule.layer } : {}) };
+          const entry = boxed(own, rule.weight, landed.pseudo, rule.at, landed.states, ELEMENT, false);
+          const list = unclassed[side].get(landed.pseudo) ?? [];
+          list.push({ rule, entry, ...(landed.uncertain ? { uncertain: landed.uncertain } : {}) });
+          unclassed[side].set(landed.pseudo, list);
+        }
       }
       for (const pseudo of new Set([...boxes.old.keys(), ...boxes.new.keys()])) {
         const a = boxes.old.get(pseudo) ?? [];
         const b = boxes.new.get(pseudo) ?? [];
-        // A box one rule alone styles: nothing competes there, and the site it comes from compares it.
+        // The rules that name no class that could change what wins here: a source of their own.
+        const landed = relevantRules({ old: unclassed.old.get(pseudo) ?? [], new: unclassed.new.get(pseudo) ?? [] }, { old: a, new: b }, context.layers);
+        // A box one rule alone styles: nothing competes there, and the site it comes from compares it. Its own rules
+        // and the rules that name no class alone are compared at its own site.
         const bySource = (list: Tagged[]) => {
           const out = new Map<string, Entry[]>();
           for (const entry of list) out.set(entry[SOURCE] ?? "", [...(out.get(entry[SOURCE] ?? "") ?? []), entry]);
           return out;
         };
-        const groups = [...bySource([...a, ...b]).values()];
-        if (groups.length < 2 || !groups.some((x, i) => groups.some((y, j) => i < j && touch(x, y)))) continue;
+        const groups = [...bySource([...a, ...b, ...[...landed.old, ...landed.new].map((item) => item.entry as Tagged)])];
+        const reaching = (source: string) => source !== "own" && source !== ELEMENT;
+        if (!groups.some(([x, gx], i) => groups.some(([y, gy], j) => i < j && (reaching(x) || reaching(y)) && touch(gx, gy)))) continue;
         const text = combos.map((combo, index) => `${sources[index] === element.site ? "" : `L${sources[index]!.line}: `}${combo.text}`).join(" | ");
         // As verify compares an element, a held utility valued as the old side values it. A change the ledger
         // allows passes, uncounted here: the sites' own comparisons count theirs.
-        const result = compareEntries(a, b, context, { line, classes: text }, newSideValues);
+        const ranked = withElementRules((oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues), landed);
+        const result = ranked.result;
+        for (const row of ranked.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
         for (const when of result.cut) cut.set(conditionKey(when), when);
         for (const reason of result.unproved) report(line, `${labelOf(element)}: ${reason}`, element.site);
         for (const difference of result.differences) {

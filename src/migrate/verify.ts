@@ -6,14 +6,28 @@ import { readFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
 import { cascadeWinners, conditionKey, conditionsOf, bySubject, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
-import { kindOf, localMentions, readModule, readStylesheet, withoutGlobals, type Apply, type ModuleRules, type TokenTables, type UnreadImport } from "../css/sheet.ts";
+import { globalsUnwrapped, kindOf, localMentions, readModule, readStylesheet, withoutGlobals, type Apply, type ModuleRules, type TokenTables, type UnreadImport } from "../css/sheet.ts";
+import { specificity } from "../css/selector.ts";
 import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
 import { combinations, memberRead, memberReadOf, readSites, splitBuilt, type ClassTree, type Site } from "./sites.ts";
 import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
-import { asElementConditions, checkReach } from "./reach.ts";
+import {
+  asElementConditions,
+  boxOf,
+  checkReach,
+  landOn,
+  placements,
+  relevantRules,
+  uncertainReason,
+  withElementRules,
+  type Classes,
+  type Place,
+  type PlacedRule,
+  type RuleEntry,
+} from "./reach.ts";
 
 export type Theme = "light" | "dark";
 
@@ -808,6 +822,78 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   ]);
   context = { ...context, own, layers };
 
+  // Rules that name no class (`h1`, `[data-open]`, `article p`), from the stylesheet and every Module each side loads,
+  // in that side's document order: each ranks on the elements it may land on (reach.ts).
+  const weights = new Map<string, number>();
+  const placedFrom = (rules: ModuleRules | undefined, offset: number): PlacedRule[] =>
+    (rules?.elementRules ?? []).map((rule) => {
+      let weight = weights.get(rule.selector);
+      if (weight === undefined) weights.set(rule.selector, (weight = specificity(globalsUnwrapped(rule.selector))));
+      return { ...rule, order: offset + rule.order, weight };
+    });
+  const elementRules: Record<Side, PlacedRule[]> = {
+    old: [...placedFrom(global, GLOBAL_ORDER), ...[...offsets.old].flatMap(([path, offset]) => placedFrom(sheetOn("old", path)?.rules, offset))],
+    new: [...placedFrom(global, GLOBAL_ORDER), ...[...offsets.new].flatMap(([path, offset]) => placedFrom(sheetOn("new", path)?.rules, offset))],
+  };
+  const layout = placements(t, oldFile, config.passThrough ?? []);
+  /** Where a site's classes land: on its element itself for a className on a tag or a passThrough, else somewhere that element renders. */
+  const placeOf = (site: Site): Place | undefined => {
+    if (!site.attribute || !t.isJsxAttribute(site.node)) return undefined;
+    const element = layout.at(site.node.parent.parent);
+    return element && { element, exact: (site.attribute === "className" || site.attribute === "class") && element.closed };
+  };
+
+  /**
+   * Old rules against new on one site's element, with the rules that name no class that may land there and could
+   * change what wins (relevantRules), ranked as the cascade ranks them. One that lands only where the page around the
+   * file says is compared on its own, and said where it changes what wins; one with an at-rule this reader doesn't
+   * read is said.
+   */
+  const compareOnElement = (
+    oldEntries: Entry[],
+    newEntries: Entry[],
+    where: { line: number; classes: string },
+    place: Place | undefined,
+    classes: Record<Side, Classes>,
+  ): { result: Comparison; reasons: string[] } => {
+    const run = (oldExtra: Entry[], newExtra: Entry[]) => compareEntries([...oldEntries, ...oldExtra], [...newEntries, ...newExtra], context, where);
+    const reasons: string[] = [];
+    // What the site's rules give each box, as the comparison reads them: what each rule is weighed against.
+    const boxes = { old: bySubject(asElementConditions(oldEntries)), new: bySubject(asElementConditions(newEntries)) };
+    const candidates = { old: new Map<string, RuleEntry[]>(), new: new Map<string, RuleEntry[]>() };
+    for (const side of ["old", "new"] as const) {
+      for (const rule of elementRules[side]) {
+        if (rule.unread) {
+          if (landOn(rule.selector, place, undefined, layout.parents) !== false) {
+            reasons.push(`${rule.selector} { ${rule.unread} }: ${rule.unread.split(" ")[0]} isn't read here, so what it gives the element can't be compared`);
+          }
+          continue;
+        }
+        const box = boxOf(rule.selector);
+        const entry: Entry = { at: rule.at, states: [], subject: box, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) };
+        candidates[side].set(box, [...(candidates[side].get(box) ?? []), { rule, entry }]);
+      }
+    }
+    const landed = { old: [] as RuleEntry[], new: [] as RuleEntry[] };
+    for (const box of new Set([...candidates.old.keys(), ...candidates.new.keys()])) {
+      const relevant = relevantRules(
+        { old: candidates.old.get(box) ?? [], new: candidates.new.get(box) ?? [] },
+        { old: boxes.old.get(box) ?? [], new: boxes.new.get(box) ?? [] },
+        context.layers,
+      );
+      for (const side of ["old", "new"] as const) {
+        for (const item of relevant[side]) {
+          const at = landOn(item.rule.selector, place, classes[side], layout.parents);
+          if (at === false) continue;
+          landed[side].push({ rule: item.rule, entry: { ...item.entry, states: at.states, subject: at.pseudo }, ...(at.uncertain ? { uncertain: at.uncertain } : {}) });
+        }
+      }
+    }
+    const { result, uncertain } = withElementRules(run, landed);
+    for (const row of uncertain) reasons.push(uncertainReason(row));
+    return { result, reasons };
+  };
+
   // Where a node of the new file stands in the old: its element's line there, and that element's class site. The
   // files' shapes are alike, element for element, so the nth element after is the nth before. One that can't be
   // placed keeps its line in the new file and names no site, so `accept` is never asked about it.
@@ -931,6 +1017,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const compareSite = (oldSite: Site, newTree: ClassTree, newMerged: boolean) => {
     const line = oldSite.line;
     const site = siteKey(oldSite.node, oldFile, t);
+    const place = placeOf(oldSite);
     const oldCombos = combinations(oldSite.tree);
     const newCombos = moduleCombinations(t, newTree, newBound);
     const reach = () => {
@@ -1051,7 +1138,14 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
       }
       compared = true;
-      const result = compareEntries(sides[0]!, sides[1]!, context, { line, classes: text });
+      // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
+      // joins it where anything this can't read does, a Module's hashed name among them.
+      const classes: Record<Side, Classes> = {
+        old: { words, open: passedBefore.length > 0 || before.classes.length + before.keyed.length + built.length > 0 },
+        new: { words: [...stayed, ...plainAfter], open: passedAfter.length > 0 || after.classes.length + after.keyed.length + built.length > 0 },
+      };
+      const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, place, classes);
+      for (const reason of unranked) reasons.add(reason);
       differences.push(...result.differences);
       if (result.differences.length > 0) ok = false;
       for (const reason of result.unproved) reasons.add(reason);
@@ -1153,6 +1247,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
             [...global.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")))),
       ),
     isStyleRead,
+    elementRules,
   });
   differences.push(...reach.differences);
   unproved.push(...reach.unproved);
