@@ -263,6 +263,8 @@ export interface SheetImport {
   unresolved?: boolean;
   /** Read as text or a URL (`?inline`, `?url`, `?raw`): on the page only where the file puts it there. */
   injected?: boolean;
+  /** The import's line in its file. */
+  line: number;
 }
 
 /**
@@ -280,15 +282,16 @@ export function cssImports(t: typeof ts, sourceFile: ts.SourceFile, config: Migr
     const spec = declaration.moduleSpecifier.text;
     const bound = t.isImportDeclaration(declaration) && Boolean(declaration.importClause?.name);
     const bare = !spec.startsWith(".") && !spec.startsWith("/");
-    if (/\.(?:css|scss|sass|less|styl)\?(?:[^#]*&)?(?:inline|url|raw)\b/.test(spec)) out.push({ spec, path: undefined, bound, injected: true });
-    else if (/\.(?:scss|sass|less|styl)(?:[?#].*)?$/.test(spec)) out.push({ spec, path: undefined, bound, preprocessor: true });
-    else if (/\.css(?:[?#].*)?$/.test(spec)) out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined), bound });
+    const line = sourceFile.getLineAndCharacterOfPosition(declaration.getStart(sourceFile)).line + 1;
+    if (/\.(?:css|scss|sass|less|styl)\?(?:[^#]*&)?(?:inline|url|raw)\b/.test(spec)) out.push({ spec, path: undefined, bound, injected: true, line });
+    else if (/\.(?:scss|sass|less|styl)(?:[?#].*)?$/.test(spec)) out.push({ spec, path: undefined, bound, preprocessor: true, line });
+    else if (/\.css(?:[?#].*)?$/.test(spec)) out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined), bound, line });
     else if (bare && t.isImportDeclaration(declaration) && !declaration.importClause) {
       // A package's import for its own sake by a path with no extension: a stylesheet where it resolves to one, and
       // unknown where the package is there but the path can't be resolved.
       const path = packageSheet(spec, config.root);
-      if (path) out.push({ spec, path, bound: false });
-      else if (path === undefined) out.push({ spec, path: undefined, bound: false, unresolved: true });
+      if (path) out.push({ spec, path, bound: false, line });
+      else if (path === undefined) out.push({ spec, path: undefined, bound: false, unresolved: true, line });
     }
   }
   return out;

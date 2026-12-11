@@ -25,17 +25,20 @@ import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/val
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, baselineReading, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
-import { combinations, presences, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
+import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
 import { classKind, cssImports, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
   asElementConditions,
-  changedReason,
+  CLASS_ATTRIBUTE,
+  classAttributeReason,
   checkReach,
   compareRanked,
   landOn,
   layoutOf,
+  matchedOf,
   pairRules,
   rankOn,
+  selectorOf,
   uncertainReason,
   unreadReason,
   type Classes,
@@ -1080,13 +1083,19 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   // A sheet the file brings that can't be read could hold rules that name no class, for any element here.
   // So could a sheet one of its sheets imports and can't read: a Module read through its default name says so at the
   // sites that read it (unreadIn); any other sheet says so here.
+  // One read as text or a URL is said at its import, which `accept` may take.
   const unreadSheets = new Set<string>();
+  const injectedAt = new Map<string, UnprovedRow>();
   for (const side of ["old", "new"] as const) {
-    for (const { spec, path, bound, preprocessor, unresolved, injected } of sheetImports[side]) {
+    for (const { spec, path, bound, preprocessor, unresolved, injected, line } of sheetImports[side]) {
       if (path === stylesheetPath) continue;
       const sheet = path === undefined ? undefined : sheetOn(side, path);
-      if (injected) unreadSheets.add(`import "${spec}" isn't read: the file reads that sheet as text or a URL, and where it puts it on the page, rules in it that name no class could style any element here`);
-      else if (preprocessor) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't read a preprocessor's sheet, and rules in it that name no class could style any element here`);
+      if (injected) {
+        if (!injectedAt.has(spec)) {
+          const reason = `import "${spec}" isn't read: the file reads that sheet as text or a URL, and where it puts it on the page, rules in it that name no class could style any element here`;
+          injectedAt.set(spec, { line, reason, site: `import "${spec}"` });
+        }
+      } else if (preprocessor) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't read a preprocessor's sheet, and rules in it that name no class could style any element here`);
       else if (unresolved) unreadSheets.add(`import "${spec}" isn't read: this proof can't resolve it to tell whether it brings a stylesheet, and rules in one that name no class could style any element here`);
       else if (path === undefined) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't find that sheet, and rules in it that name no class could style any element here`);
       else if (!sheet) unreadSheets.add(`import "${spec}" isn't read: no file there it can read, and rules in it that name no class could style any element here`);
@@ -1096,6 +1105,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     }
   }
   for (const reason of unreadSheets) unproved.push({ line: 0, reason });
+  unproved.push(...injectedAt.values());
   const global = globalSheet(context);
   // A sheet the stylesheet or the token sheets import from the root, held by neither the project's root nor
   // its public folder, is missing on both sides. Those sheets apply to the whole page: it could declare layers,
@@ -1135,10 +1145,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const rule = (pair.old ?? pair.new)!;
     return rule.unread ? [rule] : [];
   });
-  /**
-   * The old file's elements, each class site read on both sides (layoutOf), so a rule that tests another element's class
-   * attribute reads it per side: set once the sites are paired, before any is compared.
-   */
+  /** The old file's elements, each class site read on both sides (layoutOf): set once the sites are paired, before any is compared. */
   let layout: Layout | undefined;
   /** Where a site's classes land: on its element itself for a className on a tag or a passThrough, else somewhere that element renders. */
   const placeOf = (site: Site): Place | undefined => {
@@ -1146,16 +1153,14 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const element = layout?.at(site.node.parent.parent);
     return element && { element, exact: (site.attribute === "className" || site.attribute === "class") && element.closed };
   };
-  /**
-   * Where each rule lands where a site's classes do: read once per selector, and once per side and its classes for one
-   * that turns on them, the classes of the elements around read per side too (landOn).
-   */
+  /** Where each rule lands where a site's classes do: read once per selector, and once per side's classes for one that names a class. */
   const landerFor = (place: Place | undefined) => {
     const landings = new Map<string, RuleLanding | false>();
-    return (rule: PlacedRule, classes: Classes | undefined, side?: Side): RuleLanding | false => {
-      const key = classes ? `${rule.selector}\u0000${side ?? ""}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : rule.selector;
+    return (rule: PlacedRule, classes: Classes | undefined): RuleLanding | false => {
+      const selector = matchedOf(rule);
+      const key = classes ? `${selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : selector;
       let found = landings.get(key);
-      if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout?.parents ?? new Map(), side)));
+      if (found === undefined) landings.set(key, (found = landOn(selector, place, classes, layout?.parents ?? new Map())));
       return found;
     };
   };
@@ -1185,14 +1190,9 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     for (const rule of unreadRules) if (land(rule, undefined) !== false) reasons.push(unreadReason(rule));
     // What the site's rules give each box, as the comparison reads them: what each rule is weighed against.
     const boxes = { old: bySubject(asElementConditions(oldEntries)), new: bySubject(asElementConditions(newEntries)) };
-    const changed = new Set<string>();
     const landed = rankOn(
       pairs,
-      (side, rule, pair) => {
-        const at = pair.byClass ? land(rule, classes[side], side) : land(rule, undefined);
-        if (at && at.changed) changed.add(changedReason(pair.selector, at.changed));
-        return at;
-      },
+      (side, rule, pair) => land(rule, pair.byClass ? classes[side] : undefined),
       (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
       (side, box) => boxes[side].get(box) ?? [],
       context.layers,
@@ -1201,7 +1201,6 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const { result, uncertain } = compareRanked(run, landed);
     for (const row of uncertain) reasons.push(uncertainReason(row));
     if (unplaced) reasons.push(BASELINE_UNPLACED);
-    reasons.push(...changed);
     return { result, reasons };
   };
 
@@ -1399,8 +1398,6 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const newPassed = opaqueTexts(newTree);
     const passedBefore = oldPassed.filter((part) => !isStyleRead(part.text, "old", part.at)).map((part) => part.text).sort();
     const passedAfter = newPassed.filter((part) => !isStyleRead(part.text, "new", part.at)).map((part) => part.text).sort();
-    const oldPresent = presences(oldSite.tree, (text, at) => isStyleRead(text, "old", at));
-    const newPresent = presences(newTree, (text, at) => isStyleRead(text, "new", at));
     if (passedBefore.join("\n") !== passedAfter.join("\n")) {
       unproved.push({ line, reason: `what's passed through changed: ${passedBefore.join(", ")} / ${passedAfter.join(", ")}`, kind: "change", site });
       return;
@@ -1434,12 +1431,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       const oldRules = lookUp("old", before.classes);
       const newRules = lookUp("new", after.classes);
       const entriesOf = (rows: typeof oldRules) => JSON.stringify(rows.map((row) => row.found?.entries ?? null));
-      // A site that stayed as it was, its Module classes saying what they said and its class attribute there or not as
-      // before, has nothing to prove. A read by a computed key, or into a class, says what it said where its sheet does,
-      // every class of it.
+      // A site that stayed as it was, its Module classes saying what they said, has nothing to prove. A read by a
+      // computed key, or into a class, says what it said where its sheet does, every class of it.
       const sameKeyed = keyedOn("old", oldImports, [...before.keyed, ...before.nested]) === keyedOn("new", newImports, [...after.keyed, ...after.nested]);
-      const samePresence = oldPresent[index] === newPresent[index];
-      if (sameModules && sameKeyed && samePresence && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
+      if (sameModules && sameKeyed && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
       for (const { text } of [...before.keyed, ...after.keyed]) {
         reasons.add(`${text} reads a class by a key that can't be read here, so what it gives can't be compared`);
       }
@@ -1492,26 +1487,27 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         else if (onIt) reasons.add(`${selector} styles the element with .${name}, and can't be pinned to one element to compare`);
         else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
       }
+      // A rule of the site's own that tests the class attribute (`[&[class*=x]]:p-2`), which the conversion rewrites, isn't
+      // compared (CLASS_ATTRIBUTE): said. One that reaches another element is said by reach.ts.
+      for (const entry of [...sides[0]!, ...sides[1]!]) {
+        if ((entry.subject === "" || entry.subject.startsWith("::")) && CLASS_ATTRIBUTE.test(entry.states.join(" "))) reasons.add(classAttributeReason(selectorOf(entry)));
+      }
       compared = true;
-      // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
-      // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
-      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. Each side is
-      // read by its own site alone, never one state for both: a spread written after the className that passes one
-      // gives both sides the same attribute, so only where it passes none can they differ, and there each has its own.
-      // A Module's own class, as a rule that names no class marks it, is the sheet's it's read from.
+      // The classes on each side, for a rule that names no class but names one of them as an alternative (`a:not(.btn)`):
+      // more join them where what's passed in, built at run time, or a spread may pass does, and a Module's name where it
+      // reads one. A Module's own class, as a rule that names no class marks it, is the sheet's it's read from.
+      const spread = place?.element.spread === true;
       const classes: Record<Side, Classes> = {
         old: {
           words,
-          open: passedBefore.length + built.length > 0,
+          open: passedBefore.length + built.length > 0 || spread,
           hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
-          present: oldPresent[index] ?? "unknown",
           modules: moduleClassesOf("old", before),
         },
         new: {
           words: [...stayed, ...plainAfter],
-          open: passedAfter.length + built.length > 0,
+          open: passedAfter.length + built.length > 0 || spread,
           hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
-          present: newPresent[index] ?? "unknown",
           modules: moduleClassesOf("new", after),
         },
       };

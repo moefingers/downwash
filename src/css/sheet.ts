@@ -259,16 +259,16 @@ export interface OtherRule {
  * element it matches, wherever that is.
  */
 export interface ElementRule {
+  /** The selector as written. */
+  selector: string;
   /**
-   * The selector as the proof matches it. In a global sheet, as written. In a Module, each of its own classes marked as
+   * The selector as the proof matches it, where that's not as written: in a Module, each of its own classes marked as
    * that sheet's (moduleClass: `.lead` is `.lead\@m3`), as the bundler writes a name of its own for it, and in a sheet
    * the Module `@import`s marked so with a `~` after (`.lead\@m3~`: the Module's under one bundler's reading, that
    * sheet's own under another's); what's global (`:global(…)`, and after a bare `:global` up to a `:local`) as it reads
-   * there, the `:global` and `:local` words themselves taken out. `written` keeps the selector as written.
+   * there, the `:global` and `:local` words themselves taken out.
    */
-  selector: string;
-  /** The selector as written, where `selector` marks a Module's own classes. */
-  written?: string;
+  matched?: string;
   at: string[];
   layer?: string;
   decls: Decl[];
@@ -365,7 +365,7 @@ function sheetId(file: string | undefined): string {
 }
 
 /**
- * A Module's own class as an element rule's selector names it, marked as that sheet's (ElementRule.selector): what an
+ * A Module's own class as an element rule's selector names it, marked as that sheet's (ElementRule.matched): what an
  * element reading that class from that sheet carries (verify reads it so), never one of the project's words.
  */
 export function moduleClass(file: string | undefined, name: string): string {
@@ -384,7 +384,7 @@ export function isImported(entry: Entry): boolean {
 }
 
 /**
- * A Module's selector as the proof matches it (ElementRule.selector): each of its own classes marked `id` (moduleClass's
+ * A Module's selector as the proof matches it (ElementRule.matched): each of its own classes marked `id` (moduleClass's
  * mark, `~` after it for a sheet the Module imports), what's global left as written, as withoutGlobals reads it
  * (`:global(…)`, and after a bare `:global` up to a `:local`), and the `:global` and `:local` words themselves taken
  * out; attribute values left alone.
@@ -906,13 +906,14 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   /** Whether a selector can match an element that has no class it names: it names none outside a `:is()` alternative. */
   const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named)).length === 0;
   /**
-   * A rule that names no class, its selector as the proof matches it (ElementRule.selector): in a Module, each of its
-   * own classes marked as the sheet's (moduleClass), and in a sheet it `@import`s, marked as either reading (`~`).
+   * A rule that names no class, with its selector as the proof matches it where that's not as written
+   * (ElementRule.matched): in a Module, each of its own classes marked as the sheet's (moduleClass), and in a sheet it
+   * `@import`s, marked as either reading (`~`).
    */
   const moduleId = file === undefined ? "?" : sheetId(file);
   const element = (rule: ElementRule, from: string | undefined) => {
-    const selector = options.global ? rule.selector : markedLocal(rule.selector, from === file ? moduleId : `${moduleId}~`);
-    elementRules.push(selector === rule.selector ? rule : { ...rule, selector, written: rule.selector });
+    const matched = options.global ? rule.selector : markedLocal(rule.selector, from === file ? moduleId : `${moduleId}~`);
+    elementRules.push(matched === rule.selector ? rule : { ...rule, matched });
   };
 
   /** A class's rule, from the sheet `from`: in a Module, one from a sheet it `@import`s is marked IMPORTED. */
