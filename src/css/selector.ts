@@ -110,7 +110,7 @@ function single(selector: string): number {
       else if (name === "nth-child" || name === "nth-last-child") {
         const of = /\bof\s+(.+)$/.exec(args);
         total += 1_000 + (of ? best(of[1]!) : 0);
-      } else if (name === "before" || name === "after") total += 1;
+      } else if (name === "before" || name === "after" || name === "first-line" || name === "first-letter") total += 1;
       else total += 1_000;
     } else total += 1;
   }
