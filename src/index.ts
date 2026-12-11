@@ -4,6 +4,7 @@ export {
   emptyTables,
   readModule,
   readTokens,
+  type ElementRule,
   type ModuleAt,
   type ModuleRules,
   type NotRead,
