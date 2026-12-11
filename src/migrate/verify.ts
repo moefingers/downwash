@@ -70,6 +70,11 @@ export interface VerifyReport {
   /** Sites proved equal, and how many values differ under each ledger entry. */
   proved: number;
   ledger: Map<string, number>;
+  /**
+   * The rows about the project this proof assumes (projectUnproved), the same for every file: while one stands open
+   * (settleProject), the file isn't proved, whatever its own rows say.
+   */
+  project?: ProjectRow[];
   /** Imports the file's Modules make of paths the site serves from elsewhere (servedElsewhere): not followed, by choice. */
   elsewhere?: UnreadImport[];
 }
@@ -726,19 +731,44 @@ function moduleImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateC
   return out;
 }
 
+/** A stylesheet a file brings onto the page (cssImports). */
+interface SheetImport {
+  spec: string;
+  /** Undefined where it can't be found, or is a preprocessor's. */
+  path: string | undefined;
+  /** It binds a default name, through which the file reads a Module's classes. */
+  bound: boolean;
+  /** A preprocessor's sheet (`.scss`, `.less`), which this proof doesn't read. */
+  preprocessor?: boolean;
+  /** A package's path with no extension this can't resolve: whether it brings a stylesheet can't be told. */
+  unresolved?: boolean;
+}
+
 /**
  * Every stylesheet a file brings onto the page, in import order: a Module however it's imported (a default, a namespace,
- * names, for its own sake), and a plain sheet (`import "./x.css"`); `path` undefined where it can't be found.
+ * names, for its own sake) or re-exported, a plain sheet (`import "./x.css"`), a package's by its file or by a path the
+ * package names one by (`import "swiper/css"`), and a preprocessor's sheet. One read as text or a URL (`?inline`, `?url`,
+ * `?raw`) styles nothing and isn't one.
  */
-function cssImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateConfig, dir: string): { spec: string; path: string | undefined }[] {
-  const out: { spec: string; path: string | undefined }[] = [];
+function cssImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateConfig, dir: string): SheetImport[] {
+  const out: SheetImport[] = [];
   for (const statement of sourceFile.statements) {
-    if (!t.isImportDeclaration(statement) || !t.isStringLiteral(statement.moduleSpecifier) || statement.importClause?.isTypeOnly) continue;
-    const spec = statement.moduleSpecifier.text;
-    if (!/\.css(?:[?#].*)?$/.test(spec)) continue;
-    // A package's sheet, where it's no alias's, as a bundler resolves it.
+    const declaration = t.isImportDeclaration(statement) || t.isExportDeclaration(statement) ? statement : undefined;
+    if (!declaration?.moduleSpecifier || !t.isStringLiteral(declaration.moduleSpecifier)) continue;
+    if (t.isImportDeclaration(declaration) ? declaration.importClause?.isTypeOnly : declaration.isTypeOnly) continue;
+    const spec = declaration.moduleSpecifier.text;
+    if (/\?(?:inline|url|raw)\b/.test(spec)) continue;
+    const bound = t.isImportDeclaration(declaration) && Boolean(declaration.importClause?.name);
     const bare = !spec.startsWith(".") && !spec.startsWith("/");
-    out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined) });
+    if (/\.(?:scss|sass|less|styl)(?:[?#].*)?$/.test(spec)) out.push({ spec, path: undefined, bound, preprocessor: true });
+    else if (/\.css(?:[?#].*)?$/.test(spec)) out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined), bound });
+    else if (bare && t.isImportDeclaration(declaration) && !declaration.importClause) {
+      // A package's import for its own sake by a path with no extension: a stylesheet where it resolves to one, and
+      // unknown where the package is there but the path can't be resolved here.
+      const path = packageSheet(spec, config.root);
+      if (path) out.push({ spec, path, bound: false });
+      else if (path === undefined) out.push({ spec, path: undefined, bound: false, unresolved: true });
+    }
   }
   return out;
 }
@@ -1041,7 +1071,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       if (!path.endsWith(".module.css") && !textAt.has(path)) {
         let rules: ModuleRules | undefined;
         try {
-          rules = kindOf(path) === "file" ? readStylesheet(path, config.root, rootOptions(config), applyFor(context)) : undefined;
+          rules = kindOf(path) === "file" ? readStylesheet(path, config.root, rootOptions(config), applyFor(context), true) : undefined;
         } catch {
           rules = undefined;
         }
@@ -1085,12 +1115,20 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const sheetImports = { new: cssImports(t, newFile, config, dir), old: cssImports(t, oldFile, config, dir) };
   const offsets: Record<Side, Map<string, number>> = { new: documentOrder("new", sheetImports.new), old: documentOrder("old", sheetImports.old) };
   // A sheet the file brings that can't be read could hold rules that name no class, for any element here.
+  // So could a sheet one of its sheets imports and can't read: a Module read through its default name says so at the
+  // sites that read it (unreadIn); any other sheet says so here.
   const unreadSheets = new Set<string>();
   for (const side of ["old", "new"] as const) {
-    for (const { spec, path } of sheetImports[side]) {
+    for (const { spec, path, bound, preprocessor, unresolved } of sheetImports[side]) {
       if (path === stylesheetPath) continue;
-      if (path === undefined) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't find that sheet, and rules in it that name no class could style any element here`);
-      else if (!sheetOn(side, path)) unreadSheets.add(`import "${spec}" isn't read: no file there it can read, and rules in it that name no class could style any element here`);
+      const sheet = path === undefined ? undefined : sheetOn(side, path);
+      if (preprocessor) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't read a preprocessor's sheet, and rules in it that name no class could style any element here`);
+      else if (unresolved) unreadSheets.add(`import "${spec}" isn't read: this proof can't resolve it to tell whether it brings a stylesheet, and rules in one that name no class could style any element here`);
+      else if (path === undefined) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't find that sheet, and rules in it that name no class could style any element here`);
+      else if (!sheet) unreadSheets.add(`import "${spec}" isn't read: no file there it can read, and rules in it that name no class could style any element here`);
+      else if (!bound || !path.endsWith(".module.css")) {
+        for (const row of sheet.rules.unread ?? []) unreadSheets.add(`@import "${row.spec}" in ${relative(config.root, row.file).split(sep).join("/")} isn't read: ${row.reason}`);
+      }
     }
   }
   for (const reason of unreadSheets) unproved.push({ line: 0, reason });
@@ -1309,18 +1347,28 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   };
 
   const project = projectClasses(config);
+  /** Each plain sheet a side's file imports (`import "./card.css"`), and where its import stands. */
+  const plainSheets = (side: Side): { rules: ModuleRules; offset: number }[] =>
+    [...offsets[side]].flatMap(([path, offset]) => {
+      const sheet = path.endsWith(".module.css") ? undefined : sheetOn(side, path);
+      return sheet ? [{ rules: sheet.rules, offset }] : [];
+    });
   /**
-   * What the project's stylesheet gives a word on an element (classKind): a class it names, its rules, beside
-   * Tailwind's utility where Tailwind knows the name too; a word neither defines, why it can't be compared.
+   * What the project gives a word on an element on one side (classKind): a class its stylesheet names, its rules, and,
+   * for the file, a class a plain sheet that side imports names, its rules ranked where the import stands, beside
+   * Tailwind's utility where Tailwind knows the name too; a word none defines, why it can't be compared.
    */
-  const projectRules = (word: string): { entries: Entry[]; others: Other[]; unknown?: string } => {
+  const projectRules =(word: string, side: Side = "new"): { entries: Entry[]; others: Other[]; unknown?: string } => {
+    const plain = plainSheets(side).filter(({ rules }) => rules.classes.has(word) || rules.byClass.has(word) || rules.mentioned?.has(word) === true);
+    const fromPlain = plain.flatMap(({ rules, offset }) => (rules.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: offset + entry.order })));
+    const othersPlain = plain.flatMap(({ rules }) => othersNaming(rules, word));
     const kind = classKind(word, project, (each) => Boolean(oracle.classCss(each)), config.markers);
-    if (kind === "unknown") return { entries: [], others: [], unknown: `.${word} is kept, and neither the stylesheet nor Tailwind defines it: what it gives the element can't be compared` };
-    if (kind !== "project") return { entries: [], others: [] };
-    return {
-      entries: (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order })),
-      others: global ? othersNaming(global, word) : [],
-    };
+    if (kind === "unknown" && plain.length === 0) {
+      return { entries: [], others: [], unknown: `.${word} is kept, and neither the stylesheet nor Tailwind defines it: what it gives the element can't be compared` };
+    }
+    const fromGlobal = kind === "project" ? (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order })) : [];
+    const othersGlobal = kind === "project" && global ? othersNaming(global, word) : [];
+    return { entries: [...fromGlobal, ...fromPlain], others: [...othersGlobal, ...othersPlain] };
   };
 
   const oldBound = new Set(oldImports.map((row) => row.binding));
@@ -1436,10 +1484,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // built at run time are no class of their own: that name is said as what it is.
       const { whole, built } = splitBuilt(combo);
       const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
-      for (const [list, into] of [[words, sides[0]!], [[...stayed, ...plainAfter], sides[1]!]] as const) {
+      for (const [list, into, side] of [[words, sides[0]!, "old"], [[...stayed, ...plainAfter], sides[1]!, "new"]] as const) {
         for (const word of list) {
           if (pieces.has(word)) continue;
-          const { entries, others, unknown } = projectRules(word);
+          const { entries, others, unknown } = projectRules(word, side);
           naming.push(...others);
           into.push(...entries);
           if (unknown) reasons.add(unknown);
@@ -1589,10 +1637,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     rulesOf,
     projectRules,
     projectReaches: (start) =>
-      Boolean(
-        global &&
-          (global.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
-            [...global.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")))),
+      [...(global ? [global] : []), ...plainSheets("old").map((row) => row.rules), ...plainSheets("new").map((row) => row.rules)].some(
+        (rules) =>
+          rules.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
+          [...rules.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::"))),
       ),
     isStyleRead,
     moduleClasses: moduleClassesOf,
@@ -1605,5 +1653,15 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
 
   const elsewhere = [...sheets.values(), oldOwnSheet].flatMap((sheet) => sheet?.rules.elsewhere ?? []);
   const rows = unproved.map((row) => ({ ...row, kind: row.kind ?? ("unread" as const) }));
-  return { file, structure, differences, unproved: rows, proved, ledger, ...(elsewhere.length > 0 ? { elsewhere } : {}) };
+  const projectRows = projectUnproved(context);
+  return {
+    file,
+    structure,
+    differences,
+    unproved: rows,
+    proved,
+    ledger,
+    ...(projectRows.length > 0 ? { project: projectRows } : {}),
+    ...(elsewhere.length > 0 ? { elsewhere } : {}),
+  };
 }

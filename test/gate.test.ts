@@ -591,3 +591,39 @@ test("accept writes a site a person vouched for, lists it as accepted and never 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a row about the project stands in each file's line and in --report: no file reads ok while it's open", () => {
+  const dir = mkdtempSync(join(repo, "test", ".cli-project-"));
+  try {
+    const write = (path: string, text: string) => writeFileSync(join(dir, path), text);
+    const read = (path: string) => readFileSync(join(dir, path), "utf8");
+    const config = (accept: string) =>
+      `export default { migrate: { root: ${JSON.stringify(dir)}, stylesheet: "theme.css", tokens: ["theme.css"], scales: false, mergeFunctions: ["cn"], joinFunctions: ["clsx"]${accept} } };\n`;
+    write("theme.css", `@import "tailwindcss";\n@plugin "./plug.mjs";\n`);
+    write("plug.mjs", "export default function () {}\n");
+    write("Bold.tsx", `export const a = <p className="font-bold">x</p>;\n`);
+    write("plain.config.mjs", config(""));
+    write("accept.config.mjs", config(`, accept: ({ file, sites }) => file === "theme.css" && sites.includes('@plugin "./plug.mjs"') ? "the plugin adds no base styles" : undefined`));
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+    assert.equal(git("init", "-q").status, 0);
+    assert.equal(git("add", "-A").status, 0);
+    const base = git("write-tree").stdout.trim();
+    write("Bold.tsx", `import styles from "./Bold.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`);
+    write("Bold.module.css", ".c0 {\n  font-weight: 700;\n}\n");
+    const cli = (configFile: string, ...args: string[]) => spawnSync(process.execPath, [join(repo, "src", "cli.ts"), ...args, "--config", join(dir, configFile)], { cwd: dir, encoding: "utf8" });
+
+    const open = cli("plain.config.mjs", "verify", "Bold.tsx", "--base", base, "--report", join(dir, "report.json"));
+    assert.equal(open.status, 1, open.stdout + open.stderr);
+    assert.match(open.stdout, /OPEN theme\.css:2 \(project\)/);
+    assert.match(open.stdout, /OPEN Bold\.tsx: \d+ sites proved, but a row about the project stands open/);
+    assert.doesNotMatch(open.stdout, /^ok /m);
+    const [row] = JSON.parse(read("report.json")) as { project: { open: { site: string }[] } }[];
+    assert.deepEqual(row!.project.open.map((each) => each.site), [`@plugin "./plug.mjs"`]);
+
+    const accepted = cli("accept.config.mjs", "verify", "Bold.tsx", "--base", base);
+    assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+    assert.match(accepted.stdout, /ok {3}Bold\.tsx: \d+ sites proved/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

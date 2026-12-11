@@ -318,10 +318,13 @@ export interface ModuleRules extends NotRead {
 
 /** The places Tailwind's utilities take in a sheet's order (ModuleRules.utilitiesAt). */
 export const UTILITY_PLACES = 100_000;
-/** An import that brings Tailwind's reset: the package, or its preflight. */
-const RESET_IMPORT = /^tailwindcss(?:\/preflight(?:\.css)?)?$/;
-/** A file of Tailwind's that holds its reset: the package's stylesheet (`index.css`, the reset written in it), or its preflight. */
-const RESET_FILE = /[\\/]tailwindcss[\\/](?:index|preflight)\.css$/;
+/** An import that brings Tailwind's reset: the package, its stylesheet, or its preflight. */
+const RESET_IMPORT = /^tailwindcss(?:\/(?:index|preflight)(?:\.css)?)?$/;
+/**
+ * A file of the tailwindcss package's own that holds its reset: its stylesheet (`index.css`, the reset written in it), or
+ * its preflight; never a project's folder of that name.
+ */
+const RESET_FILE = /[\\/]node_modules[\\/]tailwindcss[\\/](?:index|preflight)\.css$/;
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
 const CLASS = /\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g;
@@ -366,21 +369,39 @@ export function moduleClass(file: string | undefined, name: string): string {
   return `${name}@m${file === undefined ? "?" : sheetId(file)}`;
 }
 
-/** A Module's selector with each of its own classes marked as the sheet's (moduleClass); `:global(…)` and attribute values left alone. */
-function markedLocal(selector: string, file: string | undefined): string {
-  const id = file === undefined ? "?" : sheetId(file);
+/**
+ * A Module's selector as the proof matches it: each of its own classes marked `id` (moduleClass's mark), what's global
+ * left as written, as withoutGlobals reads it (`:global(…)`, and after a bare `:global` up to a `:local`), and the
+ * `:global` and `:local` words themselves taken out; attribute values left alone.
+ */
+function markedLocal(selector: string, id: string, global = false): string {
   let out = "";
+  let inGlobal = global;
   for (let i = 0; i < selector.length; ) {
     const rest = selector.slice(i);
-    const global = /^:global\(/i.exec(rest);
-    const end = global ? closingParen(selector, i + global[0].length - 1) + 1 : rest.startsWith("[") ? selector.indexOf("]", i) + 1 : -1;
-    if (global || rest.startsWith("[")) {
-      const stop = end > 0 ? end : selector.length;
+    const wrapped = /^:(global|local)\(/i.exec(rest);
+    if (wrapped) {
+      const open = i + wrapped[0].length - 1;
+      const close = closingParen(selector, open);
+      const inner = selector.slice(open + 1, close < 0 ? selector.length : close);
+      out += markedLocal(inner, id, wrapped[1]!.toLowerCase() === "global");
+      i = close < 0 ? selector.length : close + 1;
+      continue;
+    }
+    const bare = /^:(global|local)(?![\w(-])\s*/i.exec(rest);
+    if (bare) {
+      inGlobal = bare[1]!.toLowerCase() === "global";
+      i += bare[0].length;
+      continue;
+    }
+    if (rest.startsWith("[")) {
+      const close = selector.indexOf("]", i);
+      const stop = close < 0 ? selector.length : close + 1;
       out += selector.slice(i, stop);
       i = stop;
       continue;
     }
-    const name = /^\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/.exec(rest);
+    const name = inGlobal ? null : /^\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/.exec(rest);
     if (name) {
       out += `${name[0]}\\@m${id}`;
       i += name[0].length;
@@ -869,9 +890,13 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const named = (selector: string) => localClasses(options.global ? globalsUnwrapped(selector) : selector);
   /** Whether a selector can match an element that has no class it names: it names none outside a `:is()` alternative. */
   const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named)).length === 0;
-  /** A rule that names no class, its selector as the proof matches it: in a Module, each of its own classes marked as the sheet's. */
-  const element = (rule: ElementRule, from: string | undefined) => {
-    const selector = options.global ? rule.selector : markedLocal(rule.selector, from);
+  /**
+   * A rule that names no class, its selector as the proof matches it: in a Module, each of its own classes marked as the
+   * sheet's (moduleClass), a sheet it `@import`s included, read as written into the Module (readModule).
+   */
+  const moduleId = file === undefined ? "?" : sheetId(file);
+  const element = (rule: ElementRule) => {
+    const selector = options.global ? rule.selector : markedLocal(rule.selector, moduleId);
     elementRules.push(selector === rule.selector ? rule : { ...rule, selector, written: rule.selector });
   };
 
@@ -917,7 +942,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const visitElement = (nodes: ChildNode[], at: string[], layer: string | undefined, selector: string, from: string | undefined) => {
     const decls: Decl[] = [];
     const flush = () => {
-      if (decls.length > 0) element({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ }, from);
+      if (decls.length > 0) element({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ });
     };
     for (const node of nodes) {
       if (node.type === "decl") {
@@ -948,11 +973,11 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           flush();
           for (const entry of options.apply(rule.params)!) {
             const written = writeSelector(entry.states, entry.subject).replaceAll("&", selector);
-            element({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ }, from);
+            element({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ });
           }
         } else if (!INERT.has(rule.name)) {
           flush();
-          element({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` }, from);
+          element({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` });
         }
       }
     }
@@ -1102,7 +1127,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
               }
             };
             collect(rule.nodes ?? [], undefined);
-            for (const each of selectors) element({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head }, from);
+            for (const each of selectors) element({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head });
           }
         }
       }
@@ -1129,23 +1154,44 @@ export interface ModuleAt {
 export function readModule(text: string, at?: ModuleAt): ModuleRules {
   if (at === undefined) return readSheet(text, undefined, {});
   const notRead: Required<NotRead> = { unread: [], elsewhere: [] };
-  const importFrom = (spec: string, from: string): string | null => {
+  const importFrom = importer(at.root, at.options ?? {}, notRead, true);
+  return withNotRead(readSheet(text, at.file, { importFrom, unread: (row) => notRead.unread.push(row) }), notRead);
+}
+
+/**
+ * How a reader follows `@import`: the file a path names (importPath), else a package's stylesheet. Where `tell`, one it
+ * can't follow that importPath didn't already say (a URL, a path that names no file, a package with no stylesheet)
+ * goes in `unread` too.
+ */
+function importer(root: string, options: RootOptions, notRead: Required<NotRead>, tell: boolean): (spec: string, from: string) => string | null {
+  return (spec, from) => {
     const said = notRead.unread.length + notRead.elsewhere.length;
-    const local = importPath(spec, from, at.root, at.options ?? {}, notRead);
-    const path = local === undefined ? resolveStyle(spec, at.root) : local;
-    if (path === null && notRead.unread.length + notRead.elsewhere.length === said) {
+    const local = importPath(spec, from, root, options, notRead);
+    const path = local === undefined ? resolveStyle(spec, root) : local;
+    if (tell && path === null && notRead.unread.length + notRead.elsewhere.length === said) {
       const url = /^(?:\/\/|[a-z][a-z\d+.-]*:)/i.test(spec);
       const reason = url ? `${spec} is a URL, not a file in the project` : local === undefined ? `no package's stylesheet is ${spec}` : `no ${spec} beside it`;
       notRead.unread.push({ file: from, spec, reason });
     }
     return path;
   };
-  return withNotRead(readSheet(text, at.file, { importFrom, unread: (row) => notRead.unread.push(row) }), notRead);
 }
 
-/** A package's stylesheet, as a CSS bundler resolves a bare import (resolveStyle); null where none is found. */
-export function packageSheet(spec: string, root: string): string | null {
-  return resolveStyle(spec, root);
+/**
+ * A package's stylesheet a script imports (`import "swiper/css"`, `import "pkg/theme.css"`), as its import resolves from
+ * the project's root: the file, where it's a CSS file; null where it's no CSS file, or no such package is installed (the
+ * build can't load it); undefined where the package is there but this can't resolve the path, so can't tell.
+ */
+export function packageSheet(spec: string, root: string): string | null | undefined {
+  const require = createRequire(join(root, "package.json"));
+  try {
+    const path = require.resolve(spec);
+    return path.endsWith(".css") ? path : null;
+  } catch {
+    const name = /^(?:@[^/]+\/[^/]+|[^/]+)/.exec(spec)?.[0];
+    const installed = name !== undefined && (require.resolve.paths(name) ?? []).some((folder) => kindOf(join(folder, name)) === "folder");
+    return installed ? undefined : null;
+  }
 }
 
 /** A package's stylesheet, as a CSS bundler resolves a bare import: the package's `style` entry. */
@@ -1171,14 +1217,12 @@ function resolveStyle(spec: string, root: string): string | null {
  * A project's global stylesheet, read as a Module is but with every class global, following `@import`
  * (a package's by its `style` entry, a path from the root as rootFile finds it), so the layer order its
  * statements give is read with the rest. Given `apply`, an `@apply` in a class's rule is written out as
- * Tailwind writes it; without, or where it can't say, the `@apply` is an unread rule (OtherRule.unread).
+ * Tailwind writes it; without, or where it can't say, the `@apply` is an unread rule (OtherRule.unread). With `tell`,
+ * as for a plain sheet a file imports, an `@import` it can't follow is in `unread` as readModule says it.
  */
-export function readStylesheet(file: string, root: string, options: RootOptions = {}, apply?: Apply): ModuleRules {
+export function readStylesheet(file: string, root: string, options: RootOptions = {}, apply?: Apply, tell = false): ModuleRules {
   const notRead: Required<NotRead> = { unread: [], elsewhere: [] };
-  const importFrom = (spec: string, from: string): string | null => {
-    const path = importPath(spec, from, root, options, notRead);
-    return path === undefined ? resolveStyle(spec, root) : path;
-  };
+  const importFrom = importer(root, options, notRead, tell);
   return withNotRead(
     readSheet(readFileSync(file, "utf8"), file, { importFrom, global: true, unread: (row) => notRead.unread.push(row), ...(apply ? { apply } : {}) }),
     notRead,

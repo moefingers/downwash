@@ -369,8 +369,11 @@ export interface ReachInput {
    * that wasn't read leaves them unknown.
    */
   rulesOf: (side: "old" | "new", piece: { binding: string; name: string }) => { entries: Entry[]; unread: string[] } | undefined;
-  /** A word's rules in the project's stylesheet, as verify reads them (classKind); `unknown`, why a word neither defines can't be compared. */
-  projectRules: (word: string) => { entries: Entry[]; unknown?: string };
+  /**
+   * A word's rules in the project's stylesheet and the plain sheets the file imports on that side, as verify reads them
+   * (classKind); `unknown`, why a word none defines can't be compared.
+   */
+  projectRules: (word: string, side?: "old" | "new") => { entries: Entry[]; unknown?: string };
   /** Whether the project's stylesheet has a class starting so whose rules style other elements than its own. */
   projectReaches: (start: string) => boolean;
   /** Whether an opaque part of one side's tree reads a Module, as the names where it stands (`at`) are bound. */
@@ -458,7 +461,7 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
     // Each word's rules from the project's stylesheet, Tailwind's name or not, as verify reads them.
     const sideOf = (side: "old" | "new", tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, reads: typeof before): Side => {
-      const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word));
+      const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word, side));
       return {
         tokens,
         extra: [...found.flatMap((row) => row.entries), ...module.entries],
@@ -739,8 +742,8 @@ export interface Classes {
   modules?: string[];
 }
 
-/** A Module's own class, marked as its sheet's (moduleClass): its name and the sheet's mark. */
-const MODULE_CLASS = /^(.*)@m([^@]+)$/;
+/** A Module's own class, marked as its sheet's (moduleClass, a number): its name and the sheet's mark; never Tailwind's `@md:…`. */
+const MODULE_CLASS = /^(.+)@m(\d+|\?)$/;
 
 function and(a: Tri, b: Tri): Tri {
   if (a === false || b === false) return false;
