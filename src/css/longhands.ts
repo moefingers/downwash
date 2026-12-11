@@ -133,6 +133,65 @@ EXPAND.set("overflow", (value) => {
   return two && [["overflow-x", two[0]], ["overflow-y", two[1]]];
 });
 
+const LINE_STYLE = /^(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)$/i;
+const LINE_WIDTH = /^(?:thin|medium|thick|-?(?:\d+\.?\d*|\.\d+)[a-z]*|(?:calc|min|max|clamp)\(.*\))$/is;
+const WIDE = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+
+/**
+ * A `border` value's width, style and colour, each part it leaves out at its initial value. A `var()` is the one part
+ * the other two don't say; null where the parts can't be told apart.
+ */
+function borderParts(value: string): { width: string; style: string; color: string } | null {
+  const parts = splitTopLevel(value, " ");
+  if (parts.length === 1 && WIDE.test(parts[0]!)) return { width: parts[0]!, style: parts[0]!, color: parts[0]! };
+  if (parts.length === 0 || parts.length > 3) return null;
+  const read: { width?: string; style?: string; color?: string } = {};
+  const vars: string[] = [];
+  for (const part of parts) {
+    if (WIDE.test(part)) return null;
+    if (/var\(/i.test(part)) vars.push(part);
+    else if (read.style === undefined && LINE_STYLE.test(part)) read.style = part;
+    else if (read.width === undefined && LINE_WIDTH.test(part)) read.width = part;
+    else if (read.color === undefined) read.color = part;
+    else return null;
+  }
+  if (vars.length > 0) {
+    const missing = (["width", "style", "color"] as const).filter((part) => read[part] === undefined);
+    if (vars.length !== 1 || parts.length !== 3 || missing.length !== 1) return null;
+    read[missing[0]!] = vars[0]!;
+  }
+  return { width: read.width ?? "medium", style: read.style ?? "none", color: read.color ?? "currentcolor" };
+}
+
+/** The sides a border shorthand sets, on a left-to-right page. */
+const BORDER_SIDES: Record<string, (typeof SIDES)[number][]> = {
+  border: [...SIDES],
+  "border-top": ["top"],
+  "border-right": ["right"],
+  "border-bottom": ["bottom"],
+  "border-left": ["left"],
+  "border-block": ["top", "bottom"],
+  "border-inline": ["left", "right"],
+  "border-block-start": ["top"],
+  "border-block-end": ["bottom"],
+  "border-inline-start": ["left"],
+  "border-inline-end": ["right"],
+};
+for (const [name, sides] of Object.entries(BORDER_SIDES)) {
+  EXPAND.set(name, (value) => {
+    const read = borderParts(value);
+    if (!read) return null;
+    const out = sides.flatMap((side): [string, string][] => [
+      [`border-${side}-width`, read.width],
+      [`border-${side}-style`, read.style],
+      [`border-${side}-color`, read.color],
+    ]);
+    // `border` resets the border image too, to its initial value or the keyword it says.
+    if (name === "border") out.push(["border-image", WIDE.test(value.trim()) ? value.trim() : "none"]);
+    return out;
+  });
+}
+
 /** A declaration as the physical longhands it sets, where its value can be read that way; else as it is. */
 export function expand(prop: string, value: string): [string, string][] {
   return EXPAND.get(prop)?.(value) ?? [[prop, value]];

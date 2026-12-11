@@ -273,6 +273,21 @@ test("a CSS-wide keyword on a shorthand sets each longhand it names, by value wh
   assert.equal(cascadeLonghands([rule(0, "color", "red"), rule(1, "all", "revert")], when).get("color"), "all: revert");
 });
 
+test("a border shorthand is read by value, each part it leaves out at its initial value, so it matches its longhands written out", () => {
+  const shorthand = cascadeLonghands([rule(0, "border", "0 solid")], when);
+  assert.equal(shorthand.get("border-left-style"), "solid");
+  assert.equal(shorthand.get("border-top-width"), "0");
+  assert.equal(shorthand.get("border-right-color"), "currentcolor");
+  const written = cascadeLonghands([rule(0, "border-width", "0"), rule(1, "border-style", "solid"), rule(2, "border-color", "currentcolor"), rule(3, "border-image", "none")], when);
+  assert.deepEqual([...shorthand].sort(), [...written].sort());
+  // One side's, logical or not, and a var() as the one part the others don't say.
+  const side = cascadeLonghands([rule(0, "border-inline-start", "1px solid var(--line)")], when);
+  assert.deepEqual([side.get("border-left-width"), side.get("border-left-style"), side.get("border-left-color")], ["1px", "solid", "var(--line)"]);
+  assert.equal(side.get("border-right-style"), undefined);
+  // Where its parts can't be told apart, it's the declaration it is.
+  assert.equal(cascadeLonghands([rule(0, "border", "var(--edge)")], when).get("border-top-style"), "border: var(--edge)");
+});
+
 test("revert-layer is said, never compared as text", () => {
   const { check } = convert(`export const a = <div className="p-4" />;\n`, "Revert.tsx");
   const report = check(".c0 {\n  padding: revert-layer;\n}\n");
