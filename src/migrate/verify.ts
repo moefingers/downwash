@@ -559,11 +559,15 @@ interface KeyedRead {
   text: string;
 }
 
-/** One combination of a site: its Module classes, its literal words, and its Module reads by a computed key. */
+/**
+ * One combination of a site: its Module classes, its literal words, its Module reads by a computed key, and its reads
+ * into a Module's class (`styles.x.y`, `styles.x.trim()`), which give what no sheet says.
+ */
 interface ModuleCombination {
   classes: ModuleClass[];
   plain: string[];
   keyed: KeyedRead[];
+  nested: KeyedRead[];
 }
 
 /** A selector that names a class but can't be pinned to one element. */
@@ -665,20 +669,27 @@ function opaqueTexts(tree: ClassTree): string[] {
   }
 }
 
+/** The binding a text reads from first (`styles` in `styles.x.y`), where it reads one by `.`, `?.` or `[`. */
+const READ_FROM = /^[\s(]*([A-Za-z_$][\w$]*)\s*(?:\?\.|[.[])/;
+
 /**
  * Each combination of a site, walked as sites.ts walks it: its Module classes, read from the text of its
- * opaque parts (`styles.x`, or `styles["x"]` with a plain string), its literal words, and its Module reads
- * by a computed key.
+ * opaque parts (`styles.x`, or `styles["x"]` with a plain string), its literal words, its Module reads
+ * by a computed key, and its reads into a Module's class.
  */
 function moduleCombinations(t: typeof ts, tree: ClassTree, bindings: Set<string>): ModuleCombination[] {
-  const none = (): ModuleCombination => ({ classes: [], plain: [], keyed: [] });
+  const none = (): ModuleCombination => ({ classes: [], plain: [], keyed: [], nested: [] });
   const go = (node: ClassTree): ModuleCombination[] => {
     switch (node.kind) {
       case "literal":
         return [{ ...none(), plain: node.leaf.tokens }];
       case "opaque": {
         const read = memberReadOf(t, node.text);
-        if (!read || !bindings.has(read.binding)) return [none()];
+        if (!read || !bindings.has(read.binding)) {
+          // Anything else read off a Module (`styles.x.y`): no class the sheet holds says what it is.
+          const from = READ_FROM.exec(node.text)?.[1];
+          return from !== undefined && bindings.has(from) ? [{ ...none(), nested: [{ binding: from, text: node.text }] }] : [none()];
+        }
         // A computed key could read any class the Module holds.
         if (read.name === undefined) return [{ ...none(), keyed: [{ binding: read.binding, text: node.text }] }];
         return [{ ...none(), classes: [{ binding: read.binding, name: read.name }] }];
@@ -694,7 +705,12 @@ function moduleCombinations(t: typeof ts, tree: ClassTree, bindings: Set<string>
           const next: typeof out = [];
           for (const left of out) {
             for (const right of inner) {
-              next.push({ classes: [...left.classes, ...right.classes], plain: [...left.plain, ...right.plain], keyed: [...left.keyed, ...right.keyed] });
+              next.push({
+                classes: [...left.classes, ...right.classes],
+                plain: [...left.plain, ...right.plain],
+                keyed: [...left.keyed, ...right.keyed],
+                nested: [...left.nested, ...right.nested],
+              });
             }
           }
           out = next;
@@ -1024,6 +1040,11 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       for (const combo of newCombos) {
         for (const { binding, name } of combo.classes) reached.add(keyOf(pathOf(newImports, binding), binding, name));
         for (const { binding, text } of combo.keyed) reached.add(keyedKeyOf(pathOf(newImports, binding), binding, text));
+        // A read into a class reads the class first: `styles.x` in `styles.x.y`, said at this site.
+        for (const { binding, text } of combo.nested) {
+          const first = memberReadOf(t, /^[\s(]*[A-Za-z_$][\w$]*\s*(?:\?\.\s*[A-Za-z_$][\w$]*|\.\s*[A-Za-z_$][\w$]*|\[[^\]]*\])/.exec(text)?.[0] ?? "");
+          if (first?.name !== undefined) reached.add(keyOf(pathOf(newImports, binding), binding, first.name));
+        }
       }
     };
     if (!oldCombos) {
@@ -1038,8 +1059,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const hasText = oldCombos.some((combo) => combo.some((leaf) => leaf.text.trim()));
     const classed =
       hasText ||
-      oldModules.some((combo) => combo.classes.length > 0 || combo.keyed.length > 0) ||
-      newCombos.some((combo) => combo.classes.length > 0 || combo.plain.length > 0 || combo.keyed.length > 0);
+      oldModules.some((combo) => combo.classes.length > 0 || combo.keyed.length > 0 || combo.nested.length > 0) ||
+      newCombos.some((combo) => combo.classes.length > 0 || combo.plain.length > 0 || combo.keyed.length > 0 || combo.nested.length > 0);
     // No class on the element on either side: nothing to compare.
     if (!classed) return;
     reach();
@@ -1085,11 +1106,14 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       const newRules = lookUp("new", after.classes);
       const entriesOf = (rows: typeof oldRules) => JSON.stringify(rows.map((row) => row.found?.entries ?? null));
       // A site that stayed as it was, its Module classes saying what they said, has nothing to prove. A read by
-      // a computed key says what it said where its sheet does, every class of it.
-      const sameKeyed = keyedOn("old", oldImports, before.keyed) === keyedOn("new", newImports, after.keyed);
+      // a computed key, or into a class, says what it said where its sheet does, every class of it.
+      const sameKeyed = keyedOn("old", oldImports, [...before.keyed, ...before.nested]) === keyedOn("new", newImports, [...after.keyed, ...after.nested]);
       if (sameModules && sameKeyed && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
       for (const { text } of [...before.keyed, ...after.keyed]) {
         reasons.add(`${text} reads a class by a key that can't be read here, so what it gives can't be compared`);
+      }
+      for (const { text } of [...before.nested, ...after.nested]) {
+        reasons.add(`${text} reads into a Module's class, which can't be read here, so what it gives can't be compared`);
       }
       // Without the own Module as it was, its classes are read from the new text on both sides: whatever the
       // conversion added to one (a string joined to the class the element already had) would prove against itself.
@@ -1141,8 +1165,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
       // joins it where anything this can't read does, a Module's hashed name among them.
       const classes: Record<Side, Classes> = {
-        old: { words, open: passedBefore.length > 0 || before.classes.length + before.keyed.length + built.length > 0 },
-        new: { words: [...stayed, ...plainAfter], open: passedAfter.length > 0 || after.classes.length + after.keyed.length + built.length > 0 },
+        old: { words, open: passedBefore.length > 0 || before.classes.length + before.keyed.length + before.nested.length + built.length > 0 },
+        new: { words: [...stayed, ...plainAfter], open: passedAfter.length > 0 || after.classes.length + after.keyed.length + after.nested.length + built.length > 0 },
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, place, classes);
       for (const reason of unranked) reasons.add(reason);

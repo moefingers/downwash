@@ -843,6 +843,24 @@ test("a Module class read by a computed key is unproved where the site or its Mo
   assert.ok(reading.unproved.some((row) => row.line === 7 && row.reason === "styles[tone] is read here, and no compared site reaches it"), JSON.stringify(reading.unproved));
 });
 
+test("a read into a Module's class is unproved where the site or its Module changed, never passed over", () => {
+  const head = `import { cn } from "./cn";\nimport styles from "./Deep.module.css";\n`;
+  const was = ".box {\n  margin: 2rem;\n}\n";
+  const now = `${was}\n.c0 {\n  margin: 1rem;\n}\n`;
+  const site = (rest: string) => `${head}export const a = <div className={cn(styles.box.on, ${rest})} />;\n`;
+  const oldSource = site(`"m-4"`);
+  const report = verify(context, { file: file("Deep.tsx"), oldSource, newSource: site("styles.c0"), moduleCss: [now], oldModuleCss: was });
+  assert.deepEqual(report.structure, []);
+  assert.deepEqual(report.differences, []);
+  assert.deepEqual(
+    report.unproved.map((row) => [row.line, row.kind, row.reason]),
+    [[3, "unread", "styles.box.on reads into a Module's class, which can't be read here, so what it gives can't be compared"]],
+  );
+  assert.equal(report.proved, 0);
+  // Control: nothing converted and the Module as it was, the read gives what it gave.
+  assert.deepEqual(verify(context, { file: file("Deep.tsx"), oldSource, newSource: oldSource, moduleCss: [was], oldModuleCss: was }).unproved, []);
+});
+
 test("each side ranks its Modules by its own file's imports, so two in one layer that swap places are compared", () => {
   writeFileSync(file("OrderA.module.css"), ".box {\n  color: red;\n}\n");
   writeFileSync(file("OrderB.module.css"), ".box {\n  color: blue;\n}\n");

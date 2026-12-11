@@ -335,11 +335,19 @@ export interface ReachInput {
   oldFile: ts.SourceFile;
   /** Each class site of the old file, with what stands in its place in the new one. */
   pairs: { site: Site; tree: ClassTree; merged: boolean }[];
-  /** A site's combinations as verify reads them: Module classes, literal words, and Module reads by a computed key. */
+  /**
+   * A site's combinations as verify reads them: Module classes, literal words, Module reads by a computed key, and
+   * reads into a Module's class (`styles.x.y`).
+   */
   readModules: (
     tree: ClassTree,
     side: "old" | "new",
-  ) => { classes: { binding: string; name: string }[]; plain: string[]; keyed: { binding: string; text: string }[] }[];
+  ) => {
+    classes: { binding: string; name: string }[];
+    plain: string[];
+    keyed: { binding: string; text: string }[];
+    nested: { binding: string; text: string }[];
+  }[];
   /**
    * A Module class's rules on one side, or undefined when none is found, with why each sheet its Modules import
    * that wasn't read leaves them unknown.
@@ -412,9 +420,9 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
       changed = true;
       return null;
     }
-    // A Module read by a computed key could give the element any class it holds: its rules can't be told here.
-    // verify reports such a read where the site changed.
-    if (before.keyed.length > 0 || after.keyed.length > 0) return null;
+    // A Module read by a computed key could give the element any class it holds, and a read into a class
+    // (`styles.x.y`) anything: its rules can't be told here. verify reports such a read where the site changed.
+    if (before.keyed.length > 0 || after.keyed.length > 0 || before.nested.length > 0 || after.nested.length > 0) return null;
     const keptNew = after.plain.filter((word) => !known(word));
     // The pieces of a name built at run time are no class of their own: the name is kept as what it is.
     const { whole, built } = splitBuilt(combo);
