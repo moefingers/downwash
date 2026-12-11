@@ -1,0 +1,1163 @@
+// The proof, kept apart from what it checks: a converted file's logic and words are untouched, and
+// each element's new rules give what its old classes gave, in every theme and condition. A
+// difference that isn't on the ledger fails.
+
+import { readFileSync } from "node:fs";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import type ts from "typescript";
+import { cascadeWinners, conditionKey, conditionsOf, bySubject, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
+import { kindOf, localMentions, readModule, readStylesheet, withoutGlobals, type Apply, type ModuleRules, type TokenTables, type UnreadImport } from "../css/sheet.ts";
+import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
+import { longhandChanges } from "../css/longhands.ts";
+import { baseline, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
+import { entriesFor, type Oracle } from "./oracle.ts";
+import { combinations, memberRead, memberReadOf, readSites, splitBuilt, type ClassTree, type Site } from "./sites.ts";
+import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
+import { asElementConditions, checkReach } from "./reach.ts";
+
+export type Theme = "light" | "dark";
+
+export interface Difference {
+  line: number;
+  classes: string;
+  theme: Theme;
+  subject: string;
+  condition: string;
+  prop: string;
+  before: string | undefined;
+  after: string | undefined;
+}
+
+export interface VerifyReport {
+  file: string;
+  /** Places the file's logic or words moved. Must be empty. */
+  structure: string[];
+  /** Values that changed without a ledger entry. Must be empty. */
+  differences: Difference[];
+  /**
+   * What couldn't be compared, and why. A person looks at each. Called without `oldModuleCss`, a converted
+   * site that reads a class from the file's own Module is one, and its reason says to pass it.
+   */
+  unproved: UnprovedRow[];
+  /** Sites proved equal, and how many values differ under each ledger entry. */
+  proved: number;
+  ledger: Map<string, number>;
+  /** Imports the file's Modules make of paths the site serves from elsewhere (servedElsewhere): not followed, by choice. */
+  elsewhere?: UnreadImport[];
+}
+
+/** One unproved row: where, on a line of the file as it was, and why. */
+export interface UnprovedRow {
+  line: number;
+  reason: string;
+  /**
+   * `change` where the row states a change (plain classes, what's passed through, the number of combinations or
+   * of class sites, a class with no rule): `accept` never takes one. `unread` where something couldn't be compared.
+   */
+  kind?: "change" | "unread";
+  /** The class site of the file as it was that the row is about, as siteKey names it: absent where it's about none. */
+  site?: string;
+}
+
+export interface VerifyContext {
+  config: MigrateConfig;
+  oracle: Oracle;
+  typescript: typeof ts;
+  /** Tokens the new CSS reads. */
+  tables: TokenTables;
+  /** Custom properties the old CSS read, the theme's aside. */
+  oldTables: TokenTables;
+  /** Custom properties the file sets for itself (ownProperties): both sides keep them unresolved. */
+  own?: Set<string>;
+  /**
+   * Cascade layers lowest first. verify() reads them from the project's stylesheet and the file's
+   * Modules; without them the cascade ranks every rule as if in one layer.
+   */
+  layers?: LayerOrder;
+}
+
+/** The layer Tailwind writes its utilities in. */
+const UTILITIES = "utilities";
+/** Document order between sheets: the global stylesheet (Tailwind's utilities first), then each Module. */
+const GLOBAL_ORDER = 3_000_000;
+const SHEET_ORDER = 10_000_000;
+const COMPOSED_ORDER = -1_000_000;
+
+const NEW_DARK = /^:where\(\s*:global\(\.dark\)\s*,\s*:global\(\.dark\)\s*\*\s*\)$/;
+
+/** A theme's view of some rules: a dark-only rule always applies in the dark, never in the light. */
+function inTheme(entries: Entry[], theme: Theme, darkStates: string[]): Entry[] {
+  const isDark = (state: string) => darkStates.includes(state) || NEW_DARK.test(state);
+  const out: Entry[] = [];
+  for (const entry of entries) {
+    if (entry.states.some(isDark)) {
+      if (theme === "dark") out.push({ ...entry, states: entry.states.filter((s) => !isDark(s)) });
+    } else out.push(entry);
+  }
+  return out;
+}
+
+function resolveWith(
+  value: string,
+  table: Map<string, string>,
+  theme?: (name: string) => string | undefined,
+  own?: Set<string>,
+): string {
+  return mapVars(value, (name, fallback) => {
+    if (own?.has(name)) return null;
+    const held = table.get(name) ?? theme?.(name);
+    if (held !== undefined) return held;
+    return fallback ?? null;
+  });
+}
+
+/** A value as compared: one that won by `!important` isn't the same as one that didn't, whatever it says. */
+function marked(value: string, winner: Winner | undefined): string {
+  return winner?.important ? `${value} !important` : value;
+}
+
+/** What the `transition` shorthand resets, and to what, when it doesn't say it. */
+const TRANSITION_RESETS = new Map([
+  ["transition-delay", "0s"],
+  ["transition-behavior", "normal"],
+]);
+
+/**
+ * A `transition` shorthand into `out`, as longhands. A delay or behaviour it doesn't say goes back to its
+ * initial value, which is what a side that sets none has too (unset).
+ */
+function setTransition(out: Map<string, string>, value: string, winner: Winner | undefined) {
+  for (const [longhand, part] of expandTransition(reduceCalc(tidy(value)))) out.set(longhand, marked(comparable(part), winner));
+}
+
+/** What a longhand is where nothing sets it, where the comparison needs it: the reset's, or the shorthand's resets. */
+function unset(longhand: string): string | undefined {
+  const initial = TRANSITION_RESETS.get(longhand);
+  return baseline(longhand) ?? (initial === undefined ? undefined : comparable(initial));
+}
+
+function oldValues(entries: Entry[], when: Condition, context: VerifyContext, theme: Theme): Map<string, string> {
+  const table = context.oldTables[theme];
+  const out = new Map<string, string>();
+  const winners = cascadeWinners(entries, when, context.layers);
+  const values = new Map([...winners].map(([prop, winner]) => [prop, winner.value]));
+  const resolved = resolveCompositions(values, context.oracle);
+  for (const [prop, value] of resolved) {
+    let settled = settle(prop, value);
+    // An intended change inside a longer value is made before comparing, and counted where it's allowed.
+    for (const row of context.config.ledger ?? []) {
+      if (!row.within || !matchesProp(row.prop, prop)) continue;
+      for (const from of row.from) settled = settled.replaceAll(from, row.to);
+    }
+    const resolvedTable = (name: string) => table.get(name) ?? context.tables[theme].get(name) ?? context.oracle.theme(name);
+    const own = context.own;
+    const plain = mapVars(settled, (name, fallback) => (own?.has(name) ? null : resolvedTable(name) ?? fallback ?? null));
+    if (prop === "transition") setTransition(out, plain, winners.get(prop));
+    else out.set(prop, marked(comparable(settle(prop, plain)), winners.get(prop)));
+  }
+  return out;
+}
+
+/**
+ * A Module renames every class its selectors name outside `:global(…)`. One the Module defines is
+ * renamed alike wherever it's written; any other matches nothing once renamed, so the rule it's in is
+ * dead, though compared unrenamed it would prove equal.
+ */
+function strayLocals(rules: ModuleRules, before: Set<string>): string[] {
+  const found: string[] = [];
+  const check = (selector: string, label: string) => {
+    const bare = withoutGlobals(selector.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "")).replace(/\[[^\]]*\]/g, "");
+    for (const match of bare.matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) {
+      if (!rules.classes.has(match[1]!) && !before.has(match[1]!)) found.push(`${label}: .${match[1]} is local and the Module defines no .${match[1]}, so it matches nothing`);
+    }
+  };
+  for (const [owner, entries] of rules.byClass) {
+    for (const entry of entries) {
+      const selector = [...entry.states, entry.subject].join("");
+      check(selector, `.${owner} ${selector}`);
+    }
+  }
+  // A nested rule that names another box is read apart from its class, and checked the same.
+  for (const rule of rules.otherRules) if (!rule.unread) check(rule.selector, rule.selector);
+  return found;
+}
+
+/** A Module's `:global(.x)` is the plain `.x` the old selector named. */
+function plainGlobals(entries: Entry[]): Entry[] {
+  const plain = (text: string) => text.replace(/:global\((\.[^()]+)\)/g, "$1");
+  return entries.map((entry) => ({ ...entry, subject: plain(entry.subject), states: entry.states.map(plain) }));
+}
+
+const TIME = /^-?[\d.]+m?s$/;
+const EASE = /^(?:ease|ease-in|ease-out|ease-in-out|linear|step-start|step-end)$|^(?:cubic-bezier|steps|linear)\(/;
+
+/**
+ * `transition: a 1s ease 2s, b 1s ease` as the longhands it sets. Every one of them: the first time is the
+ * duration, the second the delay, and what an item doesn't say is its initial value. A repeated value is
+ * one value.
+ */
+function expandTransition(value: string): [string, string][] {
+  const properties: string[] = [];
+  const durations: string[] = [];
+  const delays: string[] = [];
+  const eases: string[] = [];
+  const behaviors: string[] = [];
+  for (const item of splitTopLevel(value, ",")) {
+    let property = "";
+    let duration = "";
+    let delay = "";
+    let ease = "";
+    let behavior = "";
+    for (const part of splitTopLevel(item, " ")) {
+      if (TIME.test(part)) {
+        if (!duration) duration = part;
+        else if (!delay) delay = part;
+      } else if (EASE.test(part)) ease = part;
+      else if (part === "allow-discrete" || part === "normal") behavior = part;
+      else property = part;
+    }
+    properties.push(property || "all");
+    durations.push(duration || "0s");
+    delays.push(delay || "0s");
+    eases.push(ease || "ease");
+    behaviors.push(behavior || "normal");
+  }
+  const one = (list: string[]) => (list.every((entry) => entry === list[0]) ? list[0]! : list.join(", "));
+  return [
+    ["transition-property", properties.join(", ")],
+    ["transition-duration", one(durations)],
+    ["transition-timing-function", one(eases)],
+    ["transition-delay", one(delays)],
+    ["transition-behavior", one(behaviors)],
+  ];
+}
+
+/** What one side's rules give a box in a condition, each value as compared. */
+export type SideValues = (entries: Entry[], when: Condition, context: VerifyContext, theme: Theme) => Map<string, string>;
+
+export function newValues(entries: Entry[], when: Condition, context: VerifyContext, theme: Theme): Map<string, string> {
+  const table = context.tables[theme];
+  const out = new Map<string, string>();
+  const winners = cascadeWinners(entries, when, context.layers);
+  // Tailwind stays loaded after: a `--tw-*` composition a kept class or a utility left as it was reads is
+  // worked out as on the old side.
+  const values = resolveCompositions(new Map([...winners].map(([prop, winner]) => [prop, winner.value])), context.oracle);
+  for (const [prop, value] of values) {
+    const winner = winners.get(prop);
+    const resolved = resolveWith(value, table, undefined, context.own);
+    if (prop === "transition") setTransition(out, resolved, winner);
+    else out.set(prop, marked(comparable(settle(prop, resolved)), winner));
+  }
+  return out;
+}
+
+/** The ledger entry that allows this change, if one does. */
+function ledgerFor(context: VerifyContext, prop: string, before: string, after: string, theme: Theme): string | undefined {
+  for (const row of context.config.ledger ?? []) {
+    if (!matchesProp(row.prop, prop)) continue;
+    const to = comparable(resolveWith(row.to, context.tables[theme]));
+    if (to !== after) continue;
+    for (const from of row.from) {
+      const was = comparable(settle(prop, resolveWith(from, context.oldTables[theme], context.oracle.theme)));
+      if (was === before) return row.id;
+    }
+  }
+  return undefined;
+}
+
+/** Tailwind's rules for some classes, in its utilities layer. */
+function utilities(oracle: Oracle, tokens: string[]): Entry[] {
+  return entriesFor(oracle, tokens).map((entry) => ({ ...entry, layer: UTILITIES }));
+}
+
+export interface Comparison {
+  differences: Difference[];
+  ledger: Map<string, number>;
+  /** Conditions past the tenth on one box: never combined with each other, so not proved where they meet. */
+  cut: Condition[];
+  /** Why some value couldn't be compared: one that resolves by the cascade's layers (`revert-layer`). */
+  unproved: string[];
+}
+
+/** A value that rolls back to what a lower layer gives: what that is depends on every layer below, not on its text. */
+const REVERT_LAYER = /^revert-layer\b/;
+
+/** Old classes against new rules, for one element. */
+export function compare(tokens: string[], newEntries: Entry[], context: VerifyContext, where: { line: number; classes: string }): Comparison {
+  return compareEntries(utilities(context.oracle, tokens), newEntries, context, where);
+}
+
+/**
+ * Old rules against new rules, for one element. `newSide` reads the new side's values: newValues, or the
+ * reach's own, which values a utility the conversion left as the old side does (reach.ts).
+ */
+export function compareEntries(
+  oldEntries: Entry[],
+  newEntries: Entry[],
+  context: VerifyContext,
+  where: { line: number; classes: string },
+  newSide: SideValues = newValues,
+): Comparison {
+  const dark = context.config.darkStates ?? [DEFAULT_DARK_STATE];
+  const differences: Difference[] = [];
+  const ledger = new Map<string, number>();
+  const cut = new Map<string, Condition>();
+  const unproved = new Set<string>();
+  // A rule written `<ancestor> &` (in-*) styles the element itself, in a state (asElementConditions).
+  const oldOnes = asElementConditions(oldEntries);
+  const newOnes = asElementConditions(newEntries);
+  for (const theme of ["light", "dark"] as const) {
+    const before = bySubject(inTheme(plainGlobals(oldOnes), theme, dark));
+    const after = bySubject(inTheme(plainGlobals(newOnes), theme, dark));
+    for (const subject of new Set([...before.keys(), ...after.keys()])) {
+      const a = onBaseline(subject, before.get(subject) ?? [], context.config.baseline);
+      const b = onBaseline(subject, after.get(subject) ?? [], context.config.baseline);
+      // What either side names, and what holds together (hover with focus-visible): a value composed
+      // from two classes can differ only there, with no rule on either side naming it.
+      const conditions = new Map<string, Condition>();
+      for (const when of [...conditionsOf(a), ...conditionsOf(b)]) conditions.set(conditionKey(when), when);
+      const together = combine([...conditions.values()]);
+      for (const when of together.cut) cut.set(conditionKey(when), when);
+      for (const when of together.combinations) conditions.set(conditionKey(when), when);
+      for (const when of conditions.values()) {
+        const x = oldValues(a, when, context, theme);
+        const y = newSide(b, when, context, theme);
+        // `revert-layer` is what the layers below give, on each side: it's said, never compared as text.
+        for (const [prop, value] of [...x, ...y]) {
+          if (REVERT_LAYER.test(value)) unproved.add(`${prop}: revert-layer on ${subject || "the element"} rolls back to what the layers below give, which isn't worked out here`);
+        }
+        // Per longhand: the same declaration must set each one on both sides (longhandChanges).
+        for (const { prop, before, after, values } of longhandChanges(x, y, unset)) {
+          const id = values ? ledgerFor(context, values.prop, values.before, values.after, theme) : undefined;
+          if (id) ledger.set(id, (ledger.get(id) ?? 0) + 1);
+          else {
+            differences.push({
+              ...where,
+              theme,
+              subject,
+              condition: [...when.at, ...when.states].join(" ") || "(always)",
+              prop,
+              before,
+              after,
+            });
+          }
+        }
+      }
+    }
+  }
+  return { differences, ledger, cut: [...cut.values()], unproved: [...unproved] };
+}
+
+// Structure: the file with its class sites blanked must read the same.
+
+const BLANK = "«classes»";
+
+function isModuleImport(t: typeof ts, node: ts.Node): node is ts.ImportDeclaration {
+  return t.isImportDeclaration(node) && t.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text.endsWith(".module.css");
+}
+
+function moduleBindings(t: typeof ts, sourceFile: ts.SourceFile): Set<string> {
+  const out = new Set<string>();
+  for (const statement of sourceFile.statements) {
+    if (isModuleImport(t, statement) && statement.importClause?.name) out.add(statement.importClause.name.text);
+  }
+  return out;
+}
+
+/** A file as a flat list: every token of its syntax, class sites as one blank, in order. */
+export function fingerprint(t: typeof ts, source: string, file: string, joiners: string[], merge: string[]): string[] {
+  return readShape(t, source, file, joiners, merge).tokens;
+}
+
+/** The fingerprint, and the nodes each blank in it stands for. */
+function readShape(t: typeof ts, source: string, file: string, joiners: string[], merge: string[]): { tokens: string[]; blanks: ts.Node[][] } {
+  const sourceFile = t.createSourceFile(file, source, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+  const read = readSites(t, sourceFile, { mergeFunctions: merge, joinFunctions: joiners });
+  const leafAt = new Set(read.leaves.map((leaf) => leaf.start));
+  const bindings = moduleBindings(t, sourceFile);
+  const allJoiners = new Set([...joiners, ...merge]);
+  const out: string[] = [];
+  const blanks: ts.Node[][] = [];
+
+  const isStyle = (node: ts.Node): boolean =>
+    (t.isPropertyAccessExpression(node) || t.isElementAccessExpression(node)) &&
+    t.isIdentifier(node.expression) &&
+    bindings.has(node.expression.text);
+
+  const isBlank = (node: ts.Node): boolean => {
+    if (isStyle(node)) return true;
+    if ((t.isStringLiteral(node) || t.isNoSubstitutionTemplateLiteral(node)) && leafAt.has(node.getStart(sourceFile))) return true;
+    if (t.isParenthesizedExpression(node)) return isBlank(node.expression);
+    if (t.isTemplateExpression(node)) {
+      const chunks = [node.head, ...node.templateSpans.map((span) => span.literal)];
+      const anyWords = chunks.some((chunk) => chunk.text.trim() && !leafAt.has(chunk.getStart(sourceFile) + 1));
+      return !anyWords && node.templateSpans.every((span) => isBlank(span.expression));
+    }
+    if (t.isCallExpression(node) && allJoiners.has(node.expression.getText(sourceFile))) {
+      return node.arguments.every(isBlank);
+    }
+    return false;
+  };
+
+  const emitBlank = (node: ts.Node) => {
+    if (out.at(-1) !== BLANK) {
+      out.push(BLANK);
+      blanks.push([node]);
+    } else blanks.at(-1)!.push(node);
+  };
+
+  const walk = (node: ts.Node) => {
+    if (isModuleImport(t, node)) return;
+    if (t.isImportDeclaration(node)) {
+      const named = node.importClause?.namedBindings;
+      if (named && t.isNamedImports(named)) {
+        const rest = named.elements.filter((el) => !allJoiners.has(el.name.text));
+        if (rest.length === 0 && !node.importClause?.name) return;
+        out.push(`import ${node.importClause?.name?.text ?? ""} {${rest.map((el) => el.getText(sourceFile)).join(",")}} from ${node.moduleSpecifier.getText(sourceFile)}`);
+        return;
+      }
+    }
+    if (t.isJsxAttribute(node)) {
+      const name = node.name.getText(sourceFile);
+      if (name.startsWith("data-")) return;
+      out.push(`attr:${name}`);
+      const init = node.initializer;
+      if (init && t.isStringLiteral(init) && leafAt.has(init.getStart(sourceFile))) {
+        emitBlank(init);
+        return;
+      }
+      if (init) walk(init);
+      return;
+    }
+    if (t.isJsxExpression(node) && node.expression && isBlank(node.expression)) {
+      emitBlank(node.expression);
+      return;
+    }
+    if (isBlank(node)) {
+      emitBlank(node);
+      return;
+    }
+    if (t.isPropertyAssignment(node) && (t.isStringLiteralLike(node.name) ? leafAt.has(node.name.getStart(sourceFile)) : t.isComputedPropertyName(node.name) && isBlank(node.name.expression))) {
+      emitBlank(node.name);
+      out.push(":");
+      walk(node.initializer);
+      return;
+    }
+    if (t.isCallExpression(node) && allJoiners.has(node.expression.getText(sourceFile))) {
+      out.push("join(");
+      for (const argument of node.arguments) walk(argument);
+      out.push(")");
+      return;
+    }
+    if (t.isTemplateExpression(node) && [node.head, ...node.templateSpans.map((s) => s.literal)].some((chunk) => leafAt.has(chunk.getStart(sourceFile) + 1) || !chunk.text.trim())) {
+      // In reading order, with a class chunk and a Module read counting the same.
+      out.push("template(");
+      if (node.head.text.trim()) emitBlank(node.head);
+      for (const span of node.templateSpans) {
+        walk(span.expression);
+        if (span.literal.text.trim()) emitBlank(span.literal);
+      }
+      out.push(")");
+      return;
+    }
+    // Every token, punctuation and operators too: an AST's children alone would miss a `!`.
+    const children = node.getChildren(sourceFile);
+    if (children.length > 0) {
+      for (const child of children) walk(child);
+      return;
+    }
+    if (t.isJsxText(node) && node.containsOnlyTriviaWhiteSpaces) return;
+    const text = node.getText(sourceFile);
+    if (text) out.push(t.isJsxText(node) ? `text:${text.replace(/\s+/g, " ").trim()}` : text);
+  };
+  walk(sourceFile);
+  return { tokens: out, blanks };
+}
+
+function dataAttributes(t: typeof ts, source: string, file: string): string[] {
+  const sourceFile = t.createSourceFile(file, source, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+  const out: string[] = [];
+  const walk = (node: ts.Node) => {
+    if (t.isJsxAttribute(node) && node.name.getText(sourceFile).startsWith("data-")) out.push(node.getText(sourceFile));
+    t.forEachChild(node, walk);
+  };
+  walk(sourceFile);
+  return out;
+}
+
+/** The `data-*` attributes the new file has that the old source didn't, each with its name and node. */
+function addedAttributes(t: typeof ts, oldSource: string, newFile: ts.SourceFile): { name: string; text: string; node: ts.JsxAttribute }[] {
+  const left = new Map<string, number>();
+  for (const text of dataAttributes(t, oldSource, newFile.fileName)) left.set(text, (left.get(text) ?? 0) + 1);
+  const out: { name: string; text: string; node: ts.JsxAttribute }[] = [];
+  const walk = (node: ts.Node) => {
+    if (t.isJsxAttribute(node) && node.name.getText(newFile).startsWith("data-")) {
+      const text = node.getText(newFile);
+      const count = left.get(text) ?? 0;
+      if (count > 0) left.set(text, count - 1);
+      else out.push({ name: node.name.getText(newFile), text, node });
+    }
+    t.forEachChild(node, walk);
+  };
+  walk(newFile);
+  return out;
+}
+
+export function compareStructure(t: typeof ts, oldSource: string, newSource: string, file: string, config: MigrateConfig): string[] {
+  const joiners = config.joinFunctions ?? ["clsx", "classnames"];
+  const merge = config.mergeFunctions ?? ["cn"];
+  const a = fingerprint(t, oldSource, file, joiners, merge);
+  const b = fingerprint(t, newSource, file, joiners, merge);
+  const problems: string[] = [];
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    if (a[i] !== b[i]) {
+      problems.push(`moved at token ${i}: was ${a.slice(Math.max(0, i - 1), i + 2).join(" ")} now ${b.slice(Math.max(0, i - 1), i + 2).join(" ")}`);
+      break;
+    }
+  }
+  const before = dataAttributes(t, oldSource, file);
+  const after = dataAttributes(t, newSource, file);
+  for (const attribute of before) {
+    if (!after.includes(attribute)) problems.push(`data attribute gone: ${attribute}`);
+  }
+  return problems;
+}
+
+// Sheets: which Module a binding reads, and the project's stylesheet.
+
+/** A Module a file imports: the name it binds, what it imports, and the file that names, if found. */
+interface ModuleImport {
+  binding: string;
+  spec: string;
+  path: string | undefined;
+}
+
+/** A class a site reads from a Module, through the binding that names it. */
+interface ModuleClass {
+  binding: string;
+  name: string;
+}
+
+/** A read from a Module by a computed key (`styles[key]`): any class the Module holds. */
+interface KeyedRead {
+  binding: string;
+  text: string;
+}
+
+/** One combination of a site: its Module classes, its literal words, and its Module reads by a computed key. */
+interface ModuleCombination {
+  classes: ModuleClass[];
+  plain: string[];
+  keyed: KeyedRead[];
+}
+
+/** A selector that names a class but can't be pinned to one element. */
+interface Other {
+  selector: string;
+  name: string;
+  /** The box it styles has the class (its last compound names it), not only a box around or beside it. */
+  onIt: boolean;
+  /** An at-rule the sheet reader doesn't read: what it gives the class can't be compared at all. */
+  unread?: string;
+}
+
+interface Sheet {
+  rules: ModuleRules;
+  dir: string;
+}
+
+/** The file before the conversion, or after. */
+type Side = "old" | "new";
+
+const stylesheets = new WeakMap<MigrateConfig, ModuleRules | null>();
+
+/**
+ * What an `@apply` in the project's stylesheet writes: Tailwind's rules for the classes it names, in its
+ * order. Not where one of them is unknown or refused: that `@apply` is reported, not read. Tailwind's theme
+ * variables are written in, as they read on both sides; a token the tables hold, and a `--tw-*`
+ * composition, are left for each side to resolve.
+ */
+export function applyFor(context: Pick<VerifyContext, "oracle" | "tables" | "oldTables">): Apply {
+  const { oracle, tables, oldTables } = context;
+  const held = (name: string) => name.startsWith("--tw-") || tables.names.has(name) || oldTables.names.has(name);
+  const written = (value: string) => mapVars(value, (name) => (held(name) ? null : (oracle.theme(name) ?? null)));
+  return (classes) => {
+    const tokens = classes.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0 || tokens.some((token) => !oracle.classCss(token) || oracle.classCss(token)!.refused)) return undefined;
+    return entriesFor(oracle, tokens).map(({ order: _order, layer: _layer, ...entry }) => ({
+      ...entry,
+      decls: entry.decls.map((decl) => ({ ...decl, value: written(decl.value) })),
+    }));
+  };
+}
+
+/** The project's stylesheet, read once per config, `@apply` written out (applyFor). */
+function globalSheet(context: VerifyContext): ModuleRules | undefined {
+  const { config } = context;
+  if (!stylesheets.has(config)) {
+    const path = resolve(config.root, config.stylesheet);
+    stylesheets.set(config, kindOf(path) === "file" ? readStylesheet(path, config.root, rootOptions(config), applyFor(context)) : null);
+  }
+  return stylesheets.get(config) ?? undefined;
+}
+
+function moduleImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateConfig, dir: string): ModuleImport[] {
+  const out: ModuleImport[] = [];
+  for (const statement of sourceFile.statements) {
+    if (isModuleImport(t, statement) && statement.importClause?.name) {
+      const spec = (statement.moduleSpecifier as ts.StringLiteral).text;
+      out.push({ binding: statement.importClause.name.text, spec, path: sheetPath(config, spec, dir) });
+    }
+  }
+  return out;
+}
+
+/** The Modules whose texts verify is given for a file: each it imports by a relative path, and its own by any path, in import order. */
+function givenModules(imports: ModuleImport[], ownPath: string): string[] {
+  return imports.flatMap((row) => (row.path !== undefined && (row.spec.startsWith(".") || row.path === ownPath) ? [row.path] : []));
+}
+
+/**
+ * The paths of the Modules a driver hands verify as a file's `moduleCss`, in that order: each the file imports by a
+ * relative path, and its own Module (`Thing.module.css` beside `Thing.tsx`) by any path, an alias's or one from the
+ * root included.
+ */
+export function moduleTextsFor(t: typeof ts, source: string, file: string, config: MigrateConfig): string[] {
+  const at = resolve(config.root, file);
+  const sourceFile = t.createSourceFile(at, source, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+  return givenModules(moduleImports(t, sourceFile, config, dirname(at)), join(dirname(at), `${basename(at, extname(at))}.module.css`));
+}
+
+/** Layer names, each where it first appears across the lists. */
+function layerOrder(lists: string[][]): string[] {
+  const out: string[] = [];
+  for (const list of lists) for (const name of list) if (!out.includes(name)) out.push(name);
+  return out;
+}
+
+// Sites, old against new.
+
+function opaqueTexts(tree: ClassTree): string[] {
+  switch (tree.kind) {
+    case "opaque":
+      return [tree.text];
+    case "literal":
+      return [];
+    case "maybe":
+      return opaqueTexts(tree.item);
+    default:
+      return tree.items.flatMap(opaqueTexts);
+  }
+}
+
+/**
+ * Each combination of a site, walked as sites.ts walks it: its Module classes, read from the text of its
+ * opaque parts (`styles.x`, or `styles["x"]` with a plain string), its literal words, and its Module reads
+ * by a computed key.
+ */
+function moduleCombinations(t: typeof ts, tree: ClassTree, bindings: Set<string>): ModuleCombination[] {
+  const none = (): ModuleCombination => ({ classes: [], plain: [], keyed: [] });
+  const go = (node: ClassTree): ModuleCombination[] => {
+    switch (node.kind) {
+      case "literal":
+        return [{ ...none(), plain: node.leaf.tokens }];
+      case "opaque": {
+        const read = memberReadOf(t, node.text);
+        if (!read || !bindings.has(read.binding)) return [none()];
+        // A computed key could read any class the Module holds.
+        if (read.name === undefined) return [{ ...none(), keyed: [{ binding: read.binding, text: node.text }] }];
+        return [{ ...none(), classes: [{ binding: read.binding, name: read.name }] }];
+      }
+      case "maybe":
+        return [none(), ...go(node.item)];
+      case "either":
+        return node.items.flatMap(go);
+      case "all": {
+        let out: ModuleCombination[] = [none()];
+        for (const item of node.items) {
+          const inner = go(item);
+          const next: typeof out = [];
+          for (const left of out) {
+            for (const right of inner) {
+              next.push({ classes: [...left.classes, ...right.classes], plain: [...left.plain, ...right.plain], keyed: [...left.keyed, ...right.keyed] });
+            }
+          }
+          out = next;
+        }
+        return out;
+      }
+    }
+  };
+  return go(tree);
+}
+
+const sortedWords = (words: string[]) => [...words].sort().join(" ");
+
+export interface VerifyInput {
+  file: string;
+  oldSource: string;
+  newSource: string;
+  /**
+   * The file's Modules after the conversion: its own Module, or one text per Module it imports by a relative path,
+   * and its own by any path, in import order (moduleTextsFor).
+   */
+  moduleCss: string[];
+  /**
+   * The file's own Module as it was before the conversion: "" when it had none. Given, a class the old file
+   * read from its own Module is compared as this text gave it, so a site whose new declarations join a class
+   * the element already had proves against what that class said before. A driver passes the draft's
+   * `moduleBefore`. Absent, a converted site that reads a class from the file's own Module is unproved: the old
+   * side could read that class only from the new text, where anything joined to it would prove against itself.
+   */
+  oldModuleCss?: string;
+}
+
+export function verify(context: VerifyContext, input: VerifyInput): VerifyReport {
+  // What the file sets for itself is the element's own at run time, on either side.
+  const own = new Set([...(context.own ?? []), ...ownProperties(input.oldSource), ...ownProperties(input.newSource)]);
+  const { typescript: t, config, oracle } = context;
+  const { file, oldSource, newSource } = input;
+  const joinFunctions = config.joinFunctions ?? ["clsx", "classnames"];
+  const mergeFunctions = config.mergeFunctions ?? ["cn"];
+  const structure = compareStructure(t, oldSource, newSource, file, config);
+
+  const oldFile = t.createSourceFile(file, oldSource, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+  const newFile = t.createSourceFile(file, newSource, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+  const oldRead = readSites(t, oldFile, { mergeFunctions, joinFunctions });
+  const newRead = readSites(t, newFile, { mergeFunctions, joinFunctions });
+
+  const differences: Difference[] = [];
+  const unproved: VerifyReport["unproved"] = [];
+  const ledger = new Map<string, number>();
+  let proved = 0;
+
+  // Which sheet each binding reads. The texts given are the file's Modules: one is its own Module, or
+  // there is one for each Module it imports by a relative path, and its own by any path, in import order.
+  const at = resolve(config.root, file);
+  const dir = dirname(at);
+  const ownPath = join(dir, `${basename(at, extname(at))}.module.css`);
+  const newImports = moduleImports(t, newFile, config, dir);
+  const oldImports = moduleImports(t, oldFile, config, dir);
+  const textAt = new Map<string, string>();
+  const givenPaths = givenModules(newImports, ownPath);
+  if (input.moduleCss.length === 1 && (newImports.some((row) => row.path === ownPath) || givenPaths.length !== 1)) {
+    textAt.set(ownPath, input.moduleCss[0]!);
+  } else if (input.moduleCss.length === givenPaths.length) {
+    givenPaths.forEach((path, index) => textAt.set(path, input.moduleCss[index]!));
+  } else if (input.moduleCss.length > 0) {
+    unproved.push({ line: 0, reason: `${input.moduleCss.length} Module texts for ${givenPaths.length} Modules imported by a relative path or its own: which is which can't be told` });
+  }
+  const modules: ModuleRules[] = input.moduleCss.map((text) => readModule(text));
+  // A local class the own Module already named, nested or not, is the project's, not something the conversion left
+  // local. One it named only inside `:global(…)` is a global class: that says nothing of a local one.
+  const namedBefore = input.oldModuleCss === undefined ? new Set<string>() : localMentions(input.oldModuleCss);
+  for (const rules of modules) structure.push(...strayLocals(rules, namedBefore));
+
+  const sheets = new Map<string, Sheet | null>();
+  /** A Module by its path: the text given for it, else its file; the sheets it imports read with it. */
+  const sheetAt = (path: string): Sheet | undefined => {
+    if (!sheets.has(path)) {
+      const text = textAt.get(path) ?? (kindOf(path) === "file" ? readFileSync(path, "utf8") : undefined);
+      sheets.set(path, text === undefined ? null : { rules: readModule(text, moduleAt(config, path)), dir: dirname(path) });
+    }
+    return sheets.get(path) ?? undefined;
+  };
+  // The own Module as it was, when given: the old side reads its classes there.
+  const oldOwnSheet: Sheet | undefined = input.oldModuleCss === undefined ? undefined : { rules: readModule(input.oldModuleCss, moduleAt(config, ownPath)), dir };
+  const sheetOn = (side: Side, path: string): Sheet | undefined => (side === "old" && oldOwnSheet && path === ownPath ? oldOwnSheet : sheetAt(path));
+
+  /**
+   * Where each Module sits in one side's document, after the project's stylesheet: in the order that side's
+   * file imports them, a sheet another composes from just before it (CSS order follows import order, a
+   * dependency first). The old side by the old file's imports, the new by the new file's, so Modules whose
+   * imports moved are compared in the order each loads them. Every sheet either side reads is read here,
+   * before any comparison, so its layers are known.
+   */
+  const documentOrder = (side: Side, imports: ModuleImport[]): Map<string, number> => {
+    const placed = new Map<string, number>();
+    const visiting = new Set<string>();
+    const place = (path: string | undefined) => {
+      if (!path || placed.has(path) || visiting.has(path)) return;
+      visiting.add(path);
+      const sheet = sheetOn(side, path);
+      for (const list of sheet?.rules.composes.values() ?? []) {
+        for (const reference of list) if (reference.from) place(sheetPath(config, reference.from, sheet!.dir));
+      }
+      placed.set(path, SHEET_ORDER * (placed.size + 1));
+    };
+    for (const row of imports) place(row.path);
+    return placed;
+  };
+  const offsets: Record<Side, Map<string, number>> = { new: documentOrder("new", newImports), old: documentOrder("old", oldImports) };
+  const global = globalSheet(context);
+  // A sheet the stylesheet or the token sheets import from the root, held by neither the project's root nor
+  // its public folder, is missing on both sides. Those sheets apply to the whole page: it could declare layers,
+  // which rank every layered rule, style any class kept as written, or set any token, so it's said for every
+  // file. (A Module, or one a Module composes from, that isn't found is said only at the sites that read it.)
+  const unread = new Map<string, string>();
+  for (const row of [...(global?.unread ?? []), ...(context.tables.unread ?? []), ...(context.oldTables.unread ?? [])]) {
+    const sheet = relative(config.root, row.file).split(sep).join("/");
+    unread.set(`${row.file}\u0000${row.spec}`, `@import "${row.spec}" in ${sheet} isn't read: ${row.reason}`);
+  }
+  for (const reason of unread.values()) unproved.push({ line: 0, reason });
+  const layers = layerOrder([
+    global?.layers ?? [],
+    ...[...sheets.values()].map((sheet) => sheet?.rules.layers ?? []),
+    oldOwnSheet?.rules.layers ?? [],
+  ]);
+  context = { ...context, own, layers };
+
+  // Where a node of the new file stands in the old: its element's line there, and that element's class site. The
+  // files' shapes are alike, element for element, so the nth element after is the nth before. One that can't be
+  // placed keeps its line in the new file and names no site, so `accept` is never asked about it.
+  const elementsOf = (sourceFile: ts.SourceFile) => {
+    const out: ts.Node[] = [];
+    const walk = (node: ts.Node) => {
+      if (t.isJsxOpeningElement(node) || t.isJsxSelfClosingElement(node)) out.push(node);
+      t.forEachChild(node, walk);
+    };
+    walk(sourceFile);
+    return out;
+  };
+  const oldElements = elementsOf(oldFile);
+  const newElements = elementsOf(newFile);
+  const inOld = (node: ts.Node): { line: number; site?: string } => {
+    let element: ts.Node | undefined = node;
+    while (element && !t.isJsxOpeningElement(element) && !t.isJsxSelfClosingElement(element)) element = element.parent;
+    const index = element && oldElements.length === newElements.length ? newElements.indexOf(element) : -1;
+    const old = index >= 0 ? oldElements[index]! : undefined;
+    if (!old) return { line: newFile.getLineAndCharacterOfPosition(node.getStart(newFile)).line + 1 };
+    const site = oldRead.sites.find((each) => t.isJsxAttribute(each.node) && each.node.parent.parent === old && (each.attribute === "className" || each.attribute === "class"));
+    return { line: oldFile.getLineAndCharacterOfPosition(old.getStart(oldFile)).line + 1, ...(site ? { site: siteKey(site.node, oldFile, t) } : {}) };
+  };
+
+  // An attribute the conversion adds is on the element after and not before. Rules keyed by it aren't compared,
+  // here or in CSS this proof doesn't read (another file's `data-*` variants, a vendor sheet).
+  const readSheets = [global, ...[...sheets.values()].map((sheet) => sheet?.rules), oldOwnSheet?.rules];
+  for (const { name, text, node } of addedAttributes(t, oldSource, newFile)) {
+    const selecting = [...new Set(readSheets.flatMap((rules) => rules?.attributes?.get(name) ?? []))];
+    const where = selecting.length > 0 ? `${selecting.join(", ")} selects on it` : "no sheet this proof reads selects on it, and one it doesn't read could";
+    unproved.push({ ...inOld(node), reason: `${text} is added: ${where}, and a rule keyed by an attribute isn't compared` });
+  }
+
+  const pathOf = (imports: ModuleImport[], binding: string) => imports.find((row) => row.binding === binding)?.path;
+  const keyOf = (path: string | undefined, binding: string, name: string) => `${path ?? binding}#${name}`;
+  /** A read by a computed key, keyed by what it's written as. */
+  const keyedKeyOf = (path: string | undefined, binding: string, text: string) => `${path ?? binding}?${text}`;
+  const sheetTexts = new Map<string, string>();
+  /**
+   * What reads by a computed key can give on one side: every class their sheets hold, with each sheet's
+   * place in that side's document. Equal on both sides, such reads give what they gave.
+   */
+  const keyedOn = (side: Side, imports: ModuleImport[], reads: KeyedRead[]): string =>
+    reads
+      .map(({ binding, text }) => {
+        const path = pathOf(imports, binding);
+        const sheet = path === undefined ? undefined : sheetOn(side, path);
+        const cacheKey = `${side}\u0000${path}`;
+        if (sheet && !sheetTexts.has(cacheKey)) {
+          sheetTexts.set(cacheKey, JSON.stringify([offsets[side].get(path!), [...sheet.rules.byClass], [...sheet.rules.composes], sheet.rules.otherRules]));
+        }
+        return JSON.stringify([text, path ?? binding, sheet ? sheetTexts.get(cacheKey) : null]);
+      })
+      .sort()
+      .join("\n");
+  /** Selectors that name a class but can't be pinned to one element; `onIt` when the box they style has it. */
+  const othersNaming = (rules: ModuleRules, name: string): Other[] =>
+    rules.otherRules
+      .filter((rule) => rule.classes.includes(name))
+      .map((rule) => ({ selector: rule.selector, name, onIt: rule.subjectClasses.includes(name), ...(rule.unread ? { unread: rule.unread } : {}) }));
+
+  /** Why each sheet a Module imports that wasn't read leaves its rules unknown. */
+  const unreadIn = (sheet: Sheet): string[] =>
+    (sheet.rules.unread ?? []).map((row) => `@import "${row.spec}" in ${relative(config.root, row.file).split(sep).join("/")} isn't read: ${row.reason}`);
+
+  /**
+   * A class's rules in the sheet its binding reads, on one side, with what it composes: from another sheet,
+   * below its own, as that sheet loads first; from its own sheet, where the class stands in it. Selectors that
+   * name it but can't be pinned to one element come back as `others`, and each sheet those Modules import that
+   * wasn't read, whose rules could reach it, as `unread`.
+   */
+  const rulesOf = (side: Side, { binding, name }: ModuleClass): { entries: Entry[]; others: Other[]; unread: string[] } | undefined => {
+    const path = pathOf(side === "old" ? oldImports : newImports, binding);
+    const sheet = path === undefined ? undefined : sheetOn(side, path);
+    if (!path || !sheet || (!sheet.rules.byClass.has(name) && !sheet.rules.composes.has(name))) return undefined;
+    // Every path a side imports has its place in that side's document.
+    const offset = offsets[side].get(path)!;
+    const others = othersNaming(sheet.rules, name);
+    const unread = unreadIn(sheet);
+    const composed: Entry[] = [];
+    let lowest = COMPOSED_ORDER;
+    for (const reference of sheet.rules.composes.get(name) ?? []) {
+      const from = reference.from ? sheetPath(config, reference.from, sheet.dir) : undefined;
+      const source: Sheet | undefined = !reference.from ? sheet : from === undefined ? undefined : sheetOn(side, from);
+      const found = source?.rules.byClass.get(reference.name);
+      if (!source || !found) return undefined;
+      others.push(...othersNaming(source.rules, reference.name));
+      if (reference.from) unread.push(...unreadIn(source));
+      // A class of the same sheet keeps its own place in it: composing it only adds its name to the element.
+      for (const entry of found) composed.push({ ...entry, order: reference.from ? offset + lowest++ : offset + entry.order });
+    }
+    const ownEntries = (sheet.rules.byClass.get(name) ?? []).map((entry) => ({ ...entry, order: offset + entry.order }));
+    return { entries: [...composed, ...ownEntries], others, unread };
+  };
+
+  const project = projectClasses(config);
+  /**
+   * What the project's stylesheet gives a word on an element (classKind): a class it names, its rules, beside
+   * Tailwind's utility where Tailwind knows the name too; a word neither defines, why it can't be compared.
+   */
+  const projectRules = (word: string): { entries: Entry[]; others: Other[]; unknown?: string } => {
+    const kind = classKind(word, project, (each) => Boolean(oracle.classCss(each)), config.markers);
+    if (kind === "unknown") return { entries: [], others: [], unknown: `.${word} is kept, and neither the stylesheet nor Tailwind defines it: what it gives the element can't be compared` };
+    if (kind !== "project") return { entries: [], others: [] };
+    return {
+      entries: (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order })),
+      others: global ? othersNaming(global, word) : [],
+    };
+  };
+
+  const oldBound = new Set(oldImports.map((row) => row.binding));
+  const newBound = new Set(newImports.map((row) => row.binding));
+  const allBindings = new Set([...oldBound, ...newBound]);
+  const isStyleRead = (text: string) => {
+    const match = /^([A-Za-z_$][\w$]*)(?:\.|\[)/.exec(text);
+    return Boolean(match && allBindings.has(match[1]!));
+  };
+  /** Module classes some compared site reads after the conversion. */
+  const reached = new Set<string>();
+
+  const compareSite = (oldSite: Site, newTree: ClassTree, newMerged: boolean) => {
+    const line = oldSite.line;
+    const site = siteKey(oldSite.node, oldFile, t);
+    const oldCombos = combinations(oldSite.tree);
+    const newCombos = moduleCombinations(t, newTree, newBound);
+    const reach = () => {
+      for (const combo of newCombos) {
+        for (const { binding, name } of combo.classes) reached.add(keyOf(pathOf(newImports, binding), binding, name));
+        for (const { binding, text } of combo.keyed) reached.add(keyedKeyOf(pathOf(newImports, binding), binding, text));
+      }
+    };
+    if (!oldCombos) {
+      reach();
+      unproved.push({ line, reason: "too many combinations to compare", site });
+      return;
+    }
+    // What the old file already read from a Module is on the element on both sides: it's compared too, at
+    // every site, whatever Tailwind text the site has. Declarations joined to a class reach each element that
+    // carries it.
+    const oldModules = moduleCombinations(t, oldSite.tree, oldBound);
+    const hasText = oldCombos.some((combo) => combo.some((leaf) => leaf.text.trim()));
+    const classed =
+      hasText ||
+      oldModules.some((combo) => combo.classes.length > 0 || combo.keyed.length > 0) ||
+      newCombos.some((combo) => combo.classes.length > 0 || combo.plain.length > 0 || combo.keyed.length > 0);
+    // No class on the element on either side: nothing to compare.
+    if (!classed) return;
+    reach();
+    if (oldCombos.length !== newCombos.length) {
+      unproved.push({ line, reason: `${oldCombos.length} combinations before, ${newCombos.length} after`, kind: "change", site });
+      return;
+    }
+    const oldPassed = opaqueTexts(oldSite.tree);
+    const newPassed = opaqueTexts(newTree);
+    const passedBefore = oldPassed.filter((text) => !isStyleRead(text)).sort();
+    const passedAfter = newPassed.filter((text) => !isStyleRead(text)).sort();
+    if (passedBefore.join("\n") !== passedAfter.join("\n")) {
+      unproved.push({ line, reason: `what's passed through changed: ${passedBefore.join(", ")} / ${passedAfter.join(", ")}`, kind: "change", site });
+      return;
+    }
+    const reasons = new Set<string>();
+    /** The reasons that state a change rather than something not compared. */
+    const changes = new Set<string>();
+    let ok = true;
+    // Whether any combination's rules were compared: a site with no Tailwind text counts as proved only then.
+    let compared = false;
+    oldCombos.forEach((combo, index) => {
+      const text = combo.map((leaf) => leaf.text).join(" ");
+      const before = oldModules[index]!;
+      const after = newCombos[index]!;
+      const oldKeys = before.classes.map(({ binding, name }) => keyOf(pathOf(oldImports, binding), binding, name));
+      const newKeys = after.classes.map(({ binding, name }) => keyOf(pathOf(newImports, binding), binding, name));
+      const sameModules = sortedWords(oldKeys) === sortedWords(newKeys);
+      const words = (oldSite.merged ? oracle.merge(text) : text).split(/\s+/).filter(Boolean);
+      const tokens = words.filter((word) => oracle.classCss(word));
+      const kept = words.filter((word) => !oracle.classCss(word));
+      const stillTailwind = after.plain.filter((word) => oracle.classCss(word));
+      const plainAfter = after.plain.filter((word) => !oracle.classCss(word));
+      if (sortedWords(kept) !== sortedWords(plainAfter)) {
+        reasons.add(`plain classes changed: ${sortedWords(kept)} / ${sortedWords(plainAfter)}`);
+        changes.add(`plain classes changed: ${sortedWords(kept)} / ${sortedWords(plainAfter)}`);
+        ok = false;
+        return;
+      }
+      const stayed = newMerged && stillTailwind.length > 0 ? oracle.merge(stillTailwind.join(" ")).split(/\s+/).filter(Boolean) : stillTailwind;
+      const lookUp = (side: "old" | "new", classes: ModuleClass[]) => classes.map((piece) => ({ piece, found: rulesOf(side, piece) }));
+      const oldRules = lookUp("old", before.classes);
+      const newRules = lookUp("new", after.classes);
+      const entriesOf = (rows: typeof oldRules) => JSON.stringify(rows.map((row) => row.found?.entries ?? null));
+      // A site that stayed as it was, its Module classes saying what they said, has nothing to prove. A read by
+      // a computed key says what it said where its sheet does, every class of it.
+      const sameKeyed = keyedOn("old", oldImports, before.keyed) === keyedOn("new", newImports, after.keyed);
+      if (sameModules && sameKeyed && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
+      for (const { text } of [...before.keyed, ...after.keyed]) {
+        reasons.add(`${text} reads a class by a key that can't be read here, so what it gives can't be compared`);
+      }
+      // Without the own Module as it was, its classes are read from the new text on both sides: whatever the
+      // conversion added to one (a string joined to the class the element already had) would prove against itself.
+      if (input.oldModuleCss === undefined) {
+        for (const { binding, name } of before.classes) {
+          if (pathOf(oldImports, binding) === ownPath) {
+            reasons.add(`.${name} is read from the file's own Module, given only as it is now: what the conversion added to it can't be told from what it said (pass oldModuleCss)`);
+          }
+        }
+      }
+      const sides: Entry[][] = [utilities(oracle, tokens), utilities(oracle, stayed)];
+      const naming: Other[] = [];
+      // Each word's rules from the project's stylesheet, on the side it's on (projectRules). The pieces of a name
+      // built at run time are no class of their own: that name is said as what it is.
+      const { whole, built } = splitBuilt(combo);
+      const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
+      for (const [list, into] of [[words, sides[0]!], [[...stayed, ...plainAfter], sides[1]!]] as const) {
+        for (const word of list) {
+          if (pieces.has(word)) continue;
+          const { entries, others, unknown } = projectRules(word);
+          naming.push(...others);
+          into.push(...entries);
+          if (unknown) reasons.add(unknown);
+        }
+      }
+      for (const name of built) reasons.add(`${name.text} is a class built at run time: what it gives the element can't be compared`);
+      for (const [rows, into] of [[oldRules, sides[0]!], [newRules, sides[1]!]] as const) {
+        for (const { piece, found } of rows) {
+          if (!found) {
+            reasons.add(`no rule for .${piece.name}`);
+            changes.add(`no rule for .${piece.name}`);
+            ok = false;
+            continue;
+          }
+          naming.push(...found.others);
+          into.push(...found.entries);
+          for (const reason of found.unread) reasons.add(reason);
+        }
+      }
+      // A selector styling this element can't be compared. One that names it only as another box's
+      // ancestor or sibling styles that other box: it matters here only where this site's rules reach one.
+      const reachesOthers = sides.some((side) => side.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")));
+      for (const { selector, name, onIt, unread } of naming) {
+        if (unread) reasons.add(`${selector}: ${unread.split(" ")[0]} isn't read here, so what it gives .${name} can't be compared`);
+        else if (onIt) reasons.add(`${selector} styles the element with .${name}, and can't be pinned to one element to compare`);
+        else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
+      }
+      compared = true;
+      const result = compareEntries(sides[0]!, sides[1]!, context, { line, classes: text });
+      differences.push(...result.differences);
+      if (result.differences.length > 0) ok = false;
+      for (const reason of result.unproved) reasons.add(reason);
+      if (result.cut.length > 0) {
+        const named = result.cut.map((when) => [...when.at, ...when.states].join(" ")).join("; ");
+        reasons.add(`more than ${COMBINED_CONDITIONS} conditions on one box: where these meet another, nothing was worked out: ${named}`);
+      }
+      for (const [id, count] of result.ledger) ledger.set(id, (ledger.get(id) ?? 0) + count);
+    });
+    for (const reason of reasons) unproved.push({ line, reason, site, ...(changes.has(reason) ? { kind: "change" as const } : {}) });
+    if (ok && reasons.size === 0 && (hasText || compared)) proved++;
+  };
+
+  // A joining call with one string, outside any attribute, can vanish: `const x = cn("a")` reads
+  // `const x = styles.a`. It pairs with what stands in its place, the files' shapes being the same.
+  const isLoneCall = (site: Site) => !site.attribute && t.isCallExpression(site.node) && site.node.arguments.length === 1;
+  const lone = oldRead.sites.filter(isLoneCall);
+  const replacing = new Set<ts.Node>();
+  const lonePairs: { site: Site; tree?: ClassTree; merged?: boolean }[] = [];
+  if (lone.length > 0) {
+    const a = readShape(t, oldSource, file, joinFunctions, mergeFunctions);
+    const b = readShape(t, newSource, file, joinFunctions, mergeFunctions);
+    const same = a.tokens.length === b.tokens.length && a.tokens.every((token, index) => token === b.tokens[index]);
+    // The shapes are read from their own parse of each file: nodes are matched by where they are.
+    const sameNode = (x: ts.Node, y: ts.Node) => x.pos === y.pos && x.end === y.end && x.kind === y.kind;
+    for (const site of lone) {
+      const index = a.blanks.findIndex((nodes) => nodes.some((node) => sameNode(node, site.node)));
+      const there = same && index >= 0 && a.blanks[index]!.length === 1 && b.blanks[index]!.length === 1 ? b.blanks[index]![0]! : undefined;
+      const newSite = there && newRead.sites.find((candidate) => sameNode(candidate.node, there));
+      if (newSite) {
+        replacing.add(newSite.node);
+        lonePairs.push({ site, tree: newSite.tree, merged: newSite.merged });
+      } else if (there && newBound.has(memberRead(t, there)?.binding ?? "")) {
+        lonePairs.push({ site, tree: { kind: "opaque", text: there.getText(newFile) }, merged: false });
+      } else lonePairs.push({ site });
+    }
+  }
+
+  const oldSites = oldRead.sites.filter((site) => !isLoneCall(site));
+  const newSites = newRead.sites.filter((site) => !isLoneCall(site) && !replacing.has(site.node));
+  if (oldSites.length !== newSites.length) {
+    unproved.push({ line: 0, reason: `${oldSites.length} class sites before, ${newSites.length} after`, kind: "change" });
+  }
+  oldSites.forEach((oldSite, siteIndex) => {
+    const newSite = newSites[siteIndex];
+    if (newSite) compareSite(oldSite, newSite.tree, newSite.merged);
+  });
+  for (const { site, tree, merged } of lonePairs) {
+    if (tree) {
+      compareSite(site, tree, merged ?? false);
+      continue;
+    }
+    const combos = combinations(site.tree);
+    if (!combos || combos.some((combo) => combo.some((leaf) => leaf.text.trim()))) {
+      unproved.push({ line: site.line, reason: "a joining call standing alone: what took its place can't be found to compare", site: siteKey(site.node, oldFile, t) });
+    }
+  }
+
+  // Coverage: every class the conversion reads anew, by name or by a computed key, is compared at some site.
+  const readsIn = (sourceFile: ts.SourceFile, imports: ModuleImport[]): Map<string, { node: ts.Node; what: string }> => {
+    const bound = new Set(imports.map((row) => row.binding));
+    const out = new Map<string, { node: ts.Node; what: string }>();
+    const walk = (node: ts.Node) => {
+      const read = (t.isPropertyAccessExpression(node) || t.isElementAccessExpression(node)) && memberRead(t, node);
+      if (read && bound.has(read.binding)) {
+        const path = pathOf(imports, read.binding);
+        const text = node.getText(sourceFile);
+        const key = read.name === undefined ? keyedKeyOf(path, read.binding, text) : keyOf(path, read.binding, read.name);
+        const what = read.name === undefined ? text : `.${read.name}`;
+        if (!out.has(key)) out.set(key, { node, what });
+      }
+      t.forEachChild(node, walk);
+    };
+    walk(sourceFile);
+    return out;
+  };
+  const readBefore = readsIn(oldFile, oldImports);
+  // Placed on the file as it was, where its element is (inOld); about no class site, as nothing compared reached it.
+  for (const [key, { node, what }] of readsIn(newFile, newImports)) {
+    if (!readBefore.has(key) && !reached.has(key)) unproved.push({ line: inOld(node).line, reason: `${what} is read here, and no compared site reaches it` });
+  }
+
+  // Rules that style another element (space-y-*, divide-*, *:, [&_svg]:), compared there with its own: reach.ts.
+  const reach = checkReach({
+    typescript: t,
+    context,
+    oldFile,
+    pairs: [
+      ...(oldSites.length === newSites.length ? oldSites.map((site, index) => ({ site, tree: newSites[index]!.tree, merged: newSites[index]!.merged })) : []),
+      ...lonePairs.flatMap(({ site, tree, merged }) => (tree ? [{ site, tree, merged: merged ?? false }] : [])),
+    ],
+    readModules: (tree, side) => moduleCombinations(t, tree, side === "old" ? oldBound : newBound),
+    rulesOf,
+    projectRules,
+    projectReaches: (start) =>
+      Boolean(
+        global &&
+          (global.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
+            [...global.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")))),
+      ),
+    isStyleRead,
+  });
+  differences.push(...reach.differences);
+  unproved.push(...reach.unproved);
+
+  const elsewhere = [...sheets.values(), oldOwnSheet].flatMap((sheet) => sheet?.rules.elsewhere ?? []);
+  const rows = unproved.map((row) => ({ ...row, kind: row.kind ?? ("unread" as const) }));
+  return { file, structure, differences, unproved: rows, proved, ledger, ...(elsewhere.length > 0 ? { elsewhere } : {}) };
+}

@@ -1,0 +1,31 @@
+name: Publish to npm
+
+# A version tag publishes it. npm's trusted publishing: npm trusts this workflow by its OIDC token, so
+# no npm token is stored anywhere, and the package gets its provenance
+# (https://docs.npmjs.com/trusted-publishers). prepublishOnly runs the typecheck, the tests and the
+# build first, and a failure publishes nothing.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.15.0
+      # Node's current LTS, whose npm is past the 11.5.1 trusted publishing needs.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: npm publish --access public

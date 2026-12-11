@@ -1,0 +1,143 @@
+/*
+  Downwash levers: final = token × app × scope.
+
+  Four levers, each its own property, so moving one can't touch the others:
+  pad (inner space), margin (outer space: margins and gaps), size (type), icon.
+
+    :root { --app-pad: 0.9; }                                      the whole app, one dimension
+    <section data-scope style="--scope-size: 1.1">                 one subtree
+
+  The tokens below are resolved where they're declared, once per scope, not once per
+  declaration, so a rule stays as short as any token system:
+
+    .row { padding: var(--pad-2) var(--pad-3); gap: var(--gap-2); font-size: var(--text-sm); }
+
+  A custom property resolves where it's declared, so a scope lever set on an element without
+  `data-scope` does nothing, silently. `downwash check scopes` refuses that.
+
+  A size outside the scales follows a lever through its product:
+    block-size: calc(2.5rem * var(--pad-scale));
+*/
+
+/* Registered, so a bad value falls back instead of breaking every length, and a lever can animate. */
+@property --app-pad {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --app-margin {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --app-size {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --app-icon {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --scope-pad {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --scope-margin {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --scope-size {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --scope-icon {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+
+:root,
+[data-scope] {
+  --pad-scale: calc(var(--app-pad, 1) * var(--scope-pad, 1));
+  --gap-scale: calc(var(--app-margin, 1) * var(--scope-margin, 1));
+  --text-scale: calc(var(--app-size, 1) * var(--scope-size, 1));
+  --icon-scale: calc(var(--app-icon, 1) * var(--scope-icon, 1));
+
+  /* Inner space. */
+  --pad-0_5: calc(var(--space-0_5) * var(--pad-scale));
+  --pad-1: calc(var(--space-1) * var(--pad-scale));
+  --pad-1_5: calc(var(--space-1_5) * var(--pad-scale));
+  --pad-2: calc(var(--space-2) * var(--pad-scale));
+  --pad-2_5: calc(var(--space-2_5) * var(--pad-scale));
+  --pad-3: calc(var(--space-3) * var(--pad-scale));
+  --pad-3_5: calc(var(--space-3_5) * var(--pad-scale));
+  --pad-4: calc(var(--space-4) * var(--pad-scale));
+  --pad-5: calc(var(--space-5) * var(--pad-scale));
+  --pad-6: calc(var(--space-6) * var(--pad-scale));
+  --pad-7: calc(var(--space-7) * var(--pad-scale));
+  --pad-8: calc(var(--space-8) * var(--pad-scale));
+  --pad-9: calc(var(--space-9) * var(--pad-scale));
+  --pad-10: calc(var(--space-10) * var(--pad-scale));
+  --pad-11: calc(var(--space-11) * var(--pad-scale));
+  --pad-12: calc(var(--space-12) * var(--pad-scale));
+  --pad-14: calc(var(--space-14) * var(--pad-scale));
+  --pad-16: calc(var(--space-16) * var(--pad-scale));
+  --pad-20: calc(var(--space-20) * var(--pad-scale));
+  --pad-24: calc(var(--space-24) * var(--pad-scale));
+  --pad-28: calc(var(--space-28) * var(--pad-scale));
+  --pad-32: calc(var(--space-32) * var(--pad-scale));
+
+  /* Outer space: margins and gaps. */
+  --gap-0_5: calc(var(--space-0_5) * var(--gap-scale));
+  --gap-1: calc(var(--space-1) * var(--gap-scale));
+  --gap-1_5: calc(var(--space-1_5) * var(--gap-scale));
+  --gap-2: calc(var(--space-2) * var(--gap-scale));
+  --gap-2_5: calc(var(--space-2_5) * var(--gap-scale));
+  --gap-3: calc(var(--space-3) * var(--gap-scale));
+  --gap-3_5: calc(var(--space-3_5) * var(--gap-scale));
+  --gap-4: calc(var(--space-4) * var(--gap-scale));
+  --gap-5: calc(var(--space-5) * var(--gap-scale));
+  --gap-6: calc(var(--space-6) * var(--gap-scale));
+  --gap-7: calc(var(--space-7) * var(--gap-scale));
+  --gap-8: calc(var(--space-8) * var(--gap-scale));
+  --gap-9: calc(var(--space-9) * var(--gap-scale));
+  --gap-10: calc(var(--space-10) * var(--gap-scale));
+  --gap-11: calc(var(--space-11) * var(--gap-scale));
+  --gap-12: calc(var(--space-12) * var(--gap-scale));
+  --gap-14: calc(var(--space-14) * var(--gap-scale));
+  --gap-16: calc(var(--space-16) * var(--gap-scale));
+  --gap-20: calc(var(--space-20) * var(--gap-scale));
+  --gap-24: calc(var(--space-24) * var(--gap-scale));
+  --gap-28: calc(var(--space-28) * var(--gap-scale));
+  --gap-32: calc(var(--space-32) * var(--gap-scale));
+
+  /* Type. */
+  --text-4xs: calc(var(--font-size-4xs) * var(--text-scale));
+  --text-3xs: calc(var(--font-size-3xs) * var(--text-scale));
+  --text-2xs: calc(var(--font-size-2xs) * var(--text-scale));
+  --text-xs: calc(var(--font-size-xs) * var(--text-scale));
+  --text-sm: calc(var(--font-size-sm) * var(--text-scale));
+  --text-base: calc(var(--font-size-base) * var(--text-scale));
+  --text-lg: calc(var(--font-size-lg) * var(--text-scale));
+  --text-xl: calc(var(--font-size-xl) * var(--text-scale));
+  --text-2xl: calc(var(--font-size-2xl) * var(--text-scale));
+  --text-3xl: calc(var(--font-size-3xl) * var(--text-scale));
+  --text-4xl: calc(var(--font-size-4xl) * var(--text-scale));
+  --text-5xl: calc(var(--font-size-5xl) * var(--text-scale));
+  --text-6xl: calc(var(--font-size-6xl) * var(--text-scale));
+  --text-7xl: calc(var(--font-size-7xl) * var(--text-scale));
+  --text-8xl: calc(var(--font-size-8xl) * var(--text-scale));
+  --text-9xl: calc(var(--font-size-9xl) * var(--text-scale));
+
+  /* Icons. */
+  --icon-size-xs: calc(var(--icon-xs) * var(--icon-scale));
+  --icon-size-sm: calc(var(--icon-sm) * var(--icon-scale));
+  --icon-size-md: calc(var(--icon-md) * var(--icon-scale));
+  --icon-size-lg: calc(var(--icon-lg) * var(--icon-scale));
+  --icon-size-xl: calc(var(--icon-xl) * var(--icon-scale));
+}

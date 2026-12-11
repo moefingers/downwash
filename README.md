@@ -1,0 +1,260 @@
+# downwash
+
+Modern CSS foundations: spacing and type as plain custom properties you can scale by surface, a reset, checks that hold a stylesheet to them, and a proved migration off Tailwind.
+
+No build step, no macro language, no utility classes. What's in your stylesheet is standard CSS.
+
+```bash
+npm install downwash
+```
+
+```css
+@layer reset, tokens, base, components;
+@import "downwash/reset.css" layer(reset);
+@import "downwash/tokens.css" layer(tokens);
+```
+
+```css
+.row {
+  display: flex;
+  gap: var(--gap-2);
+  padding: var(--pad-2) var(--pad-3);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm-leading);
+}
+```
+
+## The levers
+
+Every space and type token is `final = token × app × scope`. Four levers, each its own property, so moving one can't touch the others:
+
+| Lever | Scales | Tokens |
+| --- | --- | --- |
+| `pad` | Inner space | `--pad-N` |
+| `margin` | Outer space: margins and gaps | `--gap-N` |
+| `size` | Type | `--text-*` |
+| `icon` | Icons | `--icon-size-*` |
+
+```css
+:root {
+  --app-pad: 0.9; /* the whole app, a little tighter */
+}
+```
+
+```html
+<section data-scope style="--scope-size: 1.1">...</section>
+```
+
+A tenant at 80% and a panel at 120% compound to 96%. Cascade alone wouldn't do that; multiplication does.
+
+### Why `data-scope`
+
+A custom property resolves where it's declared. Tokens are resolved once per scope, on `:root` and `[data-scope]`, rather than in every declaration, which is what keeps a rule as short as any token system's: multiplying in each declaration took 13% of the module bytes in a large app. The price is that a scope lever on an element without `data-scope` does nothing, silently, so `downwash check scopes` refuses it.
+
+A value off the scale keeps its lever through the product:
+
+```css
+block-size: calc(2.5rem * var(--pad-scale));
+```
+
+`--pad-scale`, `--gap-scale`, `--text-scale` and `--icon-scale` are there for that.
+
+## What's in the box
+
+| File | Holds |
+| --- | --- |
+| `downwash/scales.css` | Raw values: `--space-*`, `--font-size-*` with their leadings, weights, tracking, icons, radii, shadows, durations, easings |
+| `downwash/levers.css` | The levers and the tokens derived from them |
+| `downwash/motion.css` | Spin, ping, pulse and bounce, as tokens, so a CSS Module doesn't rename their keyframes |
+| `downwash/tokens.css` | All three of those |
+| `downwash/reset.css` | A floor to build on, adapted from Tailwind's Preflight |
+
+The stylesheets are all unlayered, so you choose the layer. Colour stays yours.
+
+## Checks
+
+```bash
+downwash check tokens classes layers breakpoints scopes contrast support
+```
+
+| Check | Holds |
+| --- | --- |
+| `tokens` | Padding, margin, gap and font-size read their tokens |
+| `classes` | Every class named exists, every Module class is read, and none is shaped like a utility. A Module imported from the root (`"/ui/a.module.css"`) is found as the migration finds it, with the check's own `checks.classes.publicFolder` |
+| `layers` | Each Module is in the layer its path says, and the built CSS keeps the order |
+| `breakpoints` | Media queries use your breakpoints, in one form |
+| `scopes` | A scope lever is only set where `data-scope` re-resolves the tokens |
+| `contrast` | Named pairs of text and surface read at their ratio in every theme |
+| `support` | The built CSS holds to your browser floor, by MDN's compatibility data |
+
+Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. A check that can't see is worse than none.
+
+`support` reads MDN's data from downwash's own `@mdn/browser-compat-data`, held to a range (`^8`) rather than one version. MDN publishes every week or so, and a check on old data gives old answers, so an install takes the newest within the major, and your lockfile records which one ran. A new major can change the data's shape, so it waits for a downwash release.
+
+Configure them in `downwash.config.mjs`:
+
+```js
+export default {
+  checks: {
+    root: process.cwd(),
+    tokens: { directories: ["src"] },
+    classes: { directories: ["src"], globalClasses: { "skip-link": "the one global class" } },
+    breakpoints: { directories: ["src"], widths: [40, 48, 64, 80, 96] },
+    exemptions: { tokens: [{ key: "src/Mock.module.css .frame padding", reason: "a mock-up, at its own size" }] },
+  },
+};
+```
+
+## Migrating off Tailwind
+
+```bash
+downwash migrate tailwind src/Thing.tsx --write --report report.json
+downwash verify src/Thing.tsx --base main
+```
+
+`migrate` asks your project's own Tailwind what each class compiles to, and rewrites each class site to read a CSS Module beside the file:
+
+```tsx
+<a className={cn("rounded-md px-3 py-2 text-sm hover:bg-muted", active && "font-medium")} />
+```
+
+```tsx
+<a className={cn(styles.c0, active && styles.c1)} />
+```
+
+```css
+.c0 {
+  border-radius: var(--radius-md);
+  padding: var(--pad-2) var(--pad-3);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm-leading);
+  @media (hover: hover) {
+    &:hover {
+      background-color: var(--muted);
+    }
+  }
+}
+
+.c1 {
+  font-weight: var(--font-weight-medium);
+}
+```
+
+- Tailwind's `--tw-*` compositions are worked out per condition, so a ring or a shadow comes out as one `box-shadow`, in each state that changes it.
+- Output is nested, logical and on tokens. Hairlines stay in px. A size off the scale keeps its lever.
+- Specificity holds: `space-y-*` stays `:where()`, so a child's own margin still wins.
+- Rules go in the order the cascade needs, including where two pieces of one element conflict.
+- What it can't prove it leaves alone and reports: a class built by interpolation, a `group-*` variant, a string also used as text. Mixed files are fine, as Tailwind keeps working until you remove it.
+- Each class on an element is one of three things, for `migrate`, `verify` and the replay alike. It's yours where your stylesheet, with what it imports, names it in any selector, a `@custom-variant`'s included, or as `[class~="…"]`, whether or not Tailwind knows the name too (`container`); Tailwind's where only Tailwind knows it; a marker where it's Tailwind's `group` or `peer`, or listed in `markers` in the config (a name only a plugin's CSS uses, such as `not-prose`, which reading your sheets can't find): a marker counts as defined on the config's word, and nothing checks what it styles; unknown where none of those holds. `migrate` converts only Tailwind's, and leaves the rest as written. `verify` puts your stylesheet's rules for each of yours on the element, on each side it's on, beside Tailwind's utility where the name is both; a site the conversion touches that carries an unknown class is unproved, since what that class gives comes from CSS the proof doesn't read, and the replay lists one that reaches a converting component as `unmodelled`.
+- A site you aren't ready to convert stays as it is, with your reason in the report: `refuse(node, sourceFile)` in the config returns one. A primitive's class string is one, when its callers lean on what `tailwind-merge` settled (below). A held site gets a note above it saying why; on a later run the note says the reason as it is then, and goes once the site converts.
+- `merge` in the config is what your merging functions (`mergeFunctions`) run, where your `cn` extends or configures tailwind-merge: the function itself, or `{ module: "./lib/merge.mjs", export: "cn" }` from the root. Plain `twMerge` by default, which reads a class your merge was taught (`text-body`) as plain tailwind-merge does. Where your merge reads the names a bundler gives a Module's classes as utilities, a site whose classes would meet others in a merging call stays as written, with the reason.
+- `accept` in the config takes a site the proof leaves unproved on your word: `accept({ file, line, sites, reason })` returns your reason or nothing. Given one, `migrate --write` writes the draft, and the report and `verify` list the site as accepted, with your reason, never as proved. It's asked only about a row that couldn't be compared and is about one class site of the file as it was, and `sites` names that one site, as holds do (`<Pill> className="text-[10px]"`). `line` is where the row stands in the file as it was: the site's own line, or, for what a class on the site gives another element its rules reach, that element's line, and the reason then names that element (`<p L3>: …`), so accepting the site's own row doesn't accept that one. A difference, a change to the file's structure, and a row that states a change (plain classes changed, what's passed through changed, a different number of combinations or of class sites, a class with no rule) are never put to it (a difference you mean goes on the ledger).
+- A file's rules go to the Module beside it, named after it, even when the file also reads another Module. Where the file imports that Module already, by a relative path, an alias or a path from the root, they go through that import.
+- With `--one-class` (`oneClass: true`), where an element already carries a class from the file's own Module, its new declarations go under that class instead of a second one, where nothing else could tell: no other file reads that Module (any file in the project outside `node_modules`, build output and dot-folders included), and the file doesn't hand it on (`export { styles }`, or a re-export of the sheet). Off by default.
+- A new rule's name stays clear of every class the file's Module names anywhere, in a nested or an `@scope` rule too.
+- `migrate` proves each draft as `verify --base` would, against the source and the file's own Module as it was, and `--write` writes only the drafts that prove, or whose every unproved row `accept` took (above); a draft with a difference or a change to the file's structure is never written.
+
+`cN` are placeholders. A person or a model names them with a map, `{ "c0": "navLink", "c1": "current" }`, and `applyNames` checks and applies it, so a namer can't change a value, a word or any logic. Names are reused by a hash of the rule, so a re-run after a merge keeps them.
+
+Called from code, `applyNames`, `nameProblems`, `nameFlags` and `namingRequest` read a draft's `moduleBefore`, `moduleClasses`, `joined` and `unfactored` as well as its rules. `translate` fills them; a draft built or stored by other code carries them too, `""` or `[]` where there's nothing to say. A `ModuleRules` built by other code carries `otherRules` and `layers`, as `readModule` returns them; `mentioned` and `attributes` where it has them.
+
+`verify` is the proof, kept apart from what it checks:
+
+- **Structure:** the file's token stream, with class sites blanked, must match the original. No logic and no word can move. A `data-*` attribute can't be removed; one added is reported as unproved, with each selector the proof reads that selects on it, as a rule keyed by it isn't compared.
+- **Values:** each element's old classes and new rules are compared in every theme and condition (`@media`, `@supports`, `@container`, `@starting-style`), tokens resolved and reduced, and `--tw-*` compositions worked out alike on both sides. A difference fails unless the ledger lists it.
+- **Reading a sheet:** a rule nested in a class's rule that names another element (`& .title`) is read as that selector, not as the class's own. An `@apply` in your stylesheet is written out as Tailwind writes it, in the rule's layer. An at-rule the reader doesn't read (`@scope`, an `@apply` in a Module or one naming a class Tailwind doesn't know) is never dropped: a site whose class it names, or sits in, is unproved.
+- **The cascade** ranks by `!important`, then layer (the order your stylesheet and the Modules declare), then specificity, then order. A rule written against an ancestor of the element (`in-data-[open]:`) is a state of the element itself, ranked against its own rules. A class a Module class composes ranks where its rule stands: from another sheet, below the class, as that sheet loads first; from the same sheet, in its own place there. A Module class the element already had, a class of yours (above) and a utility left as it was are compared on both sides. A Module class is compared at every site that reads it by name (`styles.x`, or `styles["x"]` with a plain string), with or without Tailwind text there, so declarations joined to it can't reach another element unseen.
+- **Shorthands** set every longhand they name, as a browser's own table lists them, so each longhand goes to the declaration that wins it, and two sides match where the same declaration wins each one. `padding`, `margin`, `inset`, `gap`, `overflow`, `border-radius` and the border widths, styles and colours are read by value too, so `padding: 1rem 2rem` matches its four sides written out. An alias, as the browser's table lists it (`word-wrap`, `-webkit-user-select`), is the property it names. Any other prefix the build adds (`-webkit-backdrop-filter`) is dropped where one rule says it beside its plain twin with the same value, as the build writes it again from the twin; alone, or with a value of its own, it's its own property, compared as written.
+- **Rules that style other elements** (`space-y-*`, `divide-*`, `*:`, `[&_svg]:`) are compared on each element of the file they reach, with that element's own rules and every other rule reaching it, old against new, wherever the conversion touched one of them. The JSX says what they reach: children through fragments, conditions, a `.map` whose callback it can read and a const it renders; a component listed in `passThrough` in the config, as the one element its className lands on; and a component whose own file shows a root that takes the className and holds the caller's children and nothing else, where the root's own classes are ones it can read (Tailwind's and yours, one set): those rank on every child it holds, against the child's own rules and the caller's, whether or not a rule of the caller's reaches that child too. Every rule that reaches an element ranks there against every other, two from one site, or from two sites on one line, included. A class on a reached element is read as on any other: one of yours with your stylesheet's rules, an unknown one reported there.
+- **Nothing skipped in silence:** what can't be compared is reported as unproved, with the reason: a selector that can't be pinned to one element (`.a > .b`), more combinations than the cap, conditions past the tenth on one element, a class read by a computed key (`styles[key]`) where the site or that Module changed, a value that rolls back to the layers below (`revert-layer`), a class built at run time (`text-${tone}-600`) on a site it compares or on an element a rule reaches, and one whose known start could style other elements (`${variant}:mb-2`, or `btn-${v}` where your stylesheet has `.btn-primary > svg`) beside an element the conversion touched. So is a class the conversion reads that no compared site reaches, and what a rule that styles other elements reaches that the file can't show (below).
+- **A Module's own `@import`** is read with it, under the import's layer and conditions, as a bundler inlines it. One that can't be read (a URL, a path that names no file or a folder, a sheet with a syntax error) is reported at the sites that read that Module and at the elements its rules reach, and the run goes on.
+- **Paths from the root:** an `@import "/theme.css"` (or `url(/theme.css)`, quoted or not), a Module imported as `"/ui/a.module.css"` and a `composes … from` one are looked for in the project's `root`, then in the folder the site serves at its root: `publicFolder` in the config, `public` by default where it exists. Each is read as a URL's path: its query and fragment (`?v=2`, `#x`) dropped, its escapes (`%20`) decoded and `\` read as `/`, and no `..` climbs out of the folder it's looked for in. Nothing is read in place of one neither holds as a file. A Module or a `composes … from` that isn't found is reported at the sites that read it. An `@import` in your stylesheet or token sheets that isn't found, that names a folder, or whose sheet has a syntax error, is reported on every file: those sheets apply to the whole page, and the sheet could declare cascade layers, which rank every layered rule, style any class you keep, or set any token, so no file can be shown untouched by it. A syntax error in a sheet your stylesheet imports stops the run instead, as Tailwind reads that sheet first and stops on it, as it does in your build.
+- **Served from elsewhere:** a path from the root your site serves from outside the project, such as another server's sheet, goes in `servedElsewhere` in the config: `"/fonts.css"`, or `"/vendor/"` for every path under it. An `@import` of one, in your stylesheet, a token sheet or a Module, isn't followed, by choice: each run says so once, and it blocks nothing.
+
+With `--base`, `verify` also reads the file's own Module as the base had it (`""` where there was none) and passes it as `oldModuleCss`. A class the element already had then proves against what it said before, so declarations the conversion joined to it can't hide behind it. Calling `verify()` yourself, pass `oldModuleCss` the same way (a draft's `moduleBefore`). Without it, a converted site that reads a class from the file's own Module is unproved: the old side would read that class from the new text.
+
+### The ledger
+
+Intended changes are a list, in your config, and that list is both the rewrite table and all that's allowed to differ:
+
+```js
+ledger: [
+  {
+    id: "soft-text",
+    note: "Secondary text becomes a solid, readable tone",
+    prop: "color",
+    from: ["color-mix(in oklab, var(--foreground) 70%, transparent)"],
+    to: "var(--foreground-soft)",
+  },
+];
+```
+
+`prop` names a physical longhand, or a pattern; a name that's an alias (`word-wrap`) is the property it names (`overflow-wrap`).
+
+### Before the tokens are in
+
+`scales: false` in the config writes your theme's values as they are (`padding: 0.5rem 0.75rem`, `line-height: calc(1.25 / 0.875)`) instead of Downwash's tokens, for a stylesheet that doesn't import them yet. The proof is the same.
+
+### Classes passed into components: the replay
+
+`verify` proves one file at a time. Where a caller passes classes into a component, `tailwind-merge` settles them today, within the caller's list and against the component's, and the cascade will after: a caller's `px-2 p-4` keeps only `p-4` through the component's `cn()` but both once it's a rule, a caller's `text-[10px]` no longer takes the component's line height away, a plain radius no longer beats an `sm:` one, and a component's unlayered Module rule that beat the caller's utility now ties with the caller's Module, so chunk order decides.
+
+```bash
+downwash replay --report replay.json        # every caller in the tracked .tsx/.jsx files
+downwash replay src/Page.tsx --strict       # these callers; fail on what it can't follow too
+```
+
+- It finds where each component's class prop lands: on an element, through a spread of its props or of an object it builds, or passed on to another component, which it follows. It reads the prop as the parameter destructures it, as the body does (`const { className, ...rest } = props`, in a plain function or inside `forwardRef` or `memo`), or as `props.className`; any other read of it (a second destructuring, `props["className"]`) is listed as `opaque`.
+- An important utility (`p-4!`) keeps its weight on the element, as it does in Tailwind's sheet; `migrate` leaves it as written.
+- It follows imports into any source file in the project, tracked or not, through re-exports (`export *`, `export * as`, `export { … } from`, an `index.ts` barrel) and the config's `aliases`.
+- It replays each caller against each state a migration can ship (only the caller converted, only the component, both), in both themes and every condition, with what is already on the element (Module classes with their layers, your stylesheet's own classes with their `@apply` written out) on both sides, and in every order of the stylesheets that share a layer.
+- It reads joins (`cn`, `clsx`, a template, `[…].filter(Boolean).join(" ")`, `.trim()`), constants and function results from any project file, and what an object or a list of objects holds under a key. A string it reaches that way is outside every class site, so `migrate` leaves it a utility. Where one sits beside a site's own classes, such as a status map's colour, that site is replayed too: its literal moves to a Module while the map's value stays.
+- With `--one-class` (`oneClass: true`) it replays the drafts `migrate --one-class` writes: a string joined to the class an element already has takes part where its own class would have.
+- It exits 1 when a finding ships. Each finding has the file, line, component, what changes and a suggested fix. What it can't follow is listed by reason (`opaque`, `spread`, `forwarded`, `module-class`, `combinations`, `unmodelled`, `translate`, `import`, `file`), never skipped; `--strict` fails on those too. `unmodelled` is also a class neither your stylesheet nor Tailwind defines that reaches a component a migration converts, listed with that component's sites while the rest of the element is still replayed, and a value it can't compare (`revert-layer`). `import` is a component imported from a project path that resolves to no source file (an alias the config doesn't list), one a re-export may bring from such a path, or one from a file where the replay reads no component by that name; it's also a stylesheet `@import` from the root that neither the project's `root` nor its public folder holds, an `@import` that names a folder, and a stylesheet that can't be read. A sheet a Module imports that isn't read is `module-class` at the sites that read the Module. `file` is a file named as a caller that isn't a source file the replay can read; a source file named replays, tracked or not.
+
+To hold those sites back while you fix them, turn the report into the config's `refuse`:
+
+```js
+import { readFileSync } from "node:fs";
+import { refuseFindings } from "downwash";
+
+const root = "/path/to/app";
+const replay = JSON.parse(readFileSync(`${root}/replay.json`, "utf8"));
+
+export default {
+  migrate: {
+    root,
+    // …
+    refuse: refuseFindings(replay.findings, { root, unresolved: replay.notFollowed }),
+  },
+};
+```
+
+`refuseFindings` holds each caller site a finding names. `sides: ["caller", "component"]` also holds the site of each component a changing scenario converts (only the component, both, or a component the classes pass through), so no party converts into the finding; with callers only, a finding a component's own conversion ships stays open, and the next replay still fails on it. Given `unresolved`, it also holds each caller site whose classes reach an element by a path the replay couldn't follow, and, with the components' side, the component sites they reach that way. `migrate` leaves those sites as they are and reports the reason.
+
+A hold names its site by its element and attribute as written (`<Pill> className="text-[10px]"`), or a joining call's text, not by its line, and with no whitespace outside quotes, so the same report holds the same sites after `migrate --write` has moved lines or a formatter has rewrapped them; a report saved with spaces in its keys reads the same. The sites of one object attribute (`classNames={{ root: …, label: … }}`) share that attribute's key, so a hold on one holds them all. Every site with that text in that file is held, and several holds on one line are all kept.
+
+### What the proof covers, and what it doesn't
+
+It covers the declarations that win on each element your classes style, on its pseudo-elements, and on each element of the file a selector reaches: in light and dark, in every condition a rule names, and where two or three of those meet.
+
+It doesn't cover:
+
+- **Writing direction.** Logical properties are compared as physical ones, left to right.
+- **What a file can't show.** Where a rule that styles other elements reaches a component, the `{children}` a caller passes, a spread's children, markup set by `dangerouslySetInnerHTML` or a list whose callback can't be read, and the conversion touched the rule or what it reaches, the site is reported with what it reaches and the properties the rule sets. A component reached in one step isn't, where its own file shows a root the selector can't match, or one that sets none of those properties in any state.
+- **The built CSS.** The proof reads the source Modules. What your bundler and minifier do to them (merging, reordering, dropping rules) isn't checked.
+- **Prefixes the build adds.** `-webkit-backdrop-filter`, `-webkit-background-clip`, `-webkit-user-select`, `-webkit-hyphens`, `-webkit-box-decoration-break` and `-webkit-mask-*` aren't written where Tailwind wrote them beside the plain property with the same value: the Modules leave them to your build. One alone is written as it is. Check that it adds them for the browsers you support.
+- **A package's components.** The replay reads the project's own source. A component from a package (anything in a `node_modules`), or from a file that isn't a script such as an SVG, is taken to put the classes on its element as written, and so is one a project file passes on (`export { Check } from "@example/glyphs"`, or `export *` from the package where no `export *` beside it resolves to nothing). Map a workspace package to its source in `aliases` to have it read.
+- **Order between stylesheets in one layer.** `verify` ranks your stylesheet first, then each Module in the order the file imports it, a sheet a Module composes from just before that Module. The old file's rules are ranked by its own imports and the new file's by its own, so two Modules whose imports swap places are compared as each side loads them. That is the one order it proves under: where your build puts two Modules of one layer in another order (another file imported them first), it isn't checked. The replay tries every order of up to four sheets that share a layer, and takes it that sheets which existed before keep their order after.
+- **Anything decided at run time** outside the class sites it reads: a class added by script, inline styles, a selector that depends on the page around the element.
+
+Capture your pages before and after.
+
+## Notes
+
+- `0.2` drops the utility classes `0.1` shipped, and `downwash.css`. Import `tokens.css`.
+- Browsers: `@property`, nesting and `oklab` mixes are all in Chrome 111+, Firefox 128+ and Safari 16.4+. Lightning CSS or your bundler flattens nesting where it needs to.
+
+## License
+
+MIT. `css/reset.css` is adapted from Tailwind CSS's Preflight, also MIT: see [NOTICE](./NOTICE).

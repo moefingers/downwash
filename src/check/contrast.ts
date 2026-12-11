@@ -1,0 +1,99 @@
+// Named pairs of text and surface read at the ratio they promise, in every theme. A colour token is
+// only as good as what it sits on, so the pairs are written out.
+
+import { contrast, over, parseColor, type Rgba } from "../css/color.ts";
+import { readTokens, type TokenTables } from "../css/sheet.ts";
+import { mapVars, tidy } from "../css/values.ts";
+import type { Check, Finding } from "./framework.ts";
+
+export interface ContrastPair {
+  /** Token names the words take. */
+  text: string[];
+  /** Surfaces, each a token or a stack written top first: "--tint over --background". */
+  on: string[];
+  /** Ratio required: 4.5 for words, 3 for a mark. */
+  min: number;
+}
+
+export interface ContrastOptions {
+  root: string;
+  /** Sheets holding the tokens. */
+  tokens: string[];
+  pairs: ContrastPair[];
+}
+
+function resolved(name: string, table: Map<string, string>): string | null {
+  const start = table.get(name);
+  if (start === undefined) return null;
+  return tidy(mapVars(start, (inner, fallback) => table.get(inner) ?? fallback ?? null));
+}
+
+function surface(stack: string, table: Map<string, string>): Rgba | null {
+  const layers = stack.split(/\s+over\s+/).map((name) => name.trim());
+  let painted: Rgba | null = null;
+  for (const name of [...layers].reverse()) {
+    const value = resolved(name, table);
+    const color = value && parseColor(value);
+    if (!color) return null;
+    painted = painted ? over(color, painted) : color;
+  }
+  return painted;
+}
+
+export function readPairs(pairs: ContrastPair[], tables: TokenTables): { findings: Finding[]; read: number } {
+  const findings: Finding[] = [];
+  let read = 0;
+  for (const theme of ["light", "dark"] as const) {
+    const table = tables[theme];
+    for (const pair of pairs) {
+      for (const textName of pair.text) {
+        for (const stack of pair.on) {
+          const under = surface(stack, table);
+          const value = resolved(textName, table);
+          const text = value && parseColor(value);
+          if (!under || !text) {
+            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read one of them`, key: `${theme} ${textName} on ${stack} unread` });
+            continue;
+          }
+          read++;
+          const ratio = contrast(over(text, under), under);
+          if (ratio + 1e-9 < pair.min) {
+            findings.push({
+              message: `${textName} on ${stack} in ${theme} is ${ratio.toFixed(2)}:1, under ${pair.min}:1`,
+              key: `${theme} ${textName} on ${stack}`,
+            });
+          }
+        }
+      }
+    }
+  }
+  return { findings, read };
+}
+
+export const contrastCheck: Check<ContrastOptions> = {
+  name: "contrast",
+  promise: "named pairs of text and surface read at their ratio in every theme",
+  run({ root, tokens, pairs }) {
+    return readPairs(pairs, readTokens(tokens, root));
+  },
+  probes() {
+    const table = new Map([
+      ["--bg", "hsl(0 0% 100%)"],
+      ["--pale", "hsl(0 0% 70%)"],
+      ["--ink", "hsl(0 0% 10%)"],
+      ["--tint", "color-mix(in oklab, hsl(0 0% 10%) 90%, transparent)"],
+      ["--ref", "var(--ink)"],
+    ]);
+    const tables: TokenTables = { names: new Set(table.keys()), light: table, dark: table };
+    const check = (pair: ContrastPair) => readPairs([pair], tables).findings;
+    return [
+      { label: "pale text on white", findings: check({ text: ["--pale"], on: ["--bg"], min: 4.5 }) },
+      { label: "a token that isn't there", findings: check({ text: ["--nope"], on: ["--bg"], min: 4.5 }) },
+      { label: "dark text on a dark tint", findings: check({ text: ["--ink"], on: ["--tint over --bg"], min: 4.5 }) },
+      {
+        label: "dark text on white, through a reference, flagged",
+        findings: check({ text: ["--ref"], on: ["--bg"], min: 4.5 }).length === 0 ? [{ message: "clean" }] : [],
+      },
+    ];
+  },
+};
