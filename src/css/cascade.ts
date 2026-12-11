@@ -17,6 +17,11 @@ export interface Entry extends Target {
   order: number;
   /** The cascade layer the rule sits in, dotted when nested (`ui`, `a.b`). Absent for an unlayered rule. */
   layer?: string;
+  /**
+   * The selector's weight, where its states and subject don't say it: a rule that names no class (`article p`),
+   * read on an element it matched. Absent, it's read from them.
+   */
+  specificity?: number;
 }
 
 /** Cascade layers lowest first, as the stylesheets first name them. */
@@ -40,8 +45,23 @@ export function holdsIn(rule: Condition, when: Condition): boolean {
   );
 }
 
-export function entrySpecificity(entry: Pick<Entry, "states" | "subject">): number {
-  return specificity(writeSelector(entry.states, entry.subject));
+export function entrySpecificity(entry: Pick<Entry, "states" | "subject" | "specificity">): number {
+  return entry.specificity ?? specificity(writeSelector(entry.states, entry.subject));
+}
+
+/**
+ * Whether one declaration wins over another for a longhand both set, as cascadeWinners ranks them: importance,
+ * then layer (reversed for important ones), then specificity, then order.
+ */
+export function outranks(a: { entry: Entry; decl: Decl }, b: { entry: Entry; decl: Decl }, layers?: LayerOrder): boolean {
+  const important = Number(Boolean(a.decl.important)) - Number(Boolean(b.decl.important));
+  if (important !== 0) return important > 0;
+  if (layers) {
+    const layer = compareLayers(a.entry.layer, b.entry.layer, layers);
+    if (layer !== 0) return a.decl.important ? layer < 0 : layer > 0;
+  }
+  const weight = entrySpecificity(a.entry) - entrySpecificity(b.entry);
+  return weight !== 0 ? weight > 0 : a.entry.order > b.entry.order;
 }
 
 /**

@@ -255,6 +255,22 @@ export interface OtherRule {
 }
 
 /**
+ * A rule whose selector names no class (`h1`, `[data-open]`, `*`, `article p`, `:where(h1)`): it styles whatever
+ * element it matches, wherever that is.
+ */
+export interface ElementRule {
+  /** The selector as written: in a Module, `:global(…)` kept. */
+  selector: string;
+  at: string[];
+  layer?: string;
+  decls: Decl[];
+  /** Its place among the sheet's rules, counted with its classes' entries. */
+  order: number;
+  /** An at-rule in it the reader doesn't read (`@apply` it can't expand, a preprocessor's): what it gives can't be compared. */
+  unread?: string;
+}
+
+/**
  * A CSS Module's rules, per class: every rule whose selector starts at that one class. Where it's read with
  * its path, a sheet it imports is read in it; one it can't follow is in `unread`.
  */
@@ -278,6 +294,8 @@ export interface ModuleRules extends NotRead {
   mentioned?: Set<string>;
   /** Each attribute the sheet's selectors select on (`data-open` in `[data-open]`), with those selectors. readModule and readStylesheet fill it. */
   attributes?: Map<string, string[]>;
+  /** The rules whose selector names no class, in the sheet's order, a nested one as its own selector. readModule and readStylesheet fill it. */
+  elementRules?: ElementRule[];
 }
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
@@ -677,6 +695,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const layers: string[] = [];
   const mentioned = new Set<string>();
   const attributes = new Map<string, string[]>();
+  const elementRules: ElementRule[] = [];
   const read = new Set<string>(file ? [file] : []);
   let order = 0;
   let anonymous = 0;
@@ -747,6 +766,56 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
     otherRules.push({ selector: text, at, ...(layer ? { layer } : {}), classes: [...names], subjectClasses });
   };
 
+  /**
+   * A rule whose selector names no class: its declarations, under its layer and conditions, as an element rule; a
+   * nested rule that names none too, as its own selector. One nested in it that names a class is read with the
+   * classes (addOther took its names).
+   */
+  const visitElement = (nodes: ChildNode[], at: string[], layer: string | undefined, selector: string) => {
+    const decls: Decl[] = [];
+    const flush = () => {
+      if (decls.length > 0) elementRules.push({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ });
+    };
+    for (const node of nodes) {
+      if (node.type === "decl") {
+        if (node.prop !== "composes") decls.push(node.important ? { prop: node.prop, value: node.value, important: true } : { prop: node.prop, value: node.value });
+      } else if (node.type === "rule") {
+        flush();
+        for (const raw of (node as Rule).selectors) {
+          const part = raw.trim();
+          const full = (part.includes("&") ? part : `& ${part}`).replaceAll("&", selector);
+          if (named(full).length === 0) visitElement(node.nodes, at, layer, full);
+        }
+      } else if (node.type === "atrule") {
+        const rule = node as AtRule;
+        if (rule.name === "layer") {
+          flush();
+          if (!rule.nodes) {
+            for (const listed of rule.params.split(",").map((entry) => entry.trim()).filter(Boolean)) noteLayer(within(layer, listed));
+          } else {
+            const full = within(layer, rule.params.trim() || `<anonymous ${anonymous++}>`);
+            noteLayer(full);
+            visitElement(rule.nodes, at, full, selector);
+          }
+        } else if (CONDITIONS.has(rule.name)) {
+          flush();
+          visitElement(rule.nodes ?? [], [...at, `@${rule.name} ${rule.params}`], layer, selector);
+        } else if (rule.name === "apply" && options.apply?.(rule.params)) {
+          // Tailwind writes the classes' rules in place, under this rule's selector, in its layer.
+          flush();
+          for (const entry of options.apply(rule.params)!) {
+            const written = writeSelector(entry.states, entry.subject).replaceAll("&", selector);
+            elementRules.push({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ });
+          }
+        } else if (!INERT.has(rule.name)) {
+          flush();
+          elementRules.push({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` });
+        }
+      }
+    }
+    flush();
+  };
+
   const visit = (nodes: ChildNode[], at: string[], layer: string | undefined, name: string | null, selector: string, from: string | undefined) => {
     const decls: Decl[] = [];
     const flush = () => {
@@ -776,7 +845,10 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             for (const match of part.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) classes.add(match[1]!);
             const single = SINGLE.exec(part);
             if (single && !namesAnother(`&${single[2]}`)) visit(node.nodes, at, layer, single[1]!, `&${single[2]}`, from);
-            else addOther(node as Rule, part, at, layer, []);
+            else {
+              addOther(node as Rule, part, at, layer, []);
+              if (named(part).length === 0) visitElement(node.nodes, at, layer, part);
+            }
           }
         }
       } else if (node.type === "atrule") {
@@ -840,7 +912,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
     flush();
   };
   visit(parse(text, file), [], undefined, null, "&", file);
-  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes };
+  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules };
 }
 
 /** Where a Module's file is, so the sheets it imports are read with it: its path, the project's root, and RootOptions. */
