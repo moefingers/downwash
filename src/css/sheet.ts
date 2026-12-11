@@ -348,12 +348,15 @@ function sheetId(file: string | undefined): string {
 
 /**
  * A selector with each alternative of an `:is()`, `:where()` or `:matches()` that names a class taken out, where one
- * that names none stays: what it must match on an element that has none of those classes.
+ * that names none stays, and, with `words` (a global sheet, whose classes are the words in class attributes), each
+ * `:not()` and `:has()` taken out whole: what it must match on an element that has none of those classes. A class
+ * a rule rules out, or asks of another element, is one an element without it matches it with; a Module's own class is
+ * a name its bundler writes, so where it's ruled out on an element can't be read from the element's words.
  */
-function withoutClassAlternatives(selector: string, named: (text: string) => string[]): string {
+function withoutClassAlternatives(selector: string, named: (text: string) => string[], words: boolean): string {
   let out = "";
   for (let i = 0; i < selector.length; ) {
-    const head = /^:(?:is|where|matches)\(/i.exec(selector.slice(i));
+    const head = (words ? /^:(?:is|where|matches|not|has)\(/i : /^:(?:is|where|matches)\(/i).exec(selector.slice(i));
     if (!head) {
       out += selector[i];
       i++;
@@ -362,8 +365,12 @@ function withoutClassAlternatives(selector: string, named: (text: string) => str
     const open = i + head[0].length - 1;
     const close = closingParen(selector, open);
     if (close < 0) return out + selector.slice(i);
+    if (/^:(?:not|has)\(/i.test(head[0])) {
+      i = close + 1;
+      continue;
+    }
     const kept = splitTopLevel(selector.slice(open + 1, close), ",")
-      .map((alternative) => withoutClassAlternatives(alternative, named))
+      .map((alternative) => withoutClassAlternatives(alternative, named, words))
       .filter((alternative) => named(alternative).length === 0);
     out += kept.length > 0 ? `${head[0]}${kept.join(", ")})` : selector.slice(i, close + 1);
     i = close + 1;
@@ -449,6 +456,23 @@ export function localMentions(text: string): Set<string> {
 /** A selector's last compound: what follows its last combinator outside brackets, parentheses and quotes. */
 function lastCompound(selector: string): string {
   return selector.slice(subjectStart(selector)).trim();
+}
+
+/** The functional pseudo-class a place in a selector sits inside, innermost (`not` in `p:not(&)`); undefined outside any. */
+function enclosingFunction(selector: string, offset: number): string | undefined {
+  const open: string[] = [];
+  let quote = "";
+  for (let i = 0; i < offset; i++) {
+    const ch = selector[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+    } else if (ch === "\\") i++;
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") open.push(/:([\w-]+)$/.exec(selector.slice(0, i))?.[1]?.toLowerCase() ?? "");
+    else if (ch === ")") open.pop();
+  }
+  return open.at(-1);
 }
 
 /** Where a selector's last compound, the element it styles, starts. */
@@ -800,7 +824,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const within = (layer: string | undefined, name: string) => (layer ? `${layer}.${name}` : name);
   const named = (selector: string) => localClasses(options.global ? globalsUnwrapped(selector) : selector);
   /** Whether a selector can match an element that has no class it names: it names none outside a `:is()` alternative. */
-  const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named)).length === 0;
+  const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named, options.global === true)).length === 0;
 
   const add = (name: string, at: string[], layer: string | undefined, selector: string, decls: Decl[]) => {
     if (decls.length === 0) return;
@@ -995,13 +1019,16 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             const loose = scope ? root : "*";
             // A selector put where `&` or `:scope` stands: one compound that starts one stands for itself; anything
             // else inside `:is()`, as `&` stands for it. Around or beside the element, one that names a class stands
-            // for any element: the rule lands on elements without that class. Only as the element itself does it
-            // name the class, and then the rule is that class's.
+            // for any element: the rule lands on elements without that class. Only as the element itself, in the
+            // selector's last compound and outside any parentheses, does it name the class, and then the rule is that
+            // class's. Inside `:not()` it's what the rule rules out; inside another function (`:is(:scope > p)`,
+            // `:has(…)`) an element around or beside the one that function matches.
             const put = (text: string, token: RegExp, selector: string) => {
               const subject = subjectStart(text);
               const around = namesNone(selector) ? selector : "*";
               return text.replace(token, (_match, offset: number) => {
-                const stands = offset >= subject ? selector : around;
+                const inside = enclosingFunction(text, offset);
+                const stands = inside === undefined ? (offset >= subject ? selector : around) : inside === "not" ? selector : around;
                 return (offset === 0 || /[\s>+~(,]/.test(text[offset - 1]!)) && /^[^\s>+~,]+$/.test(stands) ? stands : `:is(${stands})`;
               });
             };

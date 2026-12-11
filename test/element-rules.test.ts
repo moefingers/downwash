@@ -51,6 +51,8 @@ blockquote[class^="text-"] { margin-bottom: 0; }
 a:not([class]) { text-decoration: none; }
 [value="draft"] { background-color: #ddd; }
 [tabindex] { fill: #123456; }
+:where(kbd):not(.key) { font-weight: 900; }
+:where(ins):has(.mark) { font-weight: 900; }
 `;
 
 // Other stylesheets of the project, and sheets they import, beside the theme.
@@ -416,6 +418,15 @@ test("a rule naming a class only as one alternative of :is() ranks on an element
   assert.ok(report.differences.some((row) => row.prop === "font-size" && row.before === "32px" && row.after === "14px"), JSON.stringify(report));
 });
 
+test("a rule in the stylesheet naming a class inside :not() or :has() ranks on an element without that class", () => {
+  // `:where(kbd):not(.key)` (0,1,0) beat font-bold before, and loses to the Module's later rule of its weight after.
+  const key = convert(`export const a = <kbd className="font-bold">x</kbd>;\n`, "Key.tsx").check();
+  assert.ok(key.differences.some((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700"), JSON.stringify(key));
+  // What `:has(.mark)` asks of the elements inside is the page's to say: a condition, compared both ways.
+  const mark = convert(`export const a = <ins className="font-bold">x</ins>;\n`, "Marked.tsx").check();
+  assert.ok(mark.differences.some((row) => row.prop === "font-weight" && /has\(\.mark\)/.test(row.condition)), JSON.stringify(mark));
+});
+
 test("a top-level at-rule this reader doesn't read is kept, through each rule in it that names no class", () => {
   writeFileSync(file("Scoped.module.css"), "@scope (article) {\n  p {\n    line-height: 2;\n  }\n}\n");
   const head = `import scoped from "./Scoped.module.css";\n`;
@@ -439,11 +450,16 @@ test("every rule inside such an at-rule is kept, nested in a rule or in another 
 });
 
 test("around or beside the element, a scope's root or a parent that names a class is any element there: the rule is kept", () => {
-  writeFileSync(file("Rooms.module.css"), "@scope (.card) {\n  :scope > span {\n    font-weight: 900;\n  }\n}\n@scope (article) {\n  .lead {\n    span {\n      font-weight: 900;\n    }\n  }\n}\n");
+  writeFileSync(
+    file("Rooms.module.css"),
+    "@scope (.card) {\n  :scope > span {\n    font-weight: 900;\n  }\n}\n@scope (article) {\n  .lead {\n    span {\n      font-weight: 900;\n    }\n  }\n}\n@scope (.panel) {\n  :is(:scope > span) {\n    font-weight: 900;\n  }\n}\n",
+  );
   const report = convert(`import rooms from "./Rooms.module.css";\nexport const a = <span className="font-bold">x</span>;\n`, "Around.tsx").check();
   const reasons = report.unproved.filter((row) => row.line === 2).map((row) => row.reason);
   assert.ok(reasons.includes("@scope (.card) isn't read here, so what `* > span` gives the element can't be compared"), JSON.stringify(reasons));
   assert.ok(reasons.includes("@scope (article) isn't read here, so what `* span` gives the element can't be compared"), JSON.stringify(reasons));
+  // Inside a function, `:scope` is an element around the one the function matches, not that element.
+  assert.ok(reasons.includes("@scope (.panel) isn't read here, so what `:is(* > span)` gives the element can't be compared"), JSON.stringify(reasons));
   assert.equal(report.proved, 0);
 });
 
