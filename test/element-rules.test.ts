@@ -353,6 +353,22 @@ export const b = <p className={cn((styles as Record<string, string>).box, ${piec
   }
 });
 
+test("a name a parameter of its own hides is the parameter where it's read, not the class destructured from the Module", () => {
+  const was = ".box {\n  margin: 2rem;\n}\n";
+  writeFileSync(file("Shade.module.css"), was);
+  const sites = (piece: string) => `import { cn } from "./cn";
+import styles from "./Shade.module.css";
+const { box } = styles;
+export const a = (box: string) => <div className={cn(box, ${piece})} />;
+export const b = <p className={cn(box, ${piece})} />;
+`;
+  const report = verify(context, { file: file("Shade.tsx"), oldSource: sites(`"m-4"`), newSource: sites("styles.c0"), moduleCss: [`${was}\n.c0 {\n  margin: 1rem;\n}\n`], oldModuleCss: was });
+  // Line 5 reads the Module's .box, which beat m-4 before and loses to .c0 after.
+  assert.ok(report.differences.some((row) => row.line === 5 && row.prop === "margin-top" && row.before === "32px" && row.after === "16px"), JSON.stringify(report));
+  // Line 4's box is whatever the caller passes: no .box there, and m-4 and .c0 say the same.
+  assert.ok(!report.differences.some((row) => row.line === 4), JSON.stringify(report.differences));
+});
+
 test("a pseudo-element written with one colon weighs as one", () => {
   for (const name of ["first-line", "first-letter", "before", "after"]) assert.equal(specificity(`p:${name}`), specificity(`p::${name}`), name);
 });

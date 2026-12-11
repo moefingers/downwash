@@ -659,10 +659,11 @@ function layerOrder(lists: string[][]): string[] {
 
 // Sites, old against new.
 
-function opaqueTexts(tree: ClassTree): string[] {
+/** A tree's parts this file can't see, each with where it stands in its file. */
+function opaqueTexts(tree: ClassTree): { text: string; at?: number }[] {
   switch (tree.kind) {
     case "opaque":
-      return [tree.text];
+      return [tree.at === undefined ? { text: tree.text } : { text: tree.text, at: tree.at }];
     case "literal":
       return [];
     case "maybe":
@@ -684,12 +685,65 @@ interface ModuleAlias {
 /**
  * A file's reads off its Modules (bound: the names its imports bind): through an import's name, a const that holds it
  * (`const s = styles`), or a name destructured from it (`const { card } = styles`), through parentheses and type
- * assertions too.
+ * assertions too. A name is read as what declares it where it's read, scope by scope: a parameter or a local of that
+ * name hides the Module's.
  */
 function moduleReader(t: typeof ts, sourceFile: ts.SourceFile, bound: Set<string>): ModuleReader {
-  const aliases = new Map<string, ModuleAlias>();
+  /** What each const that reads a Module binds, by the node that declares the name: a declaration, or a destructured element. */
+  const aliases = new Map<ts.Node, ModuleAlias>();
   const destructured: ModuleReader["destructured"] = [];
-  const resolve = (name: string): ModuleAlias | undefined => (bound.has(name) ? { binding: name } : aliases.get(name));
+  /** The node that declares a name in a binding, where it does. */
+  const inBinding = (binding: ts.BindingName, name: string, holder: ts.Node): ts.Node | undefined => {
+    if (t.isIdentifier(binding)) return binding.text === name ? holder : undefined;
+    for (const element of binding.elements) {
+      if (t.isOmittedExpression(element)) continue;
+      const found = inBinding(element.name, name, element);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const imports = (clause: ts.ImportClause, name: string) =>
+    clause.name?.text === name ||
+    (clause.namedBindings !== undefined &&
+      (t.isNamespaceImport(clause.namedBindings) ? clause.namedBindings.name.text === name : clause.namedBindings.elements.some((element) => element.name.text === name)));
+  /** What declares a name where it's read, from the nearest scope out: "import" for an import's binding. */
+  const declaring = (name: string, from: ts.Node): ts.Node | "import" | undefined => {
+    for (let scope: ts.Node | undefined = from; scope; scope = scope.parent) {
+      if (t.isFunctionLike(scope)) {
+        for (const parameter of scope.parameters) {
+          const found = inBinding(parameter.name, name, parameter);
+          if (found) return found;
+        }
+      }
+      const lists: ts.VariableDeclarationList[] = [];
+      if (t.isCatchClause(scope) && scope.variableDeclaration) {
+        const found = inBinding(scope.variableDeclaration.name, name, scope.variableDeclaration);
+        if (found) return found;
+      }
+      if ((t.isForStatement(scope) || t.isForOfStatement(scope) || t.isForInStatement(scope)) && scope.initializer && t.isVariableDeclarationList(scope.initializer)) lists.push(scope.initializer);
+      const statements = t.isSourceFile(scope) || t.isBlock(scope) || t.isModuleBlock(scope) || t.isCaseClause(scope) || t.isDefaultClause(scope) ? scope.statements : [];
+      for (const statement of statements) {
+        if (t.isVariableStatement(statement)) lists.push(statement.declarationList);
+        else if ((t.isFunctionDeclaration(statement) || t.isClassDeclaration(statement) || t.isEnumDeclaration(statement)) && statement.name?.text === name) return statement;
+        else if (t.isImportDeclaration(statement) && statement.importClause && imports(statement.importClause, name)) return "import";
+      }
+      for (const list of lists) {
+        for (const declaration of list.declarations) {
+          const found = inBinding(declaration.name, name, declaration);
+          if (found) return found;
+        }
+      }
+    }
+    return undefined;
+  };
+  /** What a name reads off a Module where it's read: from the file as a whole where that isn't known. */
+  const byName = new Map<string, ModuleAlias>();
+  const resolve = (name: string, from: ts.Node | undefined): ModuleAlias | undefined => {
+    if (!from) return bound.has(name) ? { binding: name } : byName.get(name);
+    const declared = declaring(name, from);
+    if (declared === "import") return bound.has(name) ? { binding: name } : undefined;
+    return declared ? aliases.get(declared) : undefined;
+  };
   const declarations: ts.VariableDeclaration[] = [];
   const walk = (node: ts.Node) => {
     if (t.isVariableDeclaration(node) && node.initializer && t.isVariableDeclarationList(node.parent) && (node.parent.flags & t.NodeFlags.Const) !== 0) declarations.push(node);
@@ -699,50 +753,60 @@ function moduleReader(t: typeof ts, sourceFile: ts.SourceFile, bound: Set<string
   // A const can hold one that another const holds: read until nothing new is found.
   for (let grew = true; grew; ) {
     grew = false;
+    const set = (node: ts.Node, name: string, alias: ModuleAlias) => {
+      if (aliases.has(node)) return;
+      aliases.set(node, alias);
+      if (!byName.has(name) && !bound.has(name)) byName.set(name, alias);
+      grew = true;
+    };
     for (const declaration of declarations) {
       const initializer = unwrap(t, declaration.initializer!);
-      const from = t.isIdentifier(initializer) ? resolve(initializer.text) : undefined;
+      const from = t.isIdentifier(initializer) ? resolve(initializer.text, initializer) : undefined;
       if (!from || from.name !== undefined) continue;
-      const set = (name: string, alias: ModuleAlias) => {
-        if (aliases.has(name) || bound.has(name)) return;
-        aliases.set(name, alias);
-        grew = true;
-      };
-      if (t.isIdentifier(declaration.name)) set(declaration.name.text, from);
+      if (t.isIdentifier(declaration.name)) set(declaration, declaration.name.text, from);
       else if (t.isObjectBindingPattern(declaration.name)) {
         for (const element of declaration.name.elements) {
           if (!t.isIdentifier(element.name)) continue;
           if (element.dotDotDotToken) {
-            set(element.name.text, from);
+            set(element, element.name.text, from);
             continue;
           }
           const key = element.propertyName ?? element.name;
           const name = t.isIdentifier(key) || t.isStringLiteralLike(key) ? key.text : undefined;
-          if (name !== undefined && !aliases.has(element.name.text)) destructured.push({ node: element, binding: from.binding, name });
-          set(element.name.text, name === undefined ? from : { binding: from.binding, name });
+          if (name !== undefined && !aliases.has(element)) destructured.push({ node: element, binding: from.binding, name });
+          set(element, element.name.text, name === undefined ? from : { binding: from.binding, name });
         }
       }
     }
   }
-  const readOf = (path: ReadPath | undefined, text: () => string): ModuleRead | undefined => {
-    const from = path && resolve(path.root);
-    if (!path || !from) return undefined;
-    const steps = from.name === undefined ? path.steps : [from.name, ...path.steps];
-    if (path.call || steps.length !== 1) return { kind: "nested", binding: from.binding, text: text(), ...(steps[0] !== undefined ? { first: steps[0] } : {}) };
+  /** The deepest node of the file that holds a position. */
+  const nodeAt = (position: number): ts.Node => {
+    let node: ts.Node = sourceFile;
+    for (let next: ts.Node | undefined = node; next; ) {
+      node = next;
+      next = node.getChildren(sourceFile).find((child) => child.getStart(sourceFile) <= position && position < child.end);
+    }
+    return node;
+  };
+  const readOf = (path: ReadPath | undefined, from: ts.Node | undefined, text: () => string): ModuleRead | undefined => {
+    const alias = path && resolve(path.root, from);
+    if (!path || !alias) return undefined;
+    const steps = alias.name === undefined ? path.steps : [alias.name, ...path.steps];
+    if (path.call || steps.length !== 1) return { kind: "nested", binding: alias.binding, text: text(), ...(steps[0] !== undefined ? { first: steps[0] } : {}) };
     // A computed key could read any class the Module holds.
-    return steps[0] === undefined ? { kind: "keyed", binding: from.binding, text: text() } : { kind: "class", binding: from.binding, name: steps[0] };
+    return steps[0] === undefined ? { kind: "keyed", binding: alias.binding, text: text() } : { kind: "class", binding: alias.binding, name: steps[0] };
   };
   return {
-    text: (text) => readOf(readPathOf(t, text), () => text),
-    node: (node) => readOf(readPath(t, node), () => node.getText(sourceFile)),
+    text: (text, at) => readOf(readPathOf(t, text), at === undefined ? undefined : nodeAt(at), () => text),
+    node: (node) => readOf(readPath(t, node), node, () => node.getText(sourceFile)),
     destructured,
   };
 }
 
 /** A file's reads off its Modules (moduleReader). */
 interface ModuleReader {
-  /** What an opaque part's text reads. */
-  text: (text: string) => ModuleRead | undefined;
+  /** What an opaque part's text reads, read where it starts (`at`) where that's known. */
+  text: (text: string, at?: number) => ModuleRead | undefined;
   /** What an expression of the file reads. */
   node: (node: ts.Expression) => ModuleRead | undefined;
   /** Each class a const destructures from a Module (`card` in `const { card } = styles`), where it's read. */
@@ -754,14 +818,14 @@ interface ModuleReader {
  * opaque parts (`styles.x`, or `styles["x"]` with a plain string), its literal words, its Module reads
  * by a computed key, and its reads into a Module's class.
  */
-function moduleCombinations(tree: ClassTree, read: (text: string) => ModuleRead | undefined): ModuleCombination[] {
+function moduleCombinations(tree: ClassTree, read: (text: string, at?: number) => ModuleRead | undefined): ModuleCombination[] {
   const none = (): ModuleCombination => ({ classes: [], plain: [], keyed: [], nested: [] });
   const go = (node: ClassTree): ModuleCombination[] => {
     switch (node.kind) {
       case "literal":
         return [{ ...none(), plain: node.leaf.tokens }];
       case "opaque": {
-        const found = read(node.text);
+        const found = read(node.text, node.at);
         if (!found) return [none()];
         if (found.kind === "class") return [{ ...none(), classes: [{ binding: found.binding, name: found.name }] }];
         // Anything else read off a Module (`styles.x.y`): no class the sheet holds says what it is.
@@ -1092,7 +1156,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const newBound = new Set(newImports.map((row) => row.binding));
   /** What a text reads off each side's Modules, through a const that holds one or a name destructured from it too. */
   const readers = { old: moduleReader(t, oldFile, oldBound), new: moduleReader(t, newFile, newBound) };
-  const isStyleRead = (text: string) => readers.old.text(text) !== undefined || readers.new.text(text) !== undefined;
+  /** Whether a part of one side's tree reads a Module, as the names where it stands are bound. */
+  const isStyleRead = (text: string, side: Side, at?: number) => readers[side].text(text, at) !== undefined;
   /** Module classes some compared site reads after the conversion. */
   const reached = new Set<string>();
   /** The sites counted proved, by id: one a finding about the elements its rules reach names after is taken back. */
@@ -1136,8 +1201,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     }
     const oldPassed = opaqueTexts(oldSite.tree);
     const newPassed = opaqueTexts(newTree);
-    const passedBefore = oldPassed.filter((text) => !isStyleRead(text)).sort();
-    const passedAfter = newPassed.filter((text) => !isStyleRead(text)).sort();
+    const passedBefore = oldPassed.filter((part) => !isStyleRead(part.text, "old", part.at)).map((part) => part.text).sort();
+    const passedAfter = newPassed.filter((part) => !isStyleRead(part.text, "new", part.at)).map((part) => part.text).sort();
     if (passedBefore.join("\n") !== passedAfter.join("\n")) {
       unproved.push({ line, reason: `what's passed through changed: ${passedBefore.join(", ")} / ${passedAfter.join(", ")}`, kind: "change", site });
       return;
@@ -1272,7 +1337,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         replacing.add(newSite.node);
         lonePairs.push({ site, tree: newSite.tree, merged: newSite.merged });
       } else if (there && t.isExpression(there) && readers.new.node(there) !== undefined) {
-        lonePairs.push({ site, tree: { kind: "opaque", text: there.getText(newFile) }, merged: false });
+        lonePairs.push({ site, tree: { kind: "opaque", text: there.getText(newFile), at: there.getStart(newFile) }, merged: false });
       } else lonePairs.push({ site });
     }
   }

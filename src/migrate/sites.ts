@@ -11,8 +11,8 @@ export type ClassTree =
   | { kind: "either"; items: ClassTree[] }
   /** This applies, or doesn't. */
   | { kind: "maybe"; item: ClassTree }
-  /** Something this file can't see, such as a prop. */
-  | { kind: "opaque"; text: string };
+  /** Something this file can't see, such as a prop; `at` is where it starts in its file, for what its names are bound to there. */
+  | { kind: "opaque"; text: string; at?: number };
 
 /** A piece of source text that holds class names. */
 export interface Leaf {
@@ -105,7 +105,7 @@ export function readSites(typescript: typeof ts, sourceFile: ts.SourceFile, opti
     return undefined;
   };
 
-  const opaque = (node: ts.Node): ClassTree => ({ kind: "opaque", text: node.getText(sourceFile) });
+  const opaque = (node: ts.Node): ClassTree => ({ kind: "opaque", text: node.getText(sourceFile), at: node.getStart(sourceFile) });
 
   const walk = (node: ts.Expression, seen: Set<ts.Node>): ClassTree => {
     consumed.add(node);

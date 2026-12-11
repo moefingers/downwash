@@ -358,8 +358,8 @@ export interface ReachInput {
   projectRules: (word: string) => { entries: Entry[]; unknown?: string };
   /** Whether the project's stylesheet has a class starting so whose rules style other elements than its own. */
   projectReaches: (start: string) => boolean;
-  /** Whether an opaque part reads a Module. */
-  isStyleRead: (text: string) => boolean;
+  /** Whether an opaque part of one side's tree reads a Module, as the names where it stands (`at`) are bound. */
+  isStyleRead: (text: string, side: "old" | "new", at?: number) => boolean;
   /** The rules that name no class the sides' documents load, paired (pairRules), and those with an at-rule this reader doesn't read. */
   elementRules: { pairs: RulePair[]; unread: PlacedRule[] };
 }
@@ -376,15 +376,20 @@ const UTILITIES = "utilities";
 const CAP = 256;
 
 function opaqueParts(tree: ClassTree): string[] {
+  return opaquePieces(tree).map((piece) => piece.text);
+}
+
+/** A tree's parts this file can't see, each with where it stands in its file. */
+function opaquePieces(tree: ClassTree): { text: string; at?: number }[] {
   switch (tree.kind) {
     case "opaque":
-      return [tree.text];
+      return [tree.at === undefined ? { text: tree.text } : { text: tree.text, at: tree.at }];
     case "literal":
       return [];
     case "maybe":
-      return opaqueParts(tree.item);
+      return opaquePieces(tree.item);
     default:
-      return tree.items.flatMap(opaqueParts);
+      return tree.items.flatMap(opaquePieces);
   }
 }
 
@@ -396,8 +401,8 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const newCombos = input.readModules(tree, "new");
   if (!oldCombos || oldCombos.length !== newCombos.length) return { site, line, combos: null, changed: true };
   const oldModules = input.readModules(site.tree, "old");
-  const opaqueOld = opaqueParts(site.tree).some((text) => !input.isStyleRead(text));
-  const opaqueNew = opaqueParts(tree).some((text) => !input.isStyleRead(text));
+  const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
+  const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
   const known = (word: string) => Boolean(oracle.classCss(word));
   let changed = false;
   const combos = oldCombos.map((combo, index): Combo | null => {
