@@ -10,7 +10,7 @@ import { globalsUnwrapped, kindOf, localMentions, readModule, readStylesheet, wi
 import { specificity } from "../css/selector.ts";
 import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
 import { longhandChanges } from "../css/longhands.ts";
-import { baseline, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
+import { baseline, baselineReading, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
 import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
 import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
@@ -97,6 +97,8 @@ const UTILITIES = "utilities";
 const GLOBAL_ORDER = 3_000_000;
 const SHEET_ORDER = 10_000_000;
 const COMPOSED_ORDER = -1_000_000;
+/** Where the project's base layer (baseline) stands: after the rest of its stylesheet, before every Module. */
+export const BASELINE_ORDER = SHEET_ORDER - 1;
 
 const NEW_DARK = /^:where\(\s*:global\(\.dark\)\s*,\s*:global\(\.dark\)\s*\*\s*\)$/;
 
@@ -149,6 +151,16 @@ function setTransition(out: Map<string, string>, value: string, winner: Winner |
 export function unset(longhand: string): string | undefined {
   const initial = TRANSITION_RESETS.get(longhand);
   return baseline(longhand) ?? (initial === undefined ? undefined : comparable(initial));
+}
+
+/**
+ * How the comparison reads a longhand of a box that no rule there sets: on the element, what the project's base layer
+ * gives it where the config says (baseline, as onBaseline puts it beneath both sides); else as unset says; undefined
+ * where it reads nothing, or a shorthand it can't read by value.
+ */
+export function unsetReading(config: MigrateConfig): (longhand: string, box: string) => string | undefined {
+  const given = baselineReading(config.baseline);
+  return (longhand, box) => (box === "" && given.has(longhand) ? given.get(longhand) : unset(longhand));
 }
 
 function oldValues(entries: Entry[], when: Condition, context: VerifyContext, theme: Theme): Map<string, string> {
@@ -312,6 +324,8 @@ export function compareEntries(
   context: VerifyContext,
   where: { line: number; classes: string },
   newSide: SideValues = newValues,
+  /** Where the project's base layer (baseline) ranks among the rules given: after the stylesheet, below every Module. */
+  baselineOrder: number = BASELINE_ORDER,
 ): Comparison {
   const dark = context.config.darkStates ?? [DEFAULT_DARK_STATE];
   const differences: Difference[] = [];
@@ -325,8 +339,8 @@ export function compareEntries(
     const before = bySubject(inTheme(plainGlobals(oldOnes), theme, dark));
     const after = bySubject(inTheme(plainGlobals(newOnes), theme, dark));
     for (const subject of new Set([...before.keys(), ...after.keys()])) {
-      const a = onBaseline(subject, before.get(subject) ?? [], context.config.baseline);
-      const b = onBaseline(subject, after.get(subject) ?? [], context.config.baseline);
+      const a = onBaseline(subject, before.get(subject) ?? [], context.config.baseline, baselineOrder);
+      const b = onBaseline(subject, after.get(subject) ?? [], context.config.baseline, baselineOrder);
       // What either side names, and what holds together (hover with focus-visible): a value composed
       // from two classes can differ only there, with no rule on either side naming it.
       const conditions = new Map<string, Condition>();
@@ -991,6 +1005,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   };
   /** Each rule paired with its twin on the other side, once (pairRules); those with an at-rule this reader doesn't read. */
   const pairs = pairRules(elementRules.old, elementRules.new);
+  /** How the comparison reads a longhand no rule sets: the project's base layer, the reset (rankOn weighs rules by it). */
+  const reading = unsetReading(config);
   const unreadRules = pairs.flatMap((pair) => {
     const rule = (pair.old ?? pair.new)!;
     return rule.unread ? [rule] : [];
@@ -1036,6 +1052,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
       (side, box) => boxes[side].get(box) ?? [],
       context.layers,
+      reading,
     );
     const { result, uncertain } = compareRanked(run, landed);
     for (const row of uncertain) reasons.push(uncertainReason(row));

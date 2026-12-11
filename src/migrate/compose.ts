@@ -87,13 +87,29 @@ export function baseline(prop: string): string | undefined {
 }
 
 /**
- * A box's rules with what the project's base layer gives it, below all of them. Only an element gets it:
- * a base rule on `*` doesn't reach a pseudo-element.
+ * A box's rules with what the project's base layer gives every element, as the `*` rule it stands for: in the base
+ * layer, with no weight, at `order` (verify puts it after the rest of the project's stylesheet, below every Module).
+ * Only an element gets it: a base rule on `*` doesn't reach a pseudo-element.
  */
-export function onBaseline(subject: string, entries: Entry[], given: Record<string, string> | undefined): Entry[] {
+export function onBaseline(subject: string, entries: Entry[], given: Record<string, string> | undefined, order = -2_000_000): Entry[] {
   if (!given || subject.includes("::")) return entries;
   const decls = Object.entries(given).map(([prop, value]) => ({ prop, value }));
-  return decls.length > 0 ? [{ at: [], states: [], subject, decls, order: -2_000_000, layer: "base" }, ...entries] : entries;
+  return decls.length > 0 ? [{ at: [], states: [], subject, decls, order, layer: "base", specificity: 0 }, ...entries] : entries;
+}
+
+/**
+ * What an unset longhand of an element reads as where the project's base layer gives it (MigrateConfig.baseline):
+ * its value, or undefined where a shorthand the comparison can't read by value gives it. One it doesn't give is absent.
+ */
+export function baselineReading(given: Record<string, string> | undefined): Map<string, string | undefined> {
+  const out = new Map<string, string | undefined>();
+  for (const [prop, value] of Object.entries(given ?? {})) {
+    for (const [part, read] of expand(canonical(prop), value)) {
+      const members = longhandsOf(part);
+      for (const longhand of members) out.set(longhand, members.length === 1 ? read : undefined);
+    }
+  }
+  return out;
 }
 
 /** The base layer's declarations a rule leaves to it: none of its unconditional ones on the element sets a longhand of it. */

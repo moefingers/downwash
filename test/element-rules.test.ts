@@ -53,10 +53,21 @@ a:not([class]) { text-decoration: none; }
 [tabindex] { fill: #123456; }
 `;
 
+// A project whose base layer gives every element margin 0 (config.baseline) and a p its own margin below.
+const baseFile = join(root, "test", ".element-rules-base.tmp.css");
+const BASE = `
+@layer theme, base, components, utilities;
+@import "tailwindcss";
+@layer base {
+  p { margin-bottom: 1rem; }
+}
+`;
+
 let context: Parameters<typeof translate>[0] & Parameters<typeof verify>[0];
 
 before(async () => {
   writeFileSync(themeFile, THEME);
+  writeFileSync(baseFile, BASE);
   writeFileSync(join(scratch, "tokens.css"), ":root { --foreground: hsl(0 0% 10%); }\n");
   const config: MigrateConfig = {
     root,
@@ -77,6 +88,7 @@ before(async () => {
 
 after(() => {
   rmSync(themeFile, { force: true });
+  rmSync(baseFile, { force: true });
   rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -219,18 +231,45 @@ test("where the file doesn't show the element a component's classes land on, a r
   assert.ok(!reasons.some((reason) => reason.startsWith("`h2`")), JSON.stringify(reasons));
 });
 
-test("where one side's rules set what a rule that names no class sets and outrank it, and the other's leave it unset, it isn't ranked: the row says what the classes give", () => {
-  // The reset's `* { margin: 0 }` lands on the p on both sides; the old classes leave margin unset, the new Module sets it.
+test("where one side's rules set what a rule that names no class sets and outrank it, and the other's leave it unset, it ranks unless it gives what the proof reads unset", () => {
+  // The reset's `* { margin: 0 }` lands on the p on both sides; the old classes leave margin unset, the new Module sets
+  // it. The proof reads an unset margin as nothing, so the reset ranks: the row says what the page shows.
   const oldSource = `export const a = <p className="font-bold">x</p>;\n`;
   const newSource = `import styles from "./Filled.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`;
   const report = verify(context, { file: file("Filled.tsx"), oldSource, newSource, moduleCss: [".c0 {\n  font-weight: 700;\n  margin: 1rem;\n}\n"], oldModuleCss: "" });
-  assert.ok(report.differences.some((row) => row.prop === "margin-top" && row.before === undefined && row.after === "16px"), JSON.stringify(report.differences));
+  assert.ok(report.differences.some((row) => row.prop === "margin-top" && row.before === "0" && row.after === "16px"), JSON.stringify(report.differences));
   // The reset's `border: 0 solid` reads by value: a Module that leaves the style to it, as the utility said it, proves.
   provedClean(convert(`export const a = <p className="border p-2">x</p>;\n`, "Framed.tsx").check());
 });
 
+test("the proof reads an unset property as the config's baseline gives it, and a base rule that outweighs the baseline ranks", async () => {
+  const config: MigrateConfig = { ...context.config, stylesheet: "test/.element-rules-base.tmp.css", baseline: { margin: "0" } };
+  const based = {
+    ...context,
+    config,
+    oracle: await loadOracle({ root, stylesheet: config.stylesheet }),
+    oldTables: readTokens([config.stylesheet], root, emptyTables()),
+  };
+  // A Module that leaves the margin to the baseline, as the config says one may.
+  const leaning = (source: string, name: string) => {
+    const draft = translate(based, file(name), source);
+    const moduleCss = draft.moduleCss.replace(/^[ \t]*margin-(?:bottom|block-end):[^;\n]*;\r?\n/gm, "");
+    return verify(based, { file: file(name), oldSource: source, newSource: draft.output, moduleCss: [moduleCss], oldModuleCss: draft.moduleBefore });
+  };
+  // `p { margin-bottom: 1rem }` in the base layer outweighs the baseline's `*`: mb-0 said 0 before, and the p says 16px after.
+  const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Based.tsx");
+  assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
+  assert.equal(own.proved, 0);
+  // The same on a p a parent's rule reaches.
+  const reached = leaning(`export const a = <div className="text-sm [&_p]:mb-0"><p>x</p></div>;\n`, "BasedReach.tsx");
+  assert.ok(reached.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(reached));
+  assert.equal(reached.proved, 0);
+  // Control: no base rule names a div, so the baseline gives it what mb-0 did.
+  provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "BasedDiv.tsx"));
+});
+
 test("an element with no class attribute has none: `:not([class])` lands on it; one a spread may pass leaves it open", () => {
-  // Before, the reset's `a:not([class])` beat the parent's utility on the a; after, the Module's `.c0 a` outranks it.
+  // Before, the stylesheet's `a:not([class])` beat the parent's utility on the a; after, the Module's `.c0 a` outranks it.
   const bare = convert(`export const a = <div className="[&_a]:underline"><a href="#">x</a></div>;\n`, "Bare.tsx").check();
   assert.ok(bare.differences.some((row) => /text-decoration/.test(row.prop) && row.before === "none"), JSON.stringify(bare));
   assert.equal(bare.proved, 0);

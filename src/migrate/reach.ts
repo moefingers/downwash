@@ -21,7 +21,7 @@ import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import type { Oracle } from "./oracle.ts";
 import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
-import { compareEntries, newValues, unset, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { BASELINE_ORDER, compareEntries, newValues, unsetReading, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -1135,10 +1135,11 @@ type Setters = Map<string, { entry: Entry; decl: Decl }[]>;
  * sets: it loses on a side where something setting it there outranks it and holds wherever it does, wins where nothing
  * does, and otherwise loses in the conditions of what does. It counts where that differs between the sides; where it
  * wins on both and sets a custom property the element's rules read; or where one side leaves the longhand unset, the
- * other's rules outrank it, and it gives otherwise than an unset longhand reads (unset). Every other rule landed for
- * certain alike that sets a longhand a counted one sets on its box is kept too, as it may outrank that one there. Each
- * rule left out gives both sides the same wherever it wins, and nothing where it loses: leaving it out changes no
- * comparison.
+ * other's rules outrank it, and it gives otherwise than the comparison reads an unset longhand there (`reading`: the
+ * project's base layer, the reset), or the comparison reads nothing there. Every other rule landed for certain alike
+ * that sets a longhand a counted one sets on its box is kept too, as it may outrank that one there. A rule left out
+ * gives both sides the same wherever it wins and nothing where it loses: leaving it out can never hide a difference, and
+ * can show one the page doesn't where it would win over rules that differ.
  */
 export function rankOn(
   pairs: RulePair[],
@@ -1146,6 +1147,7 @@ export function rankOn(
   entryOf: (rule: PlacedRule, landing: RuleLanding) => Entry,
   others: (side: "old" | "new", box: string) => Entry[],
   layers: LayerOrder | undefined,
+  reading: (longhand: string, box: string) => string | undefined,
 ): { old: Landed[]; new: Landed[] } {
   const boxes = new Map<string, { old: Setters; new: Setters; reads: Set<string> }>();
   /** The element's own rules on a box, per longhand they set, and the custom properties they read: read once per box. */
@@ -1181,13 +1183,16 @@ export function rankOn(
     if (over.some((setter) => holdsIn(setter.entry, entry))) return "loses";
     return JSON.stringify([...new Set(over.map((setter) => conditionKey(setter.entry)))].sort());
   };
-  /** Whether a declaration gives a longhand otherwise than the comparison reads it where nothing sets it (unset). */
-  const unlike = (decl: Decl, longhand: string): boolean => {
-    const fallback = unset(longhand);
-    if (fallback === undefined) return false;
+  /**
+   * Whether a declaration gives a longhand of a box otherwise than the comparison reads it where nothing sets it
+   * (`reading`): so wherever it reads nothing, or the declaration can't be read for that longhand alone.
+   */
+  const unlike = (decl: Decl, longhand: string, box: string): boolean => {
+    const fallback = reading(longhand, box);
+    if (fallback === undefined) return true;
     const parts = expand(canonical(decl.prop), decl.value).filter(([prop]) => longhandsOf(prop).includes(longhand));
     const value = parts.length === 1 && longhandsOf(parts[0]![0]).length === 1 ? parts[0]![1] : undefined;
-    return value === undefined || (value !== fallback && comparable(value) !== fallback);
+    return value === undefined || (value !== fallback && comparable(value) !== comparable(fallback));
   };
   const free = (status: string) => status === "unset" || status === "wins";
   const counts = (rule: PlacedRule, before: Landed, after: Landed) => {
@@ -1197,7 +1202,7 @@ export function rankOn(
         const x = fares(box.old, before.entry, decl, longhand);
         const y = fares(box.new, after.entry, decl, longhand);
         if (free(x) && free(y)) return longhand.startsWith("--") && box.reads.has(longhand);
-        if (x === "unset" || y === "unset") return unlike(decl, longhand);
+        if (x === "unset" || y === "unset") return unlike(decl, longhand, before.box);
         return x !== y;
       }),
     );
@@ -1814,6 +1819,8 @@ export function checkReach(input: ReachInput): ReachReport {
   const unproved = new Map<string, { line: number; reason: string; site?: string }>();
   /** The sites a difference or a row here is about. */
   const touched = new Set<number>();
+  /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
+  const reading = unsetReading(context.config);
   /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
   const report = (line: number, reason: string, view?: SiteView) => {
     if (view) touched.add(view.site.id);
@@ -1998,6 +2005,7 @@ export function checkReach(input: ReachInput): ReachReport {
         (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
         (side, box) => (box === "" ? others[side] : []),
         context.layers,
+        reading,
       );
       if ([...ranked.old, ...ranked.new].some((item) => item.counts && item.box === "" && touch(reaching, [item.entry]))) return true;
     }
@@ -2146,6 +2154,7 @@ export function checkReach(input: ReachInput): ReachReport {
         (rule, at) => boxed({ at: rule.at, states: [], subject: "", decls: rule.decls, order: rule.order, ...(rule.layer ? { layer: rule.layer } : {}) }, rule.weight, at.pseudo, rule.at, at.states, ELEMENT, false),
         (side, box) => boxes[side].get(box) ?? [],
         context.layers,
+        reading,
       );
       for (const pseudo of new Set([...boxes.old.keys(), ...boxes.new.keys()])) {
         const a = boxes.old.get(pseudo) ?? [];
@@ -2165,8 +2174,12 @@ export function checkReach(input: ReachInput): ReachReport {
         if (!groups.some(([x, gx], i) => groups.some(([y, gy], j) => i < j && (reaching(x) || reaching(y)) && touch(gx, gy)))) continue;
         const text = combos.map((combo, index) => `${sources[index] === element.site ? "" : `L${sources[index]!.line}: `}${combo.text}`).join(" | ");
         // As verify compares an element, a held utility valued as the old side values it. A change the ledger
-        // allows passes, uncounted here: the sites' own comparisons count theirs.
-        const compared = compareRanked((oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues), here);
+        // allows passes, uncounted here: the sites' own comparisons count theirs. The project's base layer stands where
+        // verify puts it, as one box of no weight.
+        const compared = compareRanked(
+          (oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, BASELINE_ORDER + SHIFT),
+          here,
+        );
         const result = compared.result;
         for (const row of compared.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
         for (const when of result.cut) cut.set(conditionKey(when), when);
