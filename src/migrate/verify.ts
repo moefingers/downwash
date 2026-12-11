@@ -6,7 +6,20 @@ import { readFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
 import { cascadeWinners, conditionKey, conditionsOf, bySubject, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
-import { globalsUnwrapped, kindOf, localMentions, readModule, readStylesheet, withoutGlobals, type Apply, type ModuleRules, type TokenTables, type UnreadImport } from "../css/sheet.ts";
+import {
+  globalsUnwrapped,
+  kindOf,
+  localMentions,
+  moduleClass,
+  packageSheet,
+  readModule,
+  readStylesheet,
+  withoutGlobals,
+  type Apply,
+  type ModuleRules,
+  type TokenTables,
+  type UnreadImport,
+} from "../css/sheet.ts";
 import { specificity } from "../css/selector.ts";
 import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
 import { longhandChanges } from "../css/longhands.ts";
@@ -685,6 +698,23 @@ function moduleImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateC
   return out;
 }
 
+/**
+ * Every stylesheet a file brings onto the page, in import order: a Module however it's imported (a default, a namespace,
+ * names, for its own sake), and a plain sheet (`import "./x.css"`); `path` undefined where it can't be found.
+ */
+function cssImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateConfig, dir: string): { spec: string; path: string | undefined }[] {
+  const out: { spec: string; path: string | undefined }[] = [];
+  for (const statement of sourceFile.statements) {
+    if (!t.isImportDeclaration(statement) || !t.isStringLiteral(statement.moduleSpecifier) || statement.importClause?.isTypeOnly) continue;
+    const spec = statement.moduleSpecifier.text;
+    if (!/\.css(?:[?#].*)?$/.test(spec)) continue;
+    // A package's sheet, where it's no alias's, as a bundler resolves it.
+    const bare = !spec.startsWith(".") && !spec.startsWith("/");
+    out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined) });
+  }
+  return out;
+}
+
 /** The Modules whose texts verify is given for a file: each it imports by a relative path, and its own by any path, in import order. */
 function givenModules(imports: ModuleImport[], ownPath: string): string[] {
   return imports.flatMap((row) => (row.path !== undefined && (row.spec.startsWith(".") || row.path === ownPath) ? [row.path] : []));
@@ -974,11 +1004,24 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   for (const rules of modules) structure.push(...strayLocals(rules, namedBefore));
 
   const sheets = new Map<string, Sheet | null>();
-  /** A Module by its path: the text given for it, else its file; the sheets it imports read with it. */
+  /**
+   * A Module by its path: the text given for it, else its file; the sheets it imports read with it. A plain sheet the
+   * file imports (`import "./x.css"`) is read as the stylesheet is, its classes global; one that can't be read is null.
+   */
   const sheetAt = (path: string): Sheet | undefined => {
     if (!sheets.has(path)) {
-      const text = textAt.get(path) ?? (kindOf(path) === "file" ? readFileSync(path, "utf8") : undefined);
-      sheets.set(path, text === undefined ? null : { rules: readModule(text, moduleAt(config, path)), dir: dirname(path) });
+      if (!path.endsWith(".module.css") && !textAt.has(path)) {
+        let rules: ModuleRules | undefined;
+        try {
+          rules = kindOf(path) === "file" ? readStylesheet(path, config.root, rootOptions(config), applyFor(context)) : undefined;
+        } catch {
+          rules = undefined;
+        }
+        sheets.set(path, rules ? { rules, dir: dirname(path) } : null);
+      } else {
+        const text = textAt.get(path) ?? (kindOf(path) === "file" ? readFileSync(path, "utf8") : undefined);
+        sheets.set(path, text === undefined ? null : { rules: readModule(text, moduleAt(config, path)), dir: dirname(path) });
+      }
     }
     return sheets.get(path) ?? undefined;
   };
@@ -993,11 +1036,13 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
    * imports moved are compared in the order each loads them. Every sheet either side reads is read here,
    * before any comparison, so its layers are known.
    */
-  const documentOrder = (side: Side, imports: ModuleImport[]): Map<string, number> => {
+  const stylesheetPath = resolve(config.root, config.stylesheet);
+  const documentOrder = (side: Side, imports: { path: string | undefined }[]): Map<string, number> => {
     const placed = new Map<string, number>();
     const visiting = new Set<string>();
     const place = (path: string | undefined) => {
-      if (!path || placed.has(path) || visiting.has(path)) return;
+      // The project's stylesheet, imported by the file too, already stands first.
+      if (!path || path === stylesheetPath || placed.has(path) || visiting.has(path)) return;
       visiting.add(path);
       const sheet = sheetOn(side, path);
       for (const list of sheet?.rules.composes.values() ?? []) {
@@ -1008,8 +1053,24 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     for (const row of imports) place(row.path);
     return placed;
   };
-  const offsets: Record<Side, Map<string, number>> = { new: documentOrder("new", newImports), old: documentOrder("old", oldImports) };
+  // Every sheet each side's file brings, a Module however it's imported and a plain sheet, where its import stands.
+  const sheetImports = { new: cssImports(t, newFile, config, dir), old: cssImports(t, oldFile, config, dir) };
+  const offsets: Record<Side, Map<string, number>> = { new: documentOrder("new", sheetImports.new), old: documentOrder("old", sheetImports.old) };
+  // A sheet the file brings that can't be read could hold rules that name no class, for any element here.
+  const unreadSheets = new Set<string>();
+  for (const side of ["old", "new"] as const) {
+    for (const { spec, path } of sheetImports[side]) {
+      if (path === stylesheetPath) continue;
+      if (path === undefined) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't find that sheet, and rules in it that name no class could style any element here`);
+      else if (!sheetOn(side, path)) unreadSheets.add(`import "${spec}" isn't read: no file there it can read, and rules in it that name no class could style any element here`);
+    }
+  }
+  for (const reason of unreadSheets) unproved.push({ line: 0, reason });
   const global = globalSheet(context);
+  // What a plugin, or a JS config's plugins, add to the base layer lands on elements by their tag: not read here.
+  for (const plugin of global?.plugins ?? []) {
+    unproved.push({ line: 0, reason: `${plugin} in ${relative(config.root, stylesheetPath).split(sep).join("/")} can add rules to the base layer that this proof doesn't read: what they give each element can't be compared` });
+  }
   // A sheet the stylesheet or the token sheets import from the root, held by neither the project's root nor
   // its public folder, is missing on both sides. Those sheets apply to the whole page: it could declare layers,
   // which rank every layered rule, style any class kept as written, or set any token, so it's said for every
@@ -1061,7 +1122,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const landerFor = (place: Place | undefined) => {
     const landings = new Map<string, RuleLanding | false>();
     return (rule: PlacedRule, classes: Classes | undefined): RuleLanding | false => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
+      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : rule.selector;
       let found = landings.get(key);
       if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout.parents)));
       return found;
@@ -1200,6 +1261,27 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     }
     const ownEntries = (sheet.rules.byClass.get(name) ?? []).map((entry) => ({ ...entry, order: offset + entry.order }));
     return { entries: [...composed, ...ownEntries], others, unread };
+  };
+
+  /**
+   * The Module classes a combination's reads put on the element, each marked as its sheet's (moduleClass): what each
+   * composes too, from its own sheet or another; where it reads a sheet by a key, or into a class, any of that sheet's.
+   */
+  const moduleClassesOf = (side: Side, reads: { classes: ModuleClass[]; keyed: { binding: string }[]; nested: { binding: string }[] }): string[] => {
+    const imports = side === "old" ? oldImports : newImports;
+    const out = new Set<string>();
+    const add = (path: string | undefined, name: string) => {
+      if (path === undefined || out.has(moduleClass(path, name))) return;
+      out.add(moduleClass(path, name));
+      const sheet = sheetOn(side, path);
+      for (const reference of sheet?.rules.composes.get(name) ?? []) add(reference.from ? sheetPath(config, reference.from, sheet!.dir) : path, reference.name);
+    };
+    for (const { binding, name } of reads.classes) add(pathOf(imports, binding), name);
+    for (const { binding } of [...reads.keyed, ...reads.nested]) {
+      const path = pathOf(imports, binding);
+      if (path !== undefined) out.add(moduleClass(path, "*"));
+    }
+    return [...out];
   };
 
   const project = projectClasses(config);
@@ -1366,7 +1448,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
       // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. A spread
       // after the className may pass another, or none: unknown where both sides' own agree, else each side's own
-      // (spreadPresence).
+      // (spreadPresence). A Module's own class, as a rule that names no class marks it, is the sheet's it's read from.
       const overridden = place?.element.spreadOverClass === true;
       const ownPresent = { old: oldPresent[index] ?? "unknown", new: newPresent[index] ?? "unknown" } as const;
       const presentOn = (side: Side) => (overridden ? spreadPresence(ownPresent.old, ownPresent.new, side) : ownPresent[side]);
@@ -1376,12 +1458,14 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
           open: overridden || passedBefore.length + built.length > 0,
           hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
           present: presentOn("old"),
+          modules: moduleClassesOf("old", before),
         },
         new: {
           words: [...stayed, ...plainAfter],
           open: overridden || passedAfter.length + built.length > 0,
           hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
           present: presentOn("new"),
+          modules: moduleClassesOf("new", after),
         },
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
@@ -1489,6 +1573,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
             [...global.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")))),
       ),
     isStyleRead,
+    moduleClasses: moduleClassesOf,
     elementRules: { pairs, unread: unreadRules },
   });
   differences.push(...reach.differences);

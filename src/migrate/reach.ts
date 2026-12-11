@@ -318,6 +318,8 @@ interface Side {
   hashed: boolean;
   /** Whether it writes a class attribute at all (sites.ts presences). */
   present: Presence;
+  /** The Module classes it reads, each marked as its sheet's (ReachInput.moduleClasses). */
+  modules: string[];
   /**
    * Why some of its rules can't all be known: a sheet its Module classes' Modules import that wasn't read, a
    * class neither the project's stylesheet nor Tailwind defines.
@@ -375,6 +377,8 @@ export interface ReachInput {
   projectReaches: (start: string) => boolean;
   /** Whether an opaque part of one side's tree reads a Module, as the names where it stands (`at`) are bound. */
   isStyleRead: (text: string, side: "old" | "new", at?: number) => boolean;
+  /** The Module classes a combination's reads put on the element, each marked as its sheet's (moduleClass), what they compose included. */
+  moduleClasses: (side: "old" | "new", reads: { classes: { binding: string; name: string }[]; keyed: { binding: string }[]; nested: { binding: string }[] }) => string[];
   /** The rules that name no class the sides' documents load, paired (pairRules), and those with an at-rule this reader doesn't read. */
   elementRules: { pairs: RulePair[]; unread: PlacedRule[] };
 }
@@ -455,23 +459,24 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const { whole, built } = splitBuilt(combo);
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
     // Each word's rules from the project's stylesheet, Tailwind's name or not, as verify reads them.
-    const sideOf = (tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, hashed: boolean, present: Presence): Side => {
+    const sideOf = (side: "old" | "new", tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, reads: typeof before): Side => {
       const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word));
       return {
         tokens,
         extra: [...found.flatMap((row) => row.entries), ...module.entries],
         words: all,
         open: open || built.length > 0,
-        hashed,
-        present,
+        hashed: reads.classes.length > 0,
+        present: present[side][index] ?? "unknown",
+        modules: input.moduleClasses(side, reads),
         unknown: [...module.unread, ...found.flatMap((row) => (row.unknown ? [row.unknown] : []))],
         built,
       };
     };
     const view: Combo = {
       text,
-      old: sideOf(words.filter(known), words, oldModule, opaqueOld, before.classes.length > 0, present.old[index] ?? "unknown"),
-      new: sideOf(stayed, [...stayed, ...keptNew], newModule, opaqueNew, after.classes.length > 0, present.new[index] ?? "unknown"),
+      old: sideOf("old", words.filter(known), words, oldModule, opaqueOld, before),
+      new: sideOf("new", stayed, [...stayed, ...keptNew], newModule, opaqueNew, after),
     };
     const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
     if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra) || view.old.present !== view.new.present) changed = true;
@@ -732,7 +737,15 @@ export interface Classes {
    * site, none, or unknown where a spread may pass one. Present unless said.
    */
   present?: Presence;
+  /**
+   * The Module classes it reads, each marked as its sheet's (moduleClass), what it composes included; `*@m<sheet>` where
+   * it reads a sheet's classes by a key it can't read (any of them).
+   */
+  modules?: string[];
 }
+
+/** A Module's own class, marked as its sheet's (moduleClass): its name and the sheet's mark. */
+const MODULE_CLASS = /^(.*)@m([^@]+)$/;
 
 /**
  * Whether an element with a spread written after its className has a class attribute, on one side: unknown where the
@@ -855,6 +868,12 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     if (!classes) return "unknown";
     if (classes.present === false) return false;
     const name = simple.slice(1).replace(/\\(.)/g, "$1");
+    // A Module's own class: on the element where it reads that class from that sheet, never as one of its words.
+    const own = MODULE_CLASS.exec(name);
+    if (own) {
+      if (classes.modules?.includes(name)) return true;
+      return classes.open || classes.modules?.includes(`*@m${own[2]}`) ? "unknown" : false;
+    }
     if (classes.words.includes(name)) return true;
     return classes.open ? "unknown" : false;
   }
@@ -1158,7 +1177,7 @@ export function pairRules(old: PlacedRule[], next: PlacedRule[]): RulePair[] {
     return {
       ...(before ? { old: before } : {}),
       ...(after ? { new: after } : {}),
-      selector: rule.selector,
+      selector: rule.written ?? rule.selector,
       longhands: new Set(rule.decls.flatMap((decl) => longhandsOf(decl.prop))),
       byClass: /class|\./i.test(rule.selector),
     };
@@ -1171,7 +1190,7 @@ export function pairRules(old: PlacedRule[], next: PlacedRule[]): RulePair[] {
 
 /** Why a rule that names no class, with an at-rule this reader doesn't read in or around it, leaves an element unproved. */
 export function unreadReason(rule: ElementRule, element = "the element"): string {
-  return `${rule.unread} isn't read here, so what \`${rule.selector}\` gives ${element} can't be compared`;
+  return `${rule.unread} isn't read here, so what \`${rule.written ?? rule.selector}\` gives ${element} can't be compared`;
 }
 
 /** A rule that names no class as it lands on one side: the entry it ranks as, its box, whether it counts itself, and why only the page around says, where that's so. */
@@ -2120,7 +2139,7 @@ export function checkReach(input: ReachInput): ReachReport {
     // Rules that name no class may land on it: each read once, and once per side's classes for one that turns on them.
     const landings = new Map<string, RuleLanding | false>();
     const landedOn = (rule: PlacedRule, classes: Classes | undefined) => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
+      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : rule.selector;
       let found = landings.get(key);
       if (found === undefined) landings.set(key, (found = landOn(rule.selector, { element, exact: true }, classes, parents)));
       return found;
@@ -2169,6 +2188,7 @@ export function checkReach(input: ReachInput): ReachReport {
               open: own.open || element.spreadOverClass === true,
               hashed: own.hashed,
               present: element.spreadOverClass ? spreadPresence(combos[ownIndex]!.old.present, combos[ownIndex]!.new.present, side) : own.present,
+              modules: own.modules,
             };
         classesOn[side] = classes;
         if (ownIndex >= 0) {

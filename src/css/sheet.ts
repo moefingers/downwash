@@ -259,8 +259,13 @@ export interface OtherRule {
  * element it matches, wherever that is.
  */
 export interface ElementRule {
-  /** The selector as written: in a Module, `:global(…)` kept. */
+  /**
+   * The selector as the proof matches it: as written, `:global(…)` kept, and in a Module each of its own classes marked
+   * as that sheet's (moduleClass: `.lead` is `.lead\@m3`), as the bundler writes a name of its own for it.
+   */
   selector: string;
+  /** The selector as written, where `selector` marks a Module's own classes. */
+  written?: string;
   at: string[];
   layer?: string;
   decls: Decl[];
@@ -306,6 +311,8 @@ export interface ModuleRules extends NotRead {
    * depth it's imported, or after an import of it that can't be read. Undefined where the sheet brings no reset.
    */
   afterReset?: number;
+  /** Each `@plugin` and `@config` the sheet names, as written: what they add to the base layer isn't read. readStylesheet fills it. */
+  plugins?: string[];
 }
 
 /** The places Tailwind's utilities take in a sheet's order (ModuleRules.utilitiesAt). */
@@ -350,16 +357,48 @@ function sheetId(file: string | undefined): string {
 }
 
 /**
- * A selector with each alternative of an `:is()`, `:where()` or `:matches()` that names a class taken out, where one
- * that names none stays, and, with `words` (a global sheet, whose classes are the words in class attributes), each
- * `:not()` and `:has()` taken out whole: what it must match on an element that has none of those classes. A class
- * a rule rules out, or asks of another element, is one an element without it matches it with; a Module's own class is
- * a name its bundler writes, so where it's ruled out on an element can't be read from the element's words.
+ * A Module's own class as an element rule's selector names it, marked as that sheet's (ElementRule.selector): what an
+ * element reading that class from that sheet carries (verify reads it so), never one of the project's words.
  */
-function withoutClassAlternatives(selector: string, named: (text: string) => string[], words: boolean): string {
+export function moduleClass(file: string | undefined, name: string): string {
+  return `${name}@m${file === undefined ? "?" : sheetId(file)}`;
+}
+
+/** A Module's selector with each of its own classes marked as the sheet's (moduleClass); `:global(…)` and attribute values left alone. */
+function markedLocal(selector: string, file: string | undefined): string {
+  const id = file === undefined ? "?" : sheetId(file);
   let out = "";
   for (let i = 0; i < selector.length; ) {
-    const head = (words ? /^:(?:is|where|matches|not|has)\(/i : /^:(?:is|where|matches)\(/i).exec(selector.slice(i));
+    const rest = selector.slice(i);
+    const global = /^:global\(/i.exec(rest);
+    const end = global ? closingParen(selector, i + global[0].length - 1) + 1 : rest.startsWith("[") ? selector.indexOf("]", i) + 1 : -1;
+    if (global || rest.startsWith("[")) {
+      const stop = end > 0 ? end : selector.length;
+      out += selector.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    const name = /^\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/.exec(rest);
+    if (name) {
+      out += `${name[0]}\\@m${id}`;
+      i += name[0].length;
+      continue;
+    }
+    out += selector[i];
+    i++;
+  }
+  return out;
+}
+
+/**
+ * A selector with each alternative of an `:is()`, `:where()` or `:matches()` that names a class taken out, where one
+ * that names none stays, and each `:not()` and `:has()` taken out whole: what it must match on an element that has none
+ * of those classes. A class a rule rules out, or asks of another element, is one an element without it matches it with.
+ */
+function withoutClassAlternatives(selector: string, named: (text: string) => string[]): string {
+  let out = "";
+  for (let i = 0; i < selector.length; ) {
+    const head = /^:(?:is|where|matches|not|has)\(/i.exec(selector.slice(i));
     if (!head) {
       out += selector[i];
       i++;
@@ -373,7 +412,7 @@ function withoutClassAlternatives(selector: string, named: (text: string) => str
       continue;
     }
     const kept = splitTopLevel(selector.slice(open + 1, close), ",")
-      .map((alternative) => withoutClassAlternatives(alternative, named, words))
+      .map((alternative) => withoutClassAlternatives(alternative, named))
       .filter((alternative) => named(alternative).length === 0);
     out += kept.length > 0 ? `${head[0]}${kept.join(", ")})` : selector.slice(i, close + 1);
     i = close + 1;
@@ -783,6 +822,8 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   let order = 0;
   /** Where Tailwind writes its utilities, and where the rules after the reset start (ModuleRules). */
   const places: Pick<ModuleRules, "utilitiesAt" | "afterReset"> = {};
+  /** Each `@plugin` and `@config` the sheet names (ModuleRules.plugins). */
+  const plugins: string[] = [];
   /** Tailwind's utilities take their places here, once. */
   const placeUtilities = () => {
     if (places.utilitiesAt !== undefined) return;
@@ -825,7 +866,12 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const within = (layer: string | undefined, name: string) => (layer ? `${layer}.${name}` : name);
   const named = (selector: string) => localClasses(options.global ? globalsUnwrapped(selector) : selector);
   /** Whether a selector can match an element that has no class it names: it names none outside a `:is()` alternative. */
-  const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named, options.global === true)).length === 0;
+  const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named)).length === 0;
+  /** A rule that names no class, its selector as the proof matches it: in a Module, each of its own classes marked as the sheet's. */
+  const element = (rule: ElementRule, from: string | undefined) => {
+    const selector = options.global ? rule.selector : markedLocal(rule.selector, from);
+    elementRules.push(selector === rule.selector ? rule : { ...rule, selector, written: rule.selector });
+  };
 
   const add = (name: string, at: string[], layer: string | undefined, selector: string, decls: Decl[]) => {
     if (decls.length === 0) return;
@@ -869,7 +915,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const visitElement = (nodes: ChildNode[], at: string[], layer: string | undefined, selector: string, from: string | undefined) => {
     const decls: Decl[] = [];
     const flush = () => {
-      if (decls.length > 0) elementRules.push({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ });
+      if (decls.length > 0) element({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ }, from);
     };
     for (const node of nodes) {
       if (node.type === "decl") {
@@ -900,11 +946,11 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           flush();
           for (const entry of options.apply(rule.params)!) {
             const written = writeSelector(entry.states, entry.subject).replaceAll("&", selector);
-            elementRules.push({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ });
+            element({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ }, from);
           }
         } else if (!INERT.has(rule.name)) {
           flush();
-          elementRules.push({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` });
+          element({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` }, from);
         }
       }
     }
@@ -987,6 +1033,9 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             }
             if (places.afterReset === undefined) places.afterReset = order;
           }
+        } else if ((rule.name === "plugin" || rule.name === "config") && !name) {
+          // What a plugin, or a JS config's plugins, add to the base layer isn't in any sheet read here.
+          plugins.push(`@${rule.name} ${rule.params}`);
         } else if (rule.name === "tailwind" && /^utilities\b/.test(rule.params.trim())) {
           // Where Tailwind writes its utilities, in its own order.
           placeUtilities();
@@ -1051,7 +1100,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
               }
             };
             collect(rule.nodes ?? [], undefined);
-            for (const each of selectors) elementRules.push({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head });
+            for (const each of selectors) element({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head }, from);
           }
         }
       }
@@ -1059,7 +1108,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
     flush();
   };
   visit(parse(text, file), [], undefined, null, "&", file);
-  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules, ...places };
+  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules, ...places, ...(plugins.length > 0 ? { plugins } : {}) };
 }
 
 /** Where a Module's file is, so the sheets it imports are read with it: its path, the project's root, and RootOptions. */
@@ -1090,6 +1139,11 @@ export function readModule(text: string, at?: ModuleAt): ModuleRules {
     return path;
   };
   return withNotRead(readSheet(text, at.file, { importFrom, unread: (row) => notRead.unread.push(row) }), notRead);
+}
+
+/** A package's stylesheet, as a CSS bundler resolves a bare import (resolveStyle); null where none is found. */
+export function packageSheet(spec: string, root: string): string | null {
+  return resolveStyle(spec, root);
 }
 
 /** A package's stylesheet, as a CSS bundler resolves a bare import: the package's `style` entry. */

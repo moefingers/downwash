@@ -70,6 +70,8 @@ const SHEETS: Record<string, string> = {
   ".element-rules-tw.tmp.css": `@import "tailwindcss";\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
   // Tailwind's theme and utilities without its reset, and a base rule of no weight.
   ".element-rules-bare.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss/theme.css" layer(theme);\n@import "tailwindcss/utilities.css" layer(utilities);\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
+  // A plugin, whose base styles no sheet here holds.
+  ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
   ".element-rules-legacy.tmp.css": `@layer theme, base, components, utilities;\n@import "./.element-rules-legacy-part.tmp.css";\n@import "tailwindcss";\n`,
   ".element-rules-legacy-part.tmp.css": "@layer utilities {\n  [data-tone] { margin-bottom: 1rem; }\n}\n",
@@ -465,6 +467,54 @@ test("a rule in the stylesheet naming a class inside :not() or :has() ranks on a
   // What `:has(.mark)` asks of the elements inside is the page's to say: a condition, compared both ways.
   const mark = convert(`export const a = <ins className="font-bold">x</ins>;\n`, "Marked.tsx").check();
   assert.ok(mark.differences.some((row) => row.prop === "font-weight" && /has\(\.mark\)/.test(row.condition)), JSON.stringify(mark));
+});
+
+test("a Module's rule naming its own class inside :not() ranks on an element that reads no such class from it", () => {
+  writeFileSync(file("Lining.module.css"), "@layer components {\n  p:not(.lead) {\n    margin-bottom: 0;\n  }\n}\n.lead {\n  font-style: normal;\n}\n");
+  const layered = { ...context, config: { ...context.config, layers: [{ match: /Linings/, layer: "components" }] } };
+  // Before, mb-4 (utilities) beat `p:not(.lead)` (components); after, the Module's .c0, a layer down too, loses to its weight.
+  const report = convert(`import lining from "./Lining.module.css";\nexport const a = <p className="mb-4">x</p>;\n`, "Linings.tsx", layered).check();
+  assert.ok(report.differences.some((row) => row.prop === "margin-bottom" && row.before === "16px" && row.after === "0"), JSON.stringify(report));
+  // Control: an element that reads .lead from that Module carries it, and the rule lands on neither side.
+  const lead = verify(layered, {
+    file: file("Linings2.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport lining from "./Lining.module.css";\nexport const a = <p className={cn(lining.lead, "mb-4")}>x</p>;\n`,
+    newSource: `import { cn } from "./cn";\nimport lining from "./Lining.module.css";\nimport styles from "./Linings2.module.css";\nexport const a = <p className={cn(lining.lead, styles.c0)}>x</p>;\n`,
+    moduleCss: ["@layer components {\n  .c0 {\n    margin-bottom: 1rem;\n  }\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(!lead.differences.some((row) => row.prop === "margin-bottom"), JSON.stringify(lead));
+});
+
+test("a sheet the file loads for its own sake, or a Module by a namespace, ranks where its import stands; one that can't be read is said", () => {
+  writeFileSync(file("Plain.css"), "[data-kind] {\n  font-weight: 900;\n}\n");
+  writeFileSync(file("Kit.module.css"), "[data-mode] {\n  font-weight: 900;\n}\n");
+  const loaded = (head: string, attribute: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `${head}export const a = <p ${attribute}="x" className="font-bold">x</p>;\n`,
+      newSource: `${head}import styles from "./${name}.module.css";\nexport const a = <p ${attribute}="x" className={styles.c0}>x</p>;\n`,
+      moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+      oldModuleCss: "",
+    });
+  // Each rule beat font-bold before; the Module the file imports after it beats it after.
+  for (const report of [loaded(`import "./Plain.css";\n`, "data-kind", "Plained"), loaded(`import * as kit from "./Kit.module.css";\n`, "data-mode", "Kitted")]) {
+    assert.ok(report.differences.some((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700"), JSON.stringify(report));
+  }
+  const gone = loaded(`import "./Gone.css";\n`, "data-kind", "Goner");
+  assert.ok(gone.unproved.some((row) => /^import "\.\/Gone\.css" isn't read/.test(row.reason)), JSON.stringify(gone.unproved));
+});
+
+test("a plugin's base styles, which no sheet here holds, leave the file unproved", () => {
+  const plugged = { ...context, config: { ...context.config, stylesheet: "test/.element-rules-plugin.tmp.css" } };
+  const report = verify(plugged, {
+    file: file("Plugged.tsx"),
+    oldSource: `export const a = <p className="font-bold">x</p>;\n`,
+    newSource: `import styles from "./Plugged.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`,
+    moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(report.unproved.some((row) => row.reason.startsWith(`@plugin "@example/forms" in test/.element-rules-plugin.tmp.css can add rules to the base layer`)), JSON.stringify(report.unproved));
 });
 
 test("a top-level at-rule this reader doesn't read is kept, through each rule in it that names no class", () => {
