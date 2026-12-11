@@ -11,8 +11,8 @@ import { specificity } from "../src/css/selector.ts";
 import { emptyTables, readModule, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
 import { translate } from "../src/migrate/translate.ts";
-import { verify, type VerifyReport } from "../src/migrate/verify.ts";
-import type { MigrateConfig } from "../src/migrate/config.ts";
+import { projectUnproved, verify, type VerifyReport } from "../src/migrate/verify.ts";
+import { settleProject, type AcceptRequest, type MigrateConfig } from "../src/migrate/config.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const scratch = mkdtempSync(join(tmpdir(), "downwash-element-rules-"));
@@ -293,6 +293,8 @@ test("the baseline stands right after the import that brings the reset: a base r
   const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Imported.tsx");
   assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
   assert.equal(own.proved, 0);
+  // The reset's place is read: the package's stylesheet writes it.
+  assert.ok(!own.unproved.some((row) => /brings no Tailwind reset/.test(row.reason)), JSON.stringify(own.unproved));
   const reached = leaning(`export const a = <div className="text-sm [&_p]:mb-0"><p>x</p></div>;\n`, "ImportedReach.tsx");
   assert.ok(reached.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(reached));
   // Control: no base rule but the `*` names a div, and it and the baseline give what mb-0 did.
@@ -305,6 +307,7 @@ test("the baseline stands right after the reset however deep the sheet that impo
   const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Nested.tsx");
   assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
   assert.equal(own.proved, 0);
+  assert.ok(!own.unproved.some((row) => /brings no Tailwind reset/.test(row.reason)), JSON.stringify(own.unproved));
   const reached = leaning(`export const a = <div className="text-sm [&_p]:mb-0"><p>x</p></div>;\n`, "NestedReach.tsx");
   assert.ok(reached.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(reached));
 });
@@ -505,16 +508,35 @@ test("a sheet the file loads for its own sake, or a Module by a namespace, ranks
   assert.ok(gone.unproved.some((row) => /^import "\.\/Gone\.css" isn't read/.test(row.reason)), JSON.stringify(gone.unproved));
 });
 
-test("a plugin's base styles, which no sheet here holds, leave the file unproved", () => {
+test("a plugin's base styles, which no sheet here holds, are one row about the project, open until a person accepts it", () => {
   const plugged = { ...context, config: { ...context.config, stylesheet: "test/.element-rules-plugin.tmp.css" } };
-  const report = verify(plugged, {
-    file: file("Plugged.tsx"),
-    oldSource: `export const a = <p className="font-bold">x</p>;\n`,
-    newSource: `import styles from "./Plugged.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`,
-    moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
-    oldModuleCss: "",
-  });
-  assert.ok(report.unproved.some((row) => row.reason.startsWith(`@plugin "@example/forms" in test/.element-rules-plugin.tmp.css can add rules to the base layer`)), JSON.stringify(report.unproved));
+  const proof = (using: typeof plugged) =>
+    verify(using, {
+      file: file("Plugged.tsx"),
+      oldSource: `export const a = <p className="font-bold">x</p>;\n`,
+      newSource: `import styles from "./Plugged.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`,
+      moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+      oldModuleCss: "",
+    });
+  // One row, keyed to the `@plugin` line of the stylesheet; each file's own rows stay as they are.
+  const rows = projectUnproved(plugged);
+  assert.deepEqual(
+    rows.map((row) => [row.file, row.line, row.site]),
+    [["test/.element-rules-plugin.tmp.css", 3, `@plugin "@example/forms"`]],
+  );
+  assert.match(rows[0]!.reason, /a plugin's base styles aren't read here, so each file's proof assumes it adds none/);
+  provedClean(proof(plugged));
+  // Not accepted: it stands open.
+  const open = settleProject(plugged.config, ts, rows);
+  assert.deepEqual([open.open.length, open.accepted.length], [1, 0]);
+  // Accepted with a person's reason: settled, and the file proves as before.
+  const accepting = {
+    ...plugged,
+    config: { ...plugged.config, accept: (request: AcceptRequest) => (request.sites[0] === `@plugin "@example/forms"` ? "forms styles inputs this project doesn't render here" : undefined) },
+  };
+  const settled = settleProject(accepting.config, ts, projectUnproved(accepting));
+  assert.deepEqual([settled.open.length, settled.accepted.map((row) => row.accepted)], [0, ["forms styles inputs this project doesn't render here"]]);
+  provedClean(proof(accepting));
 });
 
 test("a top-level at-rule this reader doesn't read is kept, through each rule in it that names no class", () => {

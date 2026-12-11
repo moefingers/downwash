@@ -205,6 +205,25 @@ export function settleUnproved<Row extends { line: number; reason: string; kind?
   return { accepted, open };
 }
 
+/**
+ * The project's rows (verify's projectUnproved) put to the config's `accept`, each as a row about the sheet and the line
+ * that say it, keyed to the at-rule as written: those a person gave a reason for, and those still open.
+ */
+export function settleProject<Row extends { file: string; line: number; reason: string; site: string }>(
+  config: MigrateConfig,
+  typescript: typeof ts,
+  rows: Row[],
+): { accepted: (Row & { accepted: string })[]; open: Row[] } {
+  const accepted: (Row & { accepted: string })[] = [];
+  const open: Row[] = [];
+  for (const row of rows) {
+    const settled = settleUnproved(config, typescript, { file: row.file, source: "", unproved: [row] });
+    accepted.push(...settled.accepted);
+    open.push(...settled.open);
+  }
+  return { accepted, open };
+}
+
 /** Whether a ledger row's property names this one: a name by the property it is (an alias is the property it names), a pattern as written. */
 export function matchesProp(pattern: string | RegExp, prop: string): boolean {
   return typeof pattern === "string" ? pattern === prop || canonical(pattern) === canonical(prop) : pattern.test(prop);

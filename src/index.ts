@@ -12,7 +12,7 @@ export {
   type TokenTables,
   type UnreadImport,
 } from "./css/sheet.ts";
-export { settleUnproved, siteKey, type AcceptRequest, type LedgerEntry, type MigrateConfig, type SharedRule } from "./migrate/config.ts";
+export { settleProject, settleUnproved, siteKey, type AcceptRequest, type LedgerEntry, type MigrateConfig, type SharedRule } from "./migrate/config.ts";
 export { loadFrom, loadMerge, loadOracle, type MergeSource, type Oracle } from "./migrate/oracle.ts";
 export {
   translate,
@@ -28,8 +28,10 @@ export { applyNames, nameFlags, nameProblems, namingRequest, reuseNames, type Na
 export {
   compare,
   compareStructure,
+  projectUnproved,
   verify,
   type Difference,
+  type ProjectRow,
   type Theme,
   type VerifyContext,
   type VerifyInput,

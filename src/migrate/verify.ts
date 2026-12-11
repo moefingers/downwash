@@ -135,6 +135,31 @@ export function baselinePlaces(context: VerifyContext, start = GLOBAL_ORDER, end
 /** Why a site whose comparison turns on where the baseline stands, where that can't be read, is unproved. */
 export const BASELINE_UNPLACED = "the stylesheet brings no Tailwind reset, so where `baseline`'s `*` rule stands among its base rules can't be read, and that changes what wins here";
 
+/** A row about the project rather than one file: what each proof assumes until a person accepts it (`accept`). */
+export interface ProjectRow {
+  /** The sheet that says it, from the root, `/`-separated. */
+  file: string;
+  line: number;
+  /** What the row is keyed to, as `accept` is asked about it: the at-rule as written (`@plugin "@tailwindcss/forms"`). */
+  site: string;
+  reason: string;
+}
+
+/**
+ * The rows about the project its files' proofs share: each `@plugin` and `@config` the stylesheet names, as a plugin
+ * can add rules to the base layer that no sheet the proof reads holds. Each proof assumes it adds none; while a row
+ * stands open, no run is proved, though each file's own rows stay as they are.
+ */
+export function projectUnproved(context: VerifyContext): ProjectRow[] {
+  const { root } = context.config;
+  return (globalSheet(context)?.plugins ?? []).map(({ text, file, line }) => ({
+    file: relative(root, file).split(sep).join("/"),
+    line,
+    site: text,
+    reason: `${text}: a plugin's base styles aren't read here, so each file's proof assumes it adds none`,
+  }));
+}
+
 /** A comparison's differences as one text: two comparisons that say the same. */
 export function sameRows(comparison: Comparison): string {
   return JSON.stringify(comparison.differences.map((row) => [row.theme, row.condition, row.subject, row.prop, row.before, row.after]));
@@ -1067,10 +1092,6 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   }
   for (const reason of unreadSheets) unproved.push({ line: 0, reason });
   const global = globalSheet(context);
-  // What a plugin, or a JS config's plugins, add to the base layer lands on elements by their tag: not read here.
-  for (const plugin of global?.plugins ?? []) {
-    unproved.push({ line: 0, reason: `${plugin} in ${relative(config.root, stylesheetPath).split(sep).join("/")} can add rules to the base layer that this proof doesn't read: what they give each element can't be compared` });
-  }
   // A sheet the stylesheet or the token sheets import from the root, held by neither the project's root nor
   // its public folder, is missing on both sides. Those sheets apply to the whole page: it could declare layers,
   // which rank every layered rule, style any class kept as written, or set any token, so it's said for every

@@ -307,19 +307,21 @@ export interface ModuleRules extends NotRead {
    */
   utilitiesAt?: number;
   /**
-   * Where the rules after Tailwind's reset start in the sheet's order: right after its preflight's own rules, at any
-   * depth it's imported, or after an import of it that can't be read. Undefined where the sheet brings no reset.
+   * Where the rules after Tailwind's reset start in the sheet's order: right after the file that holds it (the
+   * package's stylesheet, which writes the reset in its base layer, or its preflight), at any depth it's imported, or
+   * after an import of it that can't be read. Undefined where the sheet brings no reset.
    */
   afterReset?: number;
-  /** Each `@plugin` and `@config` the sheet names, as written: what they add to the base layer isn't read. readStylesheet fills it. */
-  plugins?: string[];
+  /** Each `@plugin` and `@config` the sheet names, where: what they add to the base layer isn't read. readStylesheet fills it. */
+  plugins?: { text: string; file: string; line: number }[];
 }
 
 /** The places Tailwind's utilities take in a sheet's order (ModuleRules.utilitiesAt). */
 export const UTILITY_PLACES = 100_000;
-/** An import that brings Tailwind's reset: the package, or its preflight; and the reset's own file. */
+/** An import that brings Tailwind's reset: the package, or its preflight. */
 const RESET_IMPORT = /^tailwindcss(?:\/preflight(?:\.css)?)?$/;
-const RESET_FILE = /[\\/]tailwindcss[\\/]preflight\.css$/;
+/** A file of Tailwind's that holds its reset: the package's stylesheet (`index.css`, the reset written in it), or its preflight. */
+const RESET_FILE = /[\\/]tailwindcss[\\/](?:index|preflight)\.css$/;
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
 const CLASS = /\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g;
@@ -823,7 +825,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   /** Where Tailwind writes its utilities, and where the rules after the reset start (ModuleRules). */
   const places: Pick<ModuleRules, "utilitiesAt" | "afterReset"> = {};
   /** Each `@plugin` and `@config` the sheet names (ModuleRules.plugins). */
-  const plugins: string[] = [];
+  const plugins: NonNullable<ModuleRules["plugins"]> = [];
   /** Tailwind's utilities take their places here, once. */
   const placeUtilities = () => {
     if (places.utilitiesAt !== undefined) return;
@@ -1035,7 +1037,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           }
         } else if ((rule.name === "plugin" || rule.name === "config") && !name) {
           // What a plugin, or a JS config's plugins, add to the base layer isn't in any sheet read here.
-          plugins.push(`@${rule.name} ${rule.params}`);
+          plugins.push({ text: `@${rule.name} ${rule.params}`, file: from ?? file ?? "", line: rule.source?.start?.line ?? 0 });
         } else if (rule.name === "tailwind" && /^utilities\b/.test(rule.params.trim())) {
           // Where Tailwind writes its utilities, in its own order.
           placeUtilities();
