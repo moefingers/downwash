@@ -426,14 +426,57 @@ export interface MemberRead {
  */
 export function memberRead(t: typeof ts, node: ts.Node): MemberRead | undefined {
   const inner = t.isExpression(node) ? unwrap(t, node) : node;
-  if (t.isPropertyAccessExpression(inner) && t.isIdentifier(inner.expression) && t.isIdentifier(inner.name)) {
-    return { binding: inner.expression.text, name: inner.name.text };
+  if (!t.isPropertyAccessExpression(inner) && !t.isElementAccessExpression(inner)) return undefined;
+  // `(styles as Styles).x` reads `styles` as `styles.x` does.
+  const base = unwrap(t, inner.expression);
+  if (!t.isIdentifier(base)) return undefined;
+  if (t.isPropertyAccessExpression(inner)) return t.isIdentifier(inner.name) ? { binding: base.text, name: inner.name.text } : undefined;
+  const key = unwrap(t, inner.argumentExpression);
+  return { binding: base.text, name: t.isStringLiteralLike(key) ? key.text : undefined };
+}
+
+/**
+ * What an expression reads off a name: the name, each step after it (a property's name, or undefined for a computed
+ * key), and whether a call follows. Parentheses and type assertions change nothing. Undefined where it starts from
+ * anything but a name.
+ */
+export interface ReadPath {
+  root: string;
+  steps: (string | undefined)[];
+  call: boolean;
+}
+
+export function readPath(t: typeof ts, node: ts.Expression): ReadPath | undefined {
+  const inner = unwrap(t, node);
+  if (t.isIdentifier(inner)) return { root: inner.text, steps: [], call: false };
+  if (t.isPropertyAccessExpression(inner)) {
+    const before = readPath(t, inner.expression);
+    return before && { ...before, steps: [...before.steps, inner.name.text] };
   }
-  if (t.isElementAccessExpression(inner) && t.isIdentifier(inner.expression)) {
+  if (t.isElementAccessExpression(inner)) {
+    const before = readPath(t, inner.expression);
     const key = unwrap(t, inner.argumentExpression);
-    return { binding: inner.expression.text, name: t.isStringLiteralLike(key) ? key.text : undefined };
+    return before && { ...before, steps: [...before.steps, t.isStringLiteralLike(key) ? key.text : undefined] };
+  }
+  if (t.isCallExpression(inner)) {
+    const before = readPath(t, inner.expression);
+    return before && { ...before, call: true };
   }
   return undefined;
+}
+
+const readPaths = new Map<string, ReadPath | null>();
+
+/** readPath, from an expression's text: what a class tree holds as `opaque`. Read once per text. */
+export function readPathOf(t: typeof ts, text: string): ReadPath | undefined {
+  let found = readPaths.get(text);
+  if (found === undefined) {
+    const sourceFile = t.createSourceFile("read.tsx", `(${text}\n);`, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+    const [statement, ...rest] = sourceFile.statements;
+    found = (statement && rest.length === 0 && t.isExpressionStatement(statement) ? readPath(t, statement.expression) : undefined) ?? null;
+    readPaths.set(text, found);
+  }
+  return found ?? undefined;
 }
 
 /** memberRead, from an expression's text: what a class tree holds as `opaque`. */
@@ -452,7 +495,8 @@ function rootName(t: typeof ts, node: ts.Expression): string | null {
   return t.isIdentifier(inner) ? inner.text : null;
 }
 
-function unwrap(t: typeof ts, node: ts.Expression): ts.Expression {
+/** An expression without the parentheses, type assertions and non-null marks around it. */
+export function unwrap(t: typeof ts, node: ts.Expression): ts.Expression {
   let inner = node;
   while (t.isParenthesizedExpression(inner) || t.isAsExpression(inner) || t.isNonNullExpression(inner) || t.isSatisfiesExpression(inner)) {
     inner = inner.expression;
