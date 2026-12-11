@@ -13,7 +13,7 @@ import type { Entry } from "../css/cascade.ts";
 import { readModule, readStylesheet, type ModuleRules, type UnreadImport } from "../css/sheet.ts";
 import { splitTopLevel } from "../css/values.ts";
 import { COMBINED_CONDITIONS, ownProperties, writeRules, type TokenMap } from "./compose.ts";
-import { classKind, keyText, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
+import { classKind, fileClasses, keyText, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import { entriesFor } from "./oracle.ts";
 import { hasOpaque, memberReadOf, readSites, splitBuilt, type ClassTree, type Leaf, type ReadResult, type Site } from "./sites.ts";
 import { tokenMapper, translate, type Draft, type MigrateContext } from "./translate.ts";
@@ -199,8 +199,11 @@ type ReplayContext = MigrateContext & VerifyContext;
 // Class trees with what a component adds: where the caller's classes go, cva calls, Module reads.
 
 type Piece =
-  /** `stays`: a string outside any class site, which a migration leaves a utility, and where it's written. */
-  | { kind: "leaf"; leaf: Leaf; cva?: string; stays?: { file: string; line: number } }
+  /**
+   * `stays`: a string outside any class site, which a migration leaves a utility, and where it's written. `file`: the
+   * file it's written in, whose imports say which classes are the project's there (fileClasses).
+   */
+  | { kind: "leaf"; leaf: Leaf; cva?: string; stays?: { file: string; line: number }; file?: string }
   /** Where the caller's classes go. */
   | { kind: "slot" }
   /** A Module class, and the sheet its binding reads. */
@@ -870,7 +873,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
 
   const valueTree = (parsed: Parsed, sf: ts.SourceFile, node: ts.Expression, cva: string): Tree => {
     const inner = unwrap(node);
-    if (t.isStringLiteralLike(inner)) return { kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(inner.text, inner.getStart(sf), inner.end), cva } };
+    if (t.isStringLiteralLike(inner)) return { kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(inner.text, inner.getStart(sf), inner.end), cva, file: parsed.file } };
     if (t.isArrayLiteralExpression(inner)) return { kind: "all", items: inner.elements.map((element) => valueTree(parsed, sf, element, cva)) };
     if (inner.kind === t.SyntaxKind.NullKeyword || inner.kind === t.SyntaxKind.FalseKeyword || (t.isIdentifier(inner) && inner.text === "undefined")) return EMPTY;
     const text = inner.getText(sf);
@@ -998,7 +1001,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
         if (name === "class" || name === "className") {
           const valueText = value.getText(sf);
           if (local !== undefined && valueText === local) slot = true;
-          else if (t.isStringLiteralLike(value)) extra.push({ kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(value.text, 0, 0), cva: def.name } });
+          else if (t.isStringLiteralLike(value)) extra.push({ kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(value.text, 0, 0), cva: def.name, file: parsed.file } });
           else extra.push({ kind: "piece", piece: moduleRead(parsed, valueText) ?? { kind: "opaque", text: valueText, mentions: local !== undefined && mentions(valueText, local) } });
           continue;
         }
@@ -1058,16 +1061,16 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
     return { kind: "all", items };
   };
 
-  const fromClassTree = (tree: ClassTree, opaque: (text: string) => Tree): Tree => {
+  const fromClassTree = (tree: ClassTree, opaque: (text: string) => Tree, file: string): Tree => {
     switch (tree.kind) {
       case "literal":
-        return { kind: "piece", piece: { kind: "leaf", leaf: tree.leaf } };
+        return { kind: "piece", piece: { kind: "leaf", leaf: tree.leaf, file } };
       case "opaque":
         return opaque(tree.text);
       case "maybe":
-        return { kind: "maybe", item: fromClassTree(tree.item, opaque) };
+        return { kind: "maybe", item: fromClassTree(tree.item, opaque, file) };
       default:
-        return { kind: tree.kind, items: tree.items.map((item) => fromClassTree(item, opaque)) };
+        return { kind: tree.kind, items: tree.items.map((item) => fromClassTree(item, opaque, file)) };
     }
   };
 
@@ -1317,7 +1320,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
     if (t.isStringLiteralLike(inner)) {
       const start = inner.getStart(sf);
       if (parsed.read.leaves.some((leaf) => leaf.start === start)) return { kind: "piece", piece: { kind: "opaque", text: `${text} (${LEAF_OF_SITE})` } };
-      return { kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(inner.text, start, inner.end), stays: { file: parsed.rel, line: lineOf(parsed, inner) } } };
+      return { kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(inner.text, start, inner.end), stays: { file: parsed.rel, line: lineOf(parsed, inner) }, file: parsed.file } };
     }
     if (inner.kind === t.SyntaxKind.NullKeyword || inner.kind === t.SyntaxKind.FalseKeyword || inner.kind === t.SyntaxKind.TrueKeyword) return EMPTY;
     if (t.isIdentifier(inner) && inner.text === "undefined") return EMPTY;
@@ -1329,7 +1332,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
         if (!raw.trim()) return true;
         if ((after && !/^\s/.test(raw)) || (before && !/\s$/.test(raw))) return false;
         const start = literal.getStart(sf) + 1;
-        items.push({ kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(raw, start, start + raw.length), stays: { file: parsed.rel, line: lineOf(parsed, literal) } } });
+        items.push({ kind: "piece", piece: { kind: "leaf", leaf: syntheticLeaf(raw, start, start + raw.length), stays: { file: parsed.rel, line: lineOf(parsed, literal) }, file: parsed.file } });
         return true;
       };
       if (!chunk(inner.head, false, inner.templateSpans.length > 0)) return opaque();
@@ -1491,7 +1494,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
     if (local) {
       for (const site of parsed.read.sites) {
         if (!within(site.node, fn)) continue;
-        const tree = fromClassTree(site.tree, (text) => componentOpaque(parsed, definition, local, text, [site.node, fn]));
+        const tree = fromClassTree(site.tree, (text) => componentOpaque(parsed, definition, local, text, [site.node, fn]), parsed.file);
         const pieces = piecesOf(tree, undefined);
         for (const piece of pieces) {
           if (piece.kind === "opaque" && piece.mentions) info.unreached.push({ line: site.line, text: piece.text });
@@ -1678,15 +1681,23 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
   const sheetOf = (parsed: Parsed) => resolve(draftOf(parsed)?.moduleFile ?? join(dirname(parsed.file), `${basename(parsed.file, extname(parsed.file))}.module.css`));
 
   const known = (text: string) => text.split(/\s+/).filter((token) => token && oracle.classCss(token));
-  // A class the project's stylesheet names stays as written when its site converts, Tailwind's name or not
-  // (classKind): its utility, if Tailwind has one, and the project's rule both stay on the element.
+  // A class that's the project's for the file it's written in stays as written when its site converts, Tailwind's name
+  // or not (classKind: the stylesheet, or a plain sheet that file imports, names it, fileClasses), as the migration
+  // reads it: its utility, if Tailwind has one, and the project's rule both stay on the element.
   const project = projectClasses(config);
-  const isProject = (token: string) => classKind(token, project, () => true) === "project";
-  const convertible = (text: string) => known(text).filter((token) => !isProject(token));
-  const staysWritten = (token: string) => !oracle.classCss(token) || isProject(token);
+  const projects = new Map<string, Set<string>>();
+  const projectIn = (file: string | undefined): Set<string> => {
+    if (!file) return project;
+    let found = projects.get(file);
+    if (!found) projects.set(file, (found = fileClasses(config, t, parse(file).sf)));
+    return found;
+  };
+  const isProject = (token: string, file?: string) => classKind(token, projectIn(file), () => true) === "project";
+  const convertible = (text: string, file?: string) => known(text).filter((token) => !isProject(token, file));
+  const staysWritten = (token: string, file?: string) => !oracle.classCss(token) || isProject(token, file);
   type LeafPiece = Extract<Piece, { kind: "leaf" }>;
   /** A leaf a migration turns into a rule when its site converts: one of the site's own, with Tailwind in it. */
-  const convertsLeaf = (piece: Piece): boolean => piece.kind === "leaf" && !piece.cva && !piece.stays && convertible(piece.leaf.text).length > 0;
+  const convertsLeaf = (piece: Piece): boolean => piece.kind === "leaf" && !piece.cva && !piece.stays && convertible(piece.leaf.text, piece.file).length > 0;
   const converting = (piece: Piece): piece is LeafPiece => convertsLeaf(piece);
   const textOf = (combo: Piece[], slot = "") =>
     combo
@@ -1839,7 +1850,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
   /** A caller's classes: from a class site where the reader takes it for one, else read here and never converted. */
   const callerTreeOf = (parsed: Parsed, value: ts.Node, enclosing: Definition | undefined, prop: string): { tree: Tree; site?: Site } => {
     const site = parsed.read.sites.find((row) => row.node === value);
-    if (site) return { tree: fromClassTree(site.tree, (text) => callerOpaque(parsed, enclosing, prop, text, [site.node, enclosing?.fn ?? parsed.sf, parsed.sf])), site };
+    if (site) return { tree: fromClassTree(site.tree, (text) => callerOpaque(parsed, enclosing, prop, text, [site.node, enclosing?.fn ?? parsed.sf, parsed.sf]), parsed.file), site };
     let expression: ts.Node | undefined = value;
     if (t.isJsxAttribute(value)) {
       const init = value.initializer;
@@ -1935,9 +1946,9 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
     /** The rules a held-back caller would get, one per piece in order, as the translator writes them. */
     const modelled = (leaves: LeafPiece[]): Entry[] => {
       const out: Entry[] = [];
-      leaves.forEach(({ leaf }, index) => {
+      leaves.forEach(({ leaf, file }, index) => {
         const text = callerSite?.merged ? oracle.merge(leaf.text) : leaf.text;
-        const tokens = text.split(/\s+/).filter((token) => token && !isProject(token) && oracle.classCss(token) && !oracle.classCss(token)!.refused);
+        const tokens = text.split(/\s+/).filter((token) => token && !isProject(token, file) && oracle.classCss(token) && !oracle.classCss(token)!.refused);
         for (const entry of writeRules(entriesFor(oracle, tokens), oracle, mapper)) out.push({ ...entry, order: index * 10_000 + entry.order });
       });
       return out;
@@ -1999,7 +2010,15 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
         let text = "";
         tuple.forEach((combo, index) => {
           const own = combo
-            .map((piece) => (piece.kind === "leaf" ? (converted.includes(index) && converting(piece) ? piece.leaf.tokens.filter(staysWritten).join(" ") : piece.leaf.text.trim()) : piece.kind === "slot" ? text : ""))
+            .map((piece) =>
+              piece.kind === "leaf"
+                ? converted.includes(index) && converting(piece)
+                  ? piece.leaf.tokens.filter((token) => staysWritten(token, piece.file)).join(" ")
+                  : piece.leaf.text.trim()
+                : piece.kind === "slot"
+                  ? text
+                  : "",
+            )
             .filter(Boolean)
             .join(" ");
           text = merging && merged[index] ? oracle.merge(own) : own;
@@ -2029,12 +2048,19 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
           fixed.push(...placed);
         }
       }
-      const kept = new Set(tuple.flat().flatMap((piece) => (piece.kind === "leaf" ? piece.leaf.tokens.filter(staysWritten) : [])));
+      const kept = new Set(tuple.flat().flatMap((piece) => (piece.kind === "leaf" ? piece.leaf.tokens.filter((token) => staysWritten(token, piece.file)) : [])));
+      // A class a plain sheet the file imports names has rules there the replay doesn't place among the element's: it's
+      // listed, never passed.
+      const files = [...new Set(tuple.flat().flatMap((piece) => (piece.kind === "leaf" && piece.file ? [piece.file] : [])))];
+      const plain = [...kept].filter((token) => !isProject(token) && files.some((file) => isProject(token, file)));
+      if (plain.length > 0) {
+        say("unmodelled", `${plain.map((token) => `.${token}`).join(", ")}: a sheet the file imports defines ${plain.length > 1 ? "them" : "it"}, and the replay doesn't place that sheet's rules`);
+      }
       // A class neither the stylesheet nor Tailwind defines (classKind) gives the element what CSS the replay
       // doesn't read says: it's listed, never passed, and the rest of the element is still replayed. The pieces of
       // a name built at run time are no class of their own; what passes them is listed as opaque already.
       const { whole } = splitBuilt(tuple.flat().flatMap((piece) => (piece.kind === "leaf" ? [piece.leaf] : [])));
-      const unknown = [...kept].filter((token) => whole.includes(token) && classKind(token, project, (each) => Boolean(oracle.classCss(each)), config.markers) === "unknown");
+      const unknown = [...kept].filter((token) => whole.includes(token) && !plain.includes(token) && classKind(token, project, (each) => Boolean(oracle.classCss(each)), config.markers) === "unknown");
       if (unknown.length > 0) {
         say("unmodelled", `${unknown.map((token) => `.${token}`).join(", ")}: neither the stylesheet nor Tailwind defines ${unknown.length > 1 ? "them" : "it"}, so what ${unknown.length > 1 ? "they give" : "it gives"} the element can't be replayed`);
       }
@@ -2335,7 +2361,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
       if (replayed.has(site.node) || !site.tag || !site.attribute) continue;
       if (!hasOpaque(site.tree)) continue;
       const enclosing = enclosingDefinition(parsed, site.node);
-      const tree = fromClassTree(site.tree, (text) => callerOpaque(parsed, enclosing, site.attribute!, text, [site.node, enclosing?.fn ?? parsed.sf, parsed.sf]));
+      const tree = fromClassTree(site.tree, (text) => callerOpaque(parsed, enclosing, site.attribute!, text, [site.node, enclosing?.fn ?? parsed.sf, parsed.sf]), parsed.file);
       const pieces = piecesOf(tree, undefined);
       if (!pieces.some(converting) || !pieces.some((piece) => piece.kind === "leaf" && Boolean(piece.stays) && known(piece.leaf.text).length > 0)) continue;
       replayChain({ parsed, line: site.line, prop: site.attribute, tag: site.tag, tree, site }, []);

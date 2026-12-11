@@ -197,8 +197,10 @@ async function runMigrate(config: DownwashConfig, files: string[], flags: { writ
   const report: unknown[] = [];
   let failed = 0;
   // While a row about the project stands open, no draft is proved, so none is written.
-  const project = settleProjectRows(config.migrate, context);
-  const settledProject = project.open.length === 0;
+  const settledRows = settleProjectRows(config.migrate, context);
+  const settledProject = settledRows.open.length === 0;
+  /** The rows about the project, as verify()'s report carries them: one with `accepted` where the config took it. */
+  const project: ProjectRow[] = [...settledRows.open, ...settledRows.accepted];
   for (const path of files) {
     const file = resolve(config.migrate.root, path);
     let draft = translate(context, file, readFileSync(file, "utf8"), { oneClass: flags.oneClass });
@@ -250,8 +252,10 @@ async function runVerify(config: DownwashConfig, files: string[], base: string, 
   const reports: unknown[] = [];
   // A row about the project stands for the run: each file's own rows stay as they are, and no file reads as proved
   // while it's open.
-  const project = settleProjectRows(config.migrate, context);
-  const settledProject = project.open.length === 0;
+  const settledRows = settleProjectRows(config.migrate, context);
+  const settledProject = settledRows.open.length === 0;
+  /** The rows about the project, as verify()'s report carries them: one with `accepted` where the config took it. */
+  const project: ProjectRow[] = [...settledRows.open, ...settledRows.accepted];
   for (const path of files) {
     const file = resolve(root, path);
     const rel = relative(root, file).split(sep).join("/");

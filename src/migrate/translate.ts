@@ -10,7 +10,7 @@ import { longhandsOf } from "../css/longhands.ts";
 import { combinations, hasOpaque, leavesOf, readSites, type Leaf, type Site } from "./sites.ts";
 import { combinations as heldTogether, downwashToken, iconToken, leftToBaseline, onBaseline, onNewTokens, orphans, ownProperties, writeRules, type TokenMap } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
-import { classKind, matchesProp, moduleAt, projectClasses, sheetPath, type LedgerEntry, type MigrateConfig, type SharedRule } from "./config.ts";
+import { classKind, fileClasses, matchesProp, moduleAt, sheetPath, type LedgerEntry, type MigrateConfig, type SharedRule } from "./config.ts";
 import { factorGroups, factorWith, type Block, type FactorGroup } from "./factor.ts";
 import { printModule, printRule, type Composition } from "./print.ts";
 import { asElementConditions } from "./reach.ts";
@@ -261,8 +261,8 @@ function iconImports(t: typeof ts, sourceFile: ts.SourceFile, modules: string[])
 }
 
 /**
- * Tailwind as a migration reads it: a class the project's stylesheet names is the project's (classKind), and
- * stays as written, even where Tailwind knows the name too (`container`).
+ * Tailwind as a migration reads it: a class that's the project's for the file (classKind: its stylesheet, or a plain
+ * sheet the file imports, names it, fileClasses) stays as written, even where Tailwind knows the name too (`container`).
  */
 export function keepingProjectClasses(oracle: Oracle, project: Set<string>): Oracle {
   if (project.size === 0) return oracle;
@@ -305,11 +305,12 @@ function classifyToken(oracle: Oracle, token: string): "known" | "unknown" | { r
 
 export function translate(context: MigrateContext, file: string, source = readFileSync(file, "utf8"), options: TranslateOptions = {}): Draft {
   const { config, typescript: t } = context;
-  // A class the project's stylesheet names stays as written, even where Tailwind knows the name too (classKind).
-  const oracle = keepingProjectClasses(context.oracle, projectClasses(config));
+  const sourceFile = t.createSourceFile(file, source, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
+  // A class the project's stylesheet, or a plain sheet this file imports, names stays as written, even where Tailwind
+  // knows the name too (classKind, fileClasses).
+  const oracle = keepingProjectClasses(context.oracle, fileClasses(config, t, sourceFile));
   const mergeFunctions = config.mergeFunctions ?? ["cn"];
   const joinFunctions = config.joinFunctions ?? ["clsx", "classnames"];
-  const sourceFile = t.createSourceFile(file, source, t.ScriptTarget.Latest, true, t.ScriptKind.TSX);
   const read = readSites(t, sourceFile, {
     mergeFunctions,
     joinFunctions,

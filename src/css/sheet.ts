@@ -260,8 +260,11 @@ export interface OtherRule {
  */
 export interface ElementRule {
   /**
-   * The selector as the proof matches it: as written, `:global(…)` kept, and in a Module each of its own classes marked
-   * as that sheet's (moduleClass: `.lead` is `.lead\@m3`), as the bundler writes a name of its own for it.
+   * The selector as the proof matches it. In a global sheet, as written. In a Module, each of its own classes marked as
+   * that sheet's (moduleClass: `.lead` is `.lead\@m3`), as the bundler writes a name of its own for it, and in a sheet
+   * the Module `@import`s marked so with a `~` after (`.lead\@m3~`: the Module's under one bundler's reading, that
+   * sheet's own under another's); what's global (`:global(…)`, and after a bare `:global` up to a `:local`) as it reads
+   * there, the `:global` and `:local` words themselves taken out. `written` keeps the selector as written.
    */
   selector: string;
   /** The selector as written, where `selector` marks a Module's own classes. */
@@ -370,9 +373,21 @@ export function moduleClass(file: string | undefined, name: string): string {
 }
 
 /**
- * A Module's selector as the proof matches it: each of its own classes marked `id` (moduleClass's mark), what's global
- * left as written, as withoutGlobals reads it (`:global(…)`, and after a bare `:global` up to a `:local`), and the
- * `:global` and `:local` words themselves taken out; attribute values left alone.
+ * On a class's entry in a Module, from a sheet the Module `@import`s: a bundler that inlines that sheet gives its rules
+ * to the Module's class, one that scopes the sheet on its own gives the Module's class none of them.
+ */
+export const IMPORTED = Symbol("imported");
+
+/** Whether a class's entry came from a sheet its Module `@import`s (IMPORTED); object spreads carry the mark. */
+export function isImported(entry: Entry): boolean {
+  return (entry as Entry & { [IMPORTED]?: true })[IMPORTED] === true;
+}
+
+/**
+ * A Module's selector as the proof matches it (ElementRule.selector): each of its own classes marked `id` (moduleClass's
+ * mark, `~` after it for a sheet the Module imports), what's global left as written, as withoutGlobals reads it
+ * (`:global(…)`, and after a bare `:global` up to a `:local`), and the `:global` and `:local` words themselves taken
+ * out; attribute values left alone.
  */
 function markedLocal(selector: string, id: string, global = false): string {
   let out = "";
@@ -403,7 +418,7 @@ function markedLocal(selector: string, id: string, global = false): string {
     }
     const name = inGlobal ? null : /^\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/.exec(rest);
     if (name) {
-      out += `${name[0]}\\@m${id}`;
+      out += `${name[0]}\\@m${id.replace("~", "\\~")}`;
       i += name[0].length;
       continue;
     }
@@ -891,20 +906,23 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   /** Whether a selector can match an element that has no class it names: it names none outside a `:is()` alternative. */
   const namesNone = (selector: string) => named(withoutClassAlternatives(selector, named)).length === 0;
   /**
-   * A rule that names no class, its selector as the proof matches it: in a Module, each of its own classes marked as the
-   * sheet's (moduleClass), a sheet it `@import`s included, read as written into the Module (readModule).
+   * A rule that names no class, its selector as the proof matches it (ElementRule.selector): in a Module, each of its
+   * own classes marked as the sheet's (moduleClass), and in a sheet it `@import`s, marked as either reading (`~`).
    */
   const moduleId = file === undefined ? "?" : sheetId(file);
-  const element = (rule: ElementRule) => {
-    const selector = options.global ? rule.selector : markedLocal(rule.selector, moduleId);
+  const element = (rule: ElementRule, from: string | undefined) => {
+    const selector = options.global ? rule.selector : markedLocal(rule.selector, from === file ? moduleId : `${moduleId}~`);
     elementRules.push(selector === rule.selector ? rule : { ...rule, selector, written: rule.selector });
   };
 
-  const add = (name: string, at: string[], layer: string | undefined, selector: string, decls: Decl[]) => {
+  /** A class's rule, from the sheet `from`: in a Module, one from a sheet it `@import`s is marked IMPORTED. */
+  const add = (name: string, at: string[], layer: string | undefined, selector: string, decls: Decl[], from: string | undefined) => {
     if (decls.length === 0) return;
     const { states, subject } = readSelector(selector);
     const list = byClass.get(name) ?? [];
-    list.push({ at, states, subject, decls, order: order++, ...(layer ? { layer } : {}) });
+    const entry: Entry & { [IMPORTED]?: true } = { at, states, subject, decls, order: order++, ...(layer ? { layer } : {}) };
+    if (!options.global && from !== file) entry[IMPORTED] = true;
+    list.push(entry);
     byClass.set(name, list);
   };
 
@@ -942,7 +960,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const visitElement = (nodes: ChildNode[], at: string[], layer: string | undefined, selector: string, from: string | undefined) => {
     const decls: Decl[] = [];
     const flush = () => {
-      if (decls.length > 0) element({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ });
+      if (decls.length > 0) element({ selector, at, ...(layer ? { layer } : {}), decls: decls.splice(0), order: order++ }, from);
     };
     for (const node of nodes) {
       if (node.type === "decl") {
@@ -973,11 +991,11 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           flush();
           for (const entry of options.apply(rule.params)!) {
             const written = writeSelector(entry.states, entry.subject).replaceAll("&", selector);
-            element({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ });
+            element({ selector: written, at: [...at, ...entry.at], ...(layer ? { layer } : {}), decls: entry.decls, order: order++ }, from);
           }
         } else if (!INERT.has(rule.name)) {
           flush();
-          element({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` });
+          element({ selector, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: `@${rule.name}${rule.params ? ` ${rule.params}` : ""}` }, from);
         }
       }
     }
@@ -987,7 +1005,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const visit = (nodes: ChildNode[], at: string[], layer: string | undefined, name: string | null, selector: string, from: string | undefined) => {
     const decls: Decl[] = [];
     const flush = () => {
-      if (name) add(name, at, layer, selector, decls.splice(0));
+      if (name) add(name, at, layer, selector, decls.splice(0), from);
     };
     for (const node of nodes) {
       if (node.type === "decl") {
@@ -1070,7 +1088,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           // Tailwind writes the classes' rules in place, under this rule's selector, in its layer.
           flush();
           for (const entry of options.apply(rule.params)!) {
-            add(name, [...at, ...entry.at], layer, writeSelector(entry.states, entry.subject).replaceAll("&", selector), entry.decls);
+            add(name, [...at, ...entry.at], layer, writeSelector(entry.states, entry.subject).replaceAll("&", selector), entry.decls, from);
           }
         } else if (!INERT.has(rule.name) && (name || !DIRECTIVES.has(rule.name))) {
           // One this reader doesn't read (`@scope`, an `@apply` it can't expand, a preprocessor's): never
@@ -1127,7 +1145,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
               }
             };
             collect(rule.nodes ?? [], undefined);
-            for (const each of selectors) element({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head });
+            for (const each of selectors) element({ selector: each, at, ...(layer ? { layer } : {}), decls: [], order: order++, unread: head }, from);
           }
         }
       }
@@ -1178,9 +1196,10 @@ function importer(root: string, options: RootOptions, notRead: Required<NotRead>
 }
 
 /**
- * A package's stylesheet a script imports (`import "swiper/css"`, `import "pkg/theme.css"`), as its import resolves from
- * the project's root: the file, where it's a CSS file; null where it's no CSS file, or no such package is installed (the
- * build can't load it); undefined where the package is there but this can't resolve the path, so can't tell.
+ * A package's stylesheet a script imports (`import "@example/carousel/css"`, `import "@example/kit/theme.css"`), as its
+ * import resolves from the project's root: the file, where it's a CSS file; null where it's no CSS file, or no such
+ * package is installed (the build can't load it); undefined where the package is there but this can't resolve the
+ * path, so can't tell.
  */
 export function packageSheet(spec: string, root: string): string | null | undefined {
   const require = createRequire(join(root, "package.json"));

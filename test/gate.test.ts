@@ -617,12 +617,14 @@ test("a row about the project stands in each file's line and in --report: no fil
     assert.match(open.stdout, /OPEN theme\.css:2 \(project\)/);
     assert.match(open.stdout, /OPEN Bold\.tsx: \d+ sites proved, but a row about the project stands open/);
     assert.doesNotMatch(open.stdout, /^ok /m);
-    const [row] = JSON.parse(read("report.json")) as { project: { open: { site: string }[] } }[];
-    assert.deepEqual(row!.project.open.map((each) => each.site), [`@plugin "./plug.mjs"`]);
+    // The rows as verify()'s report carries them, one shape for both: `accepted` where the config took one.
+    const projectOf = (path: string) => (JSON.parse(read(path)) as { project: { site: string; accepted?: string }[] }[])[0]!.project.map((each) => [each.site, each.accepted ?? null]);
+    assert.deepEqual(projectOf("report.json"), [[`@plugin "./plug.mjs"`, null]]);
 
-    const accepted = cli("accept.config.mjs", "verify", "Bold.tsx", "--base", base);
+    const accepted = cli("accept.config.mjs", "verify", "Bold.tsx", "--base", base, "--report", join(dir, "accepted.json"));
     assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
     assert.match(accepted.stdout, /ok {3}Bold\.tsx: \d+ sites proved/);
+    assert.deepEqual(projectOf("accepted.json"), [[`@plugin "./plug.mjs"`, "the plugin adds no base styles"]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

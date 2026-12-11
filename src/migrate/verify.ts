@@ -8,10 +8,10 @@ import type ts from "typescript";
 import { cascadeWinners, conditionKey, conditionsOf, bySubject, entrySpecificity, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
 import {
   globalsUnwrapped,
+  isImported,
   kindOf,
   localMentions,
   moduleClass,
-  packageSheet,
   readModule,
   readStylesheet,
   withoutGlobals,
@@ -20,26 +20,29 @@ import {
   type TokenTables,
   type UnreadImport,
 } from "../css/sheet.ts";
-import { specificity } from "../css/selector.ts";
+import { escapeClass, specificity } from "../css/selector.ts";
 import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, baselineReading, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
 import { combinations, presences, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
-import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
+import { classKind, cssImports, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
   asElementConditions,
+  changedReason,
   checkReach,
   compareRanked,
   landOn,
+  layoutOf,
   pairRules,
-  placements,
   rankOn,
   uncertainReason,
   unreadReason,
   type Classes,
+  type Layout,
   type Place,
   type PlacedRule,
+  type ReachInput,
   type RuleLanding,
 } from "./reach.ts";
 
@@ -148,9 +151,11 @@ export interface ProjectRow {
   /** The sheet that says it, from the root, `/`-separated. */
   file: string;
   line: number;
-  /** What the row is keyed to, as `accept` is asked about it: the at-rule as written (`@plugin "@tailwindcss/forms"`). */
+  /** What the row is keyed to, as `accept` is asked about it: the at-rule as written (`@plugin "@example/forms"`). */
   site: string;
   reason: string;
+  /** The reason a person gave for it in the config's `accept` (settleProject), where one did: the run's report says so. */
+  accepted?: string;
 }
 
 /**
@@ -731,48 +736,6 @@ function moduleImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateC
   return out;
 }
 
-/** A stylesheet a file brings onto the page (cssImports). */
-interface SheetImport {
-  spec: string;
-  /** Undefined where it can't be found, or is a preprocessor's. */
-  path: string | undefined;
-  /** It binds a default name, through which the file reads a Module's classes. */
-  bound: boolean;
-  /** A preprocessor's sheet (`.scss`, `.less`), which this proof doesn't read. */
-  preprocessor?: boolean;
-  /** A package's path with no extension this can't resolve: whether it brings a stylesheet can't be told. */
-  unresolved?: boolean;
-}
-
-/**
- * Every stylesheet a file brings onto the page, in import order: a Module however it's imported (a default, a namespace,
- * names, for its own sake) or re-exported, a plain sheet (`import "./x.css"`), a package's by its file or by a path the
- * package names one by (`import "swiper/css"`), and a preprocessor's sheet. One read as text or a URL (`?inline`, `?url`,
- * `?raw`) styles nothing and isn't one.
- */
-function cssImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateConfig, dir: string): SheetImport[] {
-  const out: SheetImport[] = [];
-  for (const statement of sourceFile.statements) {
-    const declaration = t.isImportDeclaration(statement) || t.isExportDeclaration(statement) ? statement : undefined;
-    if (!declaration?.moduleSpecifier || !t.isStringLiteral(declaration.moduleSpecifier)) continue;
-    if (t.isImportDeclaration(declaration) ? declaration.importClause?.isTypeOnly : declaration.isTypeOnly) continue;
-    const spec = declaration.moduleSpecifier.text;
-    if (/\?(?:inline|url|raw)\b/.test(spec)) continue;
-    const bound = t.isImportDeclaration(declaration) && Boolean(declaration.importClause?.name);
-    const bare = !spec.startsWith(".") && !spec.startsWith("/");
-    if (/\.(?:scss|sass|less|styl)(?:[?#].*)?$/.test(spec)) out.push({ spec, path: undefined, bound, preprocessor: true });
-    else if (/\.css(?:[?#].*)?$/.test(spec)) out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined), bound });
-    else if (bare && t.isImportDeclaration(declaration) && !declaration.importClause) {
-      // A package's import for its own sake by a path with no extension: a stylesheet where it resolves to one, and
-      // unknown where the package is there but the path can't be resolved here.
-      const path = packageSheet(spec, config.root);
-      if (path) out.push({ spec, path, bound: false });
-      else if (path === undefined) out.push({ spec, path: undefined, bound: false, unresolved: true });
-    }
-  }
-  return out;
-}
-
 /** The Modules whose texts verify is given for a file: each it imports by a relative path, and its own by any path, in import order. */
 function givenModules(imports: ModuleImport[], ownPath: string): string[] {
   return imports.flatMap((row) => (row.path !== undefined && (row.spec.startsWith(".") || row.path === ownPath) ? [row.path] : []));
@@ -1119,10 +1082,11 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   // sites that read it (unreadIn); any other sheet says so here.
   const unreadSheets = new Set<string>();
   for (const side of ["old", "new"] as const) {
-    for (const { spec, path, bound, preprocessor, unresolved } of sheetImports[side]) {
+    for (const { spec, path, bound, preprocessor, unresolved, injected } of sheetImports[side]) {
       if (path === stylesheetPath) continue;
       const sheet = path === undefined ? undefined : sheetOn(side, path);
-      if (preprocessor) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't read a preprocessor's sheet, and rules in it that name no class could style any element here`);
+      if (injected) unreadSheets.add(`import "${spec}" isn't read: the file reads that sheet as text or a URL, and where it puts it on the page, rules in it that name no class could style any element here`);
+      else if (preprocessor) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't read a preprocessor's sheet, and rules in it that name no class could style any element here`);
       else if (unresolved) unreadSheets.add(`import "${spec}" isn't read: this proof can't resolve it to tell whether it brings a stylesheet, and rules in one that name no class could style any element here`);
       else if (path === undefined) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't find that sheet, and rules in it that name no class could style any element here`);
       else if (!sheet) unreadSheets.add(`import "${spec}" isn't read: no file there it can read, and rules in it that name no class could style any element here`);
@@ -1171,20 +1135,27 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const rule = (pair.old ?? pair.new)!;
     return rule.unread ? [rule] : [];
   });
-  const layout = placements(t, oldFile, config.passThrough ?? []);
+  /**
+   * The old file's elements, each class site read on both sides (layoutOf), so a rule that tests another element's class
+   * attribute reads it per side: set once the sites are paired, before any is compared.
+   */
+  let layout: Layout | undefined;
   /** Where a site's classes land: on its element itself for a className on a tag or a passThrough, else somewhere that element renders. */
   const placeOf = (site: Site): Place | undefined => {
     if (!site.attribute || !t.isJsxAttribute(site.node)) return undefined;
-    const element = layout.at(site.node.parent.parent);
+    const element = layout?.at(site.node.parent.parent);
     return element && { element, exact: (site.attribute === "className" || site.attribute === "class") && element.closed };
   };
-  /** Where each rule lands where a site's classes do: read once per selector, and once per side's classes for one that turns on them. */
+  /**
+   * Where each rule lands where a site's classes do: read once per selector, and once per side and its classes for one
+   * that turns on them, the classes of the elements around read per side too (landOn).
+   */
   const landerFor = (place: Place | undefined) => {
     const landings = new Map<string, RuleLanding | false>();
-    return (rule: PlacedRule, classes: Classes | undefined): RuleLanding | false => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : rule.selector;
+    return (rule: PlacedRule, classes: Classes | undefined, side?: Side): RuleLanding | false => {
+      const key = classes ? `${rule.selector}\u0000${side ?? ""}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : rule.selector;
       let found = landings.get(key);
-      if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout.parents)));
+      if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout?.parents ?? new Map(), side)));
       return found;
     };
   };
@@ -1214,9 +1185,14 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     for (const rule of unreadRules) if (land(rule, undefined) !== false) reasons.push(unreadReason(rule));
     // What the site's rules give each box, as the comparison reads them: what each rule is weighed against.
     const boxes = { old: bySubject(asElementConditions(oldEntries)), new: bySubject(asElementConditions(newEntries)) };
+    const changed = new Set<string>();
     const landed = rankOn(
       pairs,
-      (side, rule, pair) => land(rule, pair.byClass ? classes[side] : undefined),
+      (side, rule, pair) => {
+        const at = pair.byClass ? land(rule, classes[side], side) : land(rule, undefined);
+        if (at && at.changed) changed.add(changedReason(pair.selector, at.changed));
+        return at;
+      },
       (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
       (side, box) => boxes[side].get(box) ?? [],
       context.layers,
@@ -1225,6 +1201,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const { result, uncertain } = compareRanked(run, landed);
     for (const row of uncertain) reasons.push(uncertainReason(row));
     if (unplaced) reasons.push(BASELINE_UNPLACED);
+    reasons.push(...changed);
     return { result, reasons };
   };
 
@@ -1359,7 +1336,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
    * Tailwind's utility where Tailwind knows the name too; a word none defines, why it can't be compared.
    */
   const projectRules =(word: string, side: Side = "new"): { entries: Entry[]; others: Other[]; unknown?: string } => {
-    const plain = plainSheets(side).filter(({ rules }) => rules.classes.has(word) || rules.byClass.has(word) || rules.mentioned?.has(word) === true);
+    const plain = plainSheets(side).filter(({ rules }) => rules.classes.has(word) || rules.byClass.has(word) || rules.mentioned?.has(word) === true || rules.mentioned?.has(escapeClass(word)) === true);
     const fromPlain = plain.flatMap(({ rules, offset }) => (rules.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: offset + entry.order })));
     const othersPlain = plain.flatMap(({ rules }) => othersNaming(rules, word));
     const kind = classKind(word, project, (each) => Boolean(oracle.classCss(each)), config.markers);
@@ -1540,6 +1517,17 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
+      // A sheet a Module imports is the Module's where a bundler inlines it; where one scopes it on its own, the Module's
+      // classes get none of its rules. Both readings are compared: what differs only under the second is said.
+      if ([...sides[0]!, ...sides[1]!].some(isImported)) {
+        const inlined = new Set(result.differences.map((row) => JSON.stringify([row.theme, row.condition, row.subject, row.prop, row.before, row.after])));
+        const own = (entries: Entry[]) => entries.filter((entry) => !isImported(entry));
+        const apart = compareOnElement(own(sides[0]!), own(sides[1]!), { line, classes: text }, land, classes).result;
+        const props = [...new Set(apart.differences.filter((row) => !inlined.has(JSON.stringify([row.theme, row.condition, row.subject, row.prop, row.before, row.after]))).map((row) => row.prop))];
+        if (props.length > 0) {
+          reasons.add(`where a bundler scopes a sheet a Module imports on its own, the Module's classes get none of that sheet's rules, and then this differs (${props.join(", ")})`);
+        }
+      }
       differences.push(...result.differences);
       if (result.differences.length > 0) ok = false;
       for (const reason of result.unproved) reasons.add(reason);
@@ -1586,6 +1574,30 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   if (oldSites.length !== newSites.length) {
     unproved.push({ line: 0, reason: `${oldSites.length} class sites before, ${newSites.length} after`, kind: "change" });
   }
+  // What reach.ts reads, and the file's elements with each site read on both sides (layoutOf), before any is compared.
+  const reachInput: ReachInput = {
+    typescript: t,
+    context,
+    oldFile,
+    pairs: [
+      ...(oldSites.length === newSites.length ? oldSites.map((site, index) => ({ site, tree: newSites[index]!.tree, merged: newSites[index]!.merged })) : []),
+      ...lonePairs.flatMap(({ site, tree, merged }) => (tree ? [{ site, tree, merged: merged ?? false }] : [])),
+    ],
+    readModules: (tree, side) => moduleCombinations(tree, readers[side].text),
+    rulesOf,
+    projectRules,
+    projectReaches: (start) =>
+      [...(global ? [global] : []), ...plainSheets("old").map((row) => row.rules), ...plainSheets("new").map((row) => row.rules)].some(
+        (rules) =>
+          rules.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
+          [...rules.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::"))),
+      ),
+    isStyleRead,
+    moduleClasses: moduleClassesOf,
+    elementRules: { pairs, unread: unreadRules },
+  };
+  const placed = layoutOf(reachInput);
+  layout = placed;
   oldSites.forEach((oldSite, siteIndex) => {
     const newSite = newSites[siteIndex];
     if (newSite) compareSite(oldSite, newSite.tree, newSite.merged);
@@ -1625,27 +1637,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   }
 
   // Rules that style another element (space-y-*, divide-*, *:, [&_svg]:), compared there with its own: reach.ts.
-  const reach = checkReach({
-    typescript: t,
-    context,
-    oldFile,
-    pairs: [
-      ...(oldSites.length === newSites.length ? oldSites.map((site, index) => ({ site, tree: newSites[index]!.tree, merged: newSites[index]!.merged })) : []),
-      ...lonePairs.flatMap(({ site, tree, merged }) => (tree ? [{ site, tree, merged: merged ?? false }] : [])),
-    ],
-    readModules: (tree, side) => moduleCombinations(tree, readers[side].text),
-    rulesOf,
-    projectRules,
-    projectReaches: (start) =>
-      [...(global ? [global] : []), ...plainSheets("old").map((row) => row.rules), ...plainSheets("new").map((row) => row.rules)].some(
-        (rules) =>
-          rules.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
-          [...rules.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::"))),
-      ),
-    isStyleRead,
-    moduleClasses: moduleClassesOf,
-    elementRules: { pairs, unread: unreadRules },
-  });
+  const reach = checkReach(reachInput, placed);
   differences.push(...reach.differences);
   unproved.push(...reach.unproved);
   // A site counted proved whose rules a finding there is about is taken back: each site counts once in the verdict.

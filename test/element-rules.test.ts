@@ -72,6 +72,8 @@ const SHEETS: Record<string, string> = {
   ".element-rules-bare.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss/theme.css" layer(theme);\n@import "tailwindcss/utilities.css" layer(utilities);\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
   // The same, with a second base rule of no weight after the first, on a p with no class.
   ".element-rules-bare2.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss/theme.css" layer(theme);\n@import "tailwindcss/utilities.css" layer(utilities);\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n  :where(p:not([class])) { margin-bottom: 1rem; }\n}\n`,
+  // Rules that test the class attribute of an element around the one they style: a parent's, a child's.
+  ".element-rules-above.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n[class^="text-"] > p { letter-spacing: 1px; }\ndiv:has(> [class^="text-"]) { word-spacing: 1px; }\n`,
   // A plugin, whose base styles no sheet here holds.
   ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
@@ -385,11 +387,12 @@ test("whether a class site writes a class attribute is each combination's: a par
   const passed = convert(`export const a = (cls?: string) => <div className="[&_a]:underline"><a href="#" className={cls}>x</a></div>;\n`, "Passed.tsx").check();
   const said = [...passed.differences.map((row) => row.condition), ...passed.unproved.map((row) => row.reason)];
   assert.ok(said.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(passed));
-  // A spread after the className that passes one gives both sides the same attribute; where it passes none, each side
-  // has its own, and here both have a class: `a:not([class])` lands on neither.
+  // A spread after the className may pass one in its place (`className: undefined` leaves none), or not: both are
+  // compared. Where it does, `a:not([class])` may land on both sides, beating `[&_a]:underline` before and losing to
+  // the Module's `.c0 a` after.
   const spreadOver = convert(`export const a = (rest: object) => <div className="[&_a]:underline"><a href="#" className="font-bold" {...rest}>x</a></div>;\n`, "Over.tsx").check();
   const over = [...spreadOver.differences.map((row) => row.condition), ...spreadOver.unproved.map((row) => row.reason)];
-  assert.ok(!over.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(spreadOver));
+  assert.ok(over.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(spreadOver));
   // A rule on the class attribute's value is read on each side by its own classes, a spread after them or not: size-6
   // kept `svg:not([class*="size-"])` off before; the Module's name may not after.
   const sized = convert(`export const a = (props: object) => <svg className="size-6" {...props} />;\n`, "Sized.tsx").check();
@@ -533,10 +536,10 @@ test("a sheet the file loads for its own sake, or a Module by a namespace, ranks
   // A preprocessor's sheet isn't read, and is said.
   const sassy = loaded(`import "./Theme.scss";\n`, "data-kind", "Sassed");
   assert.ok(sassy.unproved.some((row) => /^import "\.\/Theme\.scss" isn't read: this proof doesn't read a preprocessor's sheet/.test(row.reason)), JSON.stringify(sassy.unproved));
-  // One read as text styles nothing: neither ranked nor said.
+  // One read as text is on the page only where the file puts it there: not ranked, and said.
   const inlined = loaded(`import text from "./Plain.css?inline";\n`, "data-kind", "Inlined");
   assert.ok(!inlined.differences.some((row) => row.prop === "font-weight"), JSON.stringify(inlined));
-  assert.ok(!inlined.unproved.some((row) => /Plain\.css/.test(row.reason)), JSON.stringify(inlined.unproved));
+  assert.ok(inlined.unproved.some((row) => /^import "\.\/Plain\.css\?inline" isn't read: the file reads that sheet as text or a URL/.test(row.reason)), JSON.stringify(inlined.unproved));
   // A plain sheet's own `@import` that can't be followed is said.
   writeFileSync(file("Remote.css"), '@import "https://cdn.example.com/x.css";\n[data-kind] {\n  font-weight: 900;\n}\n');
   const remote = loaded(`import "./Remote.css";\n`, "data-kind", "Remoted");
@@ -569,6 +572,11 @@ test("a plain sheet the file imports: its classes are the project's for that fil
   assert.ok(report.differences.some((row) => row.prop === "font-weight" && row.before === "600" && row.after === "700"), JSON.stringify(report));
   // .card, which only that sheet defines, is read there, not said unknown.
   assert.ok(!report.unproved.some((row) => /\.card is kept/.test(row.reason)), JSON.stringify(report.unproved));
+  // The migration reads it the same way: font-bold, which that sheet names, stays as written, and nothing differs.
+  const kept = convert(`import "./Card.css";\nexport const a = <p className="font-bold underline">x</p>;\n`, "CardKept.tsx");
+  assert.match(kept.draft.output, /font-bold/);
+  assert.ok(!/font-weight/.test(kept.draft.moduleCss), kept.draft.moduleCss);
+  assert.deepEqual(kept.check().differences, []);
 });
 
 test("a Module's rule naming a class past a bare :global, and a rule in a sheet a Module imports, match as the Module's sheet reads", () => {
@@ -582,7 +590,9 @@ test("a Module's rule naming a class past a bare :global, and a rule in a sheet 
     oldModuleCss: "",
   });
   assert.ok(globbed.differences.some((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700"), JSON.stringify(globbed));
-  // A sheet the Module imports reads as written into it: its .lead is the Module's, on the element that reads host.lead.
+  // A sheet the Module imports: its .lead is the Module's where a bundler inlines that sheet, and its own where one scopes
+  // it on its own. Both are compared: under the second, `p:not(.lead)` lands on the p that reads host.lead, losing to
+  // mb-4 before and beating the Module's .c0 (a layer down) after.
   writeFileSync(file("HostPart.css"), "@layer components {\n  p:not(.lead) {\n    margin-bottom: 0;\n  }\n}\n");
   writeFileSync(file("Host.module.css"), '@import "./HostPart.css";\n.lead {\n  font-style: normal;\n}\n');
   const layered = { ...context, config: { ...context.config, layers: [{ match: /Hosted/, layer: "components" }] } };
@@ -593,7 +603,36 @@ test("a Module's rule naming a class past a bare :global, and a rule in a sheet 
     moduleCss: ["@layer components {\n  .c0 {\n    margin-bottom: 1rem;\n  }\n}\n"],
     oldModuleCss: "",
   });
-  assert.ok(!hosted.differences.some((row) => row.prop === "margin-bottom"), JSON.stringify(hosted));
+  assert.ok(hosted.differences.some((row) => row.prop === "margin-bottom" && row.before === "16px" && row.after === "0"), JSON.stringify(hosted));
+});
+
+test("a rule's test of another element's class attribute reads that element's own site per side, or is said where it can't", async () => {
+  const above = await contextOn("test/.element-rules-above.tmp.css");
+  // The div's text-sm met `[class^="text-"]` before; its Module class may not after: the p's letter-spacing differs.
+  const parent = convert(`export const a = <div className="text-sm"><p className="font-bold">x</p></div>;\n`, "Above.tsx", above).check();
+  assert.ok(parent.differences.some((row) => row.prop === "letter-spacing"), JSON.stringify(parent));
+  // `div:has(> [class^="text-"])` on the div turns on its child's classes, which the conversion changes: said.
+  const child = convert(`export const a = <div className="mt-2"><p className="text-sm">x</p></div>;\n`, "Inside.tsx", above).check();
+  assert.ok(child.unproved.some((row) => /turns on the class attribute of <p L1>/.test(row.reason)), JSON.stringify(child.unproved));
+  // A rule reaching past an element whose classes a hop tests, which the conversion changes: what's past it is said.
+  writeFileSync(file("Hop.module.css"), '.x > [class^="text-"] > a {\n  text-decoration-line: underline;\n}\n');
+  const hop = verify(context, {
+    file: file("Hopped.tsx"),
+    oldSource: `import hop from "./Hop.module.css";\nexport const a = <div className={hop.x}><p className="text-sm"><a href="#">x</a></p></div>;\n`,
+    newSource: `import hop from "./Hop.module.css";\nimport styles from "./Hopped.module.css";\nexport const a = <div className={hop.x}><p className={styles.c0}><a href="#">x</a></p></div>;\n`,
+    moduleCss: [".c0 {\n  font-size: var(--text-sm);\n  line-height: var(--tw-leading, var(--text-sm--line-height));\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(hop.unproved.some((row) => /^reaches past <p L2>, whose class attribute the conversion changes,/.test(row.reason)), JSON.stringify(hop.unproved));
+});
+
+test("a rule on the class attribute that may land on a component's root counts there only where it sets what the reaching rule sets", () => {
+  writeFileSync(file("links.tsx"), `export const Go = ({ className }: { className?: string }) => <a href="#" className={className} />;\n`);
+  const reaches = (source: string, name: string) => convert(source, name).check().unproved.filter((row) => /^reaches <Go>/.test(row.reason));
+  // `a:not([class])` sets text-decoration: not what font-bold sets.
+  assert.deepEqual(reaches(`import { Go } from "./links";\nexport const a = <nav className="[&>a]:font-bold"><Go /></nav>;\n`, "Bolded.tsx"), []);
+  // It sets what underline sets: it may outrank it there.
+  assert.ok(reaches(`import { Go } from "./links";\nexport const a = <nav className="[&>a]:underline"><Go /></nav>;\n`, "Lined.tsx").length > 0);
 });
 
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {
