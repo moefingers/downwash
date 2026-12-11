@@ -301,13 +301,16 @@ export interface ModuleRules extends NotRead {
    * can't be read): a block of UTILITY_PLACES places, in Tailwind's own order.
    */
   utilitiesAt?: number;
-  /** Where the rules after the import that brings Tailwind's reset (`tailwindcss`, its preflight) start in the sheet's order. */
+  /**
+   * Where the rules after Tailwind's reset start in the sheet's order: right after its preflight's own rules, at any
+   * depth it's imported, or after an import of it that can't be read. Undefined where the sheet brings no reset.
+   */
   afterReset?: number;
 }
 
 /** The places Tailwind's utilities take in a sheet's order (ModuleRules.utilitiesAt). */
 export const UTILITY_PLACES = 100_000;
-/** An import that brings Tailwind's reset: the package, or its preflight. */
+/** An import that brings Tailwind's reset: the package, or its preflight; and the reset's own file. */
 const RESET_IMPORT = /^tailwindcss(?:\/preflight(?:\.css)?)?$/;
 const RESET_FILE = /[\\/]tailwindcss[\\/]preflight\.css$/;
 
@@ -778,10 +781,8 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const elementRules: ElementRule[] = [];
   const read = new Set<string>(file ? [file] : []);
   let order = 0;
-  /** Where Tailwind writes its utilities, and where the rules after the reset's import start (ModuleRules). */
+  /** Where Tailwind writes its utilities, and where the rules after the reset start (ModuleRules). */
   const places: Pick<ModuleRules, "utilitiesAt" | "afterReset"> = {};
-  /** Tailwind's preflight was read, in the import being read. */
-  let readReset = false;
   /** Tailwind's utilities take their places here, once. */
   const placeUtilities = () => {
     if (places.utilitiesAt !== undefined) return;
@@ -968,7 +969,6 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           const path = spec ? options.importFrom(spec, from) : null;
           if (path && !read.has(path)) {
             read.add(path);
-            if (RESET_FILE.test(path)) readReset = true;
             let nodes: ChildNode[] | undefined;
             try {
               nodes = parse(readFileSync(path, "utf8"), path);
@@ -977,13 +977,16 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
             }
             // Its rules hold only where its media and supports conditions do.
             if (nodes) visit(nodes, [...at, ...tail.at], into, null, "&", path);
-          } else if (!path && spec === "tailwindcss") {
-            // Unread, Tailwind still writes its utilities here.
-            for (const listed of TAILWIND_LAYERS) noteLayer(within(into, listed));
-            placeUtilities();
+            // Whatever comes after the reset's own rules follows them on the page, at any depth it's imported.
+            if (RESET_FILE.test(path) && places.afterReset === undefined) places.afterReset = order;
+          } else if (!path && spec && RESET_IMPORT.test(spec)) {
+            // Unread, Tailwind still writes its reset here, and with the package its utilities.
+            if (spec === "tailwindcss") {
+              for (const listed of TAILWIND_LAYERS) noteLayer(within(into, listed));
+              placeUtilities();
+            }
+            if (places.afterReset === undefined) places.afterReset = order;
           }
-          // What comes after the import that brings the reset follows it on the page.
-          if (from === file && places.afterReset === undefined && (readReset || RESET_IMPORT.test(spec ?? ""))) places.afterReset = order;
         } else if (rule.name === "tailwind" && /^utilities\b/.test(rule.params.trim())) {
           // Where Tailwind writes its utilities, in its own order.
           placeUtilities();

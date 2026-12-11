@@ -88,8 +88,8 @@ export function baseline(prop: string): string | undefined {
 
 /**
  * A box's rules with what the project's base layer gives every element, as the `*` rule it stands for: in the base
- * layer, with no weight, at `order`: where the stylesheet's own rules start (verify's baselineOrder), or below every rule
- * given where none is the stylesheet's.
+ * layer, with no weight, at `order`: right after Tailwind's reset (verify's baselinePlaces), or below every rule given
+ * where none is the stylesheet's.
  * Only an element gets it: a base rule on `*` doesn't reach a pseudo-element.
  */
 export function onBaseline(subject: string, entries: Entry[], given: Record<string, string> | undefined, order = -2_000_000): Entry[] {

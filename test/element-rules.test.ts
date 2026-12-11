@@ -65,6 +65,11 @@ const SHEETS: Record<string, string> = {
   ".element-rules-imports.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@import "./.element-rules-star.tmp.css";\n@import "./.element-rules-type.tmp.css";\n`,
   ".element-rules-star.tmp.css": "@layer base {\n  * { margin: 0; }\n}\n",
   ".element-rules-type.tmp.css": "@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n",
+  // Tailwind's reset brought by a sheet the stylesheet imports, with a base rule of no weight of its own after it.
+  ".element-rules-nested.tmp.css": `@layer theme, base, components, utilities;\n@import "./.element-rules-tw.tmp.css";\n`,
+  ".element-rules-tw.tmp.css": `@import "tailwindcss";\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
+  // Tailwind's theme and utilities without its reset, and a base rule of no weight.
+  ".element-rules-bare.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss/theme.css" layer(theme);\n@import "tailwindcss/utilities.css" layer(utilities);\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
   ".element-rules-legacy.tmp.css": `@layer theme, base, components, utilities;\n@import "./.element-rules-legacy-part.tmp.css";\n@import "tailwindcss";\n`,
   ".element-rules-legacy-part.tmp.css": "@layer utilities {\n  [data-tone] { margin-bottom: 1rem; }\n}\n",
@@ -292,6 +297,26 @@ test("the baseline stands right after the import that brings the reset: a base r
   provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "ImportedDiv.tsx"));
 });
 
+test("the baseline stands right after the reset however deep the sheet that imports it: a base rule after the reset there beats it", async () => {
+  // The stylesheet imports a sheet that imports Tailwind, then says `:where(p)` itself.
+  const leaning = await basedOn("test/.element-rules-nested.tmp.css");
+  const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Nested.tsx");
+  assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
+  assert.equal(own.proved, 0);
+  const reached = leaning(`export const a = <div className="text-sm [&_p]:mb-0"><p>x</p></div>;\n`, "NestedReach.tsx");
+  assert.ok(reached.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(reached));
+});
+
+test("where the stylesheet brings no reset, a site whose comparison turns on where the baseline stands is unproved", async () => {
+  // At the stylesheet's start, `:where(p)` beats the baseline; at its end, the baseline beats it.
+  const leaning = await basedOn("test/.element-rules-bare.tmp.css");
+  const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Unreset.tsx");
+  assert.ok(own.unproved.some((row) => row.line === 1 && /brings no Tailwind reset/.test(row.reason)), JSON.stringify(own.unproved));
+  // Control: where no rule of no weight competes with it, both places say the same.
+  const div = leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "UnresetDiv.tsx");
+  assert.ok(!div.unproved.some((row) => /brings no Tailwind reset/.test(row.reason)), JSON.stringify(div.unproved));
+});
+
 test("Tailwind's utilities stand where the stylesheet imports Tailwind: a sheet imported ahead of it comes before them", async () => {
   // Modules go in the components layer, below the utilities layer that `[data-tone]` and the utilities share.
   const legacy = await contextOn("test/.element-rules-legacy.tmp.css", { layers: [{ match: /Legacy/, layer: "components" }] });
@@ -358,6 +383,21 @@ test("whether a class site writes a class attribute is each combination's: a par
     oldModuleCss: "",
   });
   assert.ok(emptied.differences.some((row) => /text-decoration/.test(row.prop) && row.after === "none"), JSON.stringify(emptied));
+  // The same with a spread after the className on both sides: where the sides' own sites differ, each keeps its own.
+  const spreadEmptied = verify(context, {
+    file: file("Spreaded.tsx"),
+    oldSource: `export const a = (on: boolean, rest: object) => <a href="#" className={on ? "font-bold" : ""} {...rest}>x</a>;\n`,
+    newSource: `import styles from "./Spreaded.module.css";\nexport const a = (on: boolean, rest: object) => <a href="#" className={on ? styles.c0 : undefined} {...rest}>x</a>;\n`,
+    moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(spreadEmptied.differences.some((row) => /text-decoration/.test(row.prop) && row.after === "none"), JSON.stringify(spreadEmptied));
+  // A `break` inside a case's `if` leaves the switch: the body can run off its end there.
+  const broken = convert(
+    `function tone(on: boolean) {\n  switch (on) {\n    case true:\n      if (on) break;\n      return "font-bold";\n    default:\n      return "font-bold";\n  }\n}\nexport const a = (on: boolean) => <div className="[&_a]:underline"><a href="#" className={tone(on)}>x</a></div>;\n`,
+    "Broken.tsx",
+  ).check();
+  assert.ok(broken.differences.some((row) => /text-decoration/.test(row.prop) && row.before === "none"), JSON.stringify(broken));
 });
 
 test("a rule that matches no element of the file changes nothing", () => {

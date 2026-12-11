@@ -581,8 +581,22 @@ function endsEmpty(t: typeof ts, fn: ts.FunctionLikeDeclaration): boolean {
   };
   visit(body);
   /**
+   * Whether a `break` in a node can leave the switch it's in: one anywhere in it but inside a loop or a switch of its own,
+   * which an unlabeled one leaves instead, or a function; a labeled one, wherever it is.
+   */
+  const breaksOut = (node: ts.Node): boolean => {
+    if (t.isBreakStatement(node)) return true;
+    if (t.isFunctionLike(node)) return false;
+    if (t.isIterationStatement(node, false) || t.isSwitchStatement(node)) {
+      const labeled = (inner: ts.Node): boolean => !t.isFunctionLike(inner) && ((t.isBreakStatement(inner) && inner.label !== undefined) || Boolean(t.forEachChild(inner, (child) => labeled(child) || undefined)));
+      return labeled(node);
+    }
+    return Boolean(t.forEachChild(node, (child) => breaksOut(child) || undefined));
+  };
+  /**
    * Whether a statement always leaves the function: a return or a throw, an if both of whose branches do, a block one of
-   * whose statements does, a switch with a default each of whose cases does or falls into one that does.
+   * whose statements does, a switch with a default each of whose cases does, with no `break` in it that leaves the switch,
+   * or falls into one that does.
    */
   const leaves = (statement: ts.Statement): boolean => {
     if (t.isReturnStatement(statement) || t.isThrowStatement(statement)) return true;
@@ -593,7 +607,7 @@ function endsEmpty(t: typeof ts, fn: ts.FunctionLikeDeclaration): boolean {
       const last = clauses.length - 1;
       return (
         clauses.some((clause) => t.isDefaultClause(clause)) &&
-        clauses.every((clause, index) => (clause.statements.length === 0 && index < last) || (!clause.statements.some((each) => t.isBreakStatement(each)) && clause.statements.some(leaves)))
+        clauses.every((clause, index) => (clause.statements.length === 0 && index < last) || (!clause.statements.some(breaksOut) && clause.statements.some(leaves)))
       );
     }
     return false;

@@ -20,7 +20,19 @@ import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import { builtCouldReach, combinations, presences, readSites, splitBuilt, type BuiltName, type ClassTree, type Presence, type Site } from "./sites.ts";
-import { baselineOrder, compareEntries, newValues, unsetReading, utilitiesOrder, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import {
+  BASELINE_UNPLACED,
+  baselinePlaces,
+  compareEntries,
+  newValues,
+  sameRows,
+  unsetReading,
+  utilitiesOrder,
+  type Comparison,
+  type Difference,
+  type Theme,
+  type VerifyContext,
+} from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -720,6 +732,15 @@ export interface Classes {
    * site, none, or unknown where a spread may pass one. Present unless said.
    */
   present?: Presence;
+}
+
+/**
+ * Whether an element with a spread written after its className has a class attribute, on one side: unknown where the
+ * two sides' own sites agree (what the spread passes is alike on both), else that side's own, so a change between the
+ * sides still shows wherever the spread passes none.
+ */
+export function spreadPresence(old: Presence, next: Presence, side: "old" | "new"): Presence {
+  return old === next ? "unknown" : side === "old" ? old : next;
 }
 
 function and(a: Tri, b: Tri): Tri {
@@ -1861,8 +1882,8 @@ export function checkReach(input: ReachInput): ReachReport {
   const touched = new Set<number>();
   /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
   const reading = unsetReading(context.config);
-  /** Where the project's base layer stands (verify's baselineOrder), as a box of no weight. */
-  const baselineAt = baselineOrder(context) + SHIFT;
+  /** Where the project's base layer may stand (verify's baselinePlaces), as a box of no weight: compared at each. */
+  const baselineAt = baselinePlaces(context).map((at) => at + SHIFT);
   /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
   const report = (line: number, reason: string, view?: SiteView) => {
     if (view) touched.add(view.site.id);
@@ -2139,12 +2160,16 @@ export function checkReach(input: ReachInput): ReachReport {
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
         // No class site of its own: no class, unless a spread can pass one.
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        // A spread after its className may pass another, or none.
+        // A spread after its className may pass another, or none: whether there's one at all is unknown where both sides
+        // would say the same without it; where they wouldn't, each side's own, so the change shows (spreadPresence).
         const classes: Classes = !own
           ? { words: [], open: element.spread, present: element.spread ? "unknown" : false }
-          : element.spreadOverClass
-            ? { words: own.words, open: true, hashed: own.hashed, present: "unknown" }
-            : { words: own.words, open: own.open, hashed: own.hashed, present: own.present };
+          : {
+              words: own.words,
+              open: own.open || element.spreadOverClass === true,
+              hashed: own.hashed,
+              present: element.spreadOverClass ? spreadPresence(combos[ownIndex]!.old.present, combos[ownIndex]!.new.present, side) : own.present,
+            };
         classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {
@@ -2222,11 +2247,14 @@ export function checkReach(input: ReachInput): ReachReport {
         const text = combos.map((combo, index) => `${sources[index] === element.site ? "" : `L${sources[index]!.line}: `}${combo.text}`).join(" | ");
         // As verify compares an element, a held utility valued as the old side values it. A change the ledger
         // allows passes, uncounted here: the sites' own comparisons count theirs. The project's base layer stands where
-        // verify puts it, as one box of no weight.
-        const compared = compareRanked(
-          (oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, baselineAt),
-          here,
-        );
+        // verify puts it, as one box of no weight; where that can't be read, at each place it may, said where they differ.
+        let unplaced = false;
+        const compared = compareRanked((oldExtra, newExtra) => {
+          const [first, ...rest] = baselineAt.map((at) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, at));
+          if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
+          return first!;
+        }, here);
+        if (unplaced) report(line, `${labelOf(element)}: ${BASELINE_UNPLACED}`, element.site);
         const result = compared.result;
         for (const row of compared.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
         for (const when of result.cut) cut.set(conditionKey(when), when);

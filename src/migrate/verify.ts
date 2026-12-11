@@ -22,6 +22,7 @@ import {
   pairRules,
   placements,
   rankOn,
+  spreadPresence,
   uncertainReason,
   unreadReason,
   type Classes,
@@ -100,11 +101,30 @@ const COMPOSED_ORDER = -1_000_000;
 
 /**
  * Where what the project's base layer gives every element (config.baseline) stands: as its stylesheet's `*` rule, right
- * after the import that brings Tailwind's reset, before anything the stylesheet says or imports after it; at its start
- * where it imports no reset. `start` is where the stylesheet's rules start in the order they're placed on.
+ * after Tailwind's reset (its preflight's own rules, at any depth it's imported), before anything the stylesheet says or
+ * imports after it. `start` is where the stylesheet's rules start in the order they're placed on. Where the stylesheet
+ * brings no reset, its place can't be read: the first of baselinePlaces, the start.
  */
 export function baselineOrder(context: VerifyContext, start = GLOBAL_ORDER): number {
   return start + (globalSheet(context)?.afterReset ?? 0) - 0.5;
+}
+
+/**
+ * Each place the baseline may stand, `start` and `end` bounding the stylesheet in the order rules are placed on: right
+ * after the reset (baselineOrder); where the stylesheet brings none, anywhere in it, so at its start and its end, each
+ * compared, and the site said where they differ (BASELINE_UNPLACED).
+ */
+export function baselinePlaces(context: VerifyContext, start = GLOBAL_ORDER, end = SHEET_ORDER): number[] {
+  if (context.config.baseline === undefined || globalSheet(context)?.afterReset !== undefined) return [baselineOrder(context, start)];
+  return [start - 0.5, end - 0.5];
+}
+
+/** Why a site whose comparison turns on where the baseline stands, where that can't be read, is unproved. */
+export const BASELINE_UNPLACED = "the stylesheet brings no Tailwind reset, so where `baseline`'s `*` rule stands among its base rules can't be read, and that changes what wins here";
+
+/** A comparison's differences as one text: two comparisons that say the same. */
+export function sameRows(comparison: Comparison): string {
+  return JSON.stringify(comparison.differences.map((row) => [row.theme, row.condition, row.subject, row.prop, row.before, row.after]));
 }
 
 /**
@@ -1024,6 +1044,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const pairs = pairRules(elementRules.old, elementRules.new);
   /** How the comparison reads a longhand no rule sets: the project's base layer, the reset (rankOn weighs rules by it). */
   const reading = unsetReading(config);
+  /** Each place the project's base layer may stand (baselinePlaces): one, right after the reset, where that's read. */
+  const places = baselinePlaces(context);
   const unreadRules = pairs.flatMap((pair) => {
     const rule = (pair.old ?? pair.new)!;
     return rule.unread ? [rule] : [];
@@ -1058,7 +1080,13 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     land: ReturnType<typeof landerFor>,
     classes: Record<Side, Classes>,
   ): { result: Comparison; reasons: string[] } => {
-    const run = (oldExtra: Entry[], newExtra: Entry[]) => compareEntries([...oldEntries, ...oldExtra], [...newEntries, ...newExtra], context, where);
+    // At each place the baseline may stand (baselinePlaces): said where they differ.
+    let unplaced = false;
+    const run = (oldExtra: Entry[], newExtra: Entry[]) => {
+      const [first, ...rest] = places.map((at) => compareEntries([...oldEntries, ...oldExtra], [...newEntries, ...newExtra], context, where, newValues, at));
+      if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
+      return first!;
+    };
     const reasons: string[] = [];
     for (const rule of unreadRules) if (land(rule, undefined) !== false) reasons.push(unreadReason(rule));
     // What the site's rules give each box, as the comparison reads them: what each rule is weighed against.
@@ -1073,6 +1101,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     );
     const { result, uncertain } = compareRanked(run, landed);
     for (const row of uncertain) reasons.push(uncertainReason(row));
+    if (unplaced) reasons.push(BASELINE_UNPLACED);
     return { result, reasons };
   };
 
@@ -1336,20 +1365,23 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
       // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
       // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. A spread
-      // after the className may pass another, or none.
+      // after the className may pass another, or none: unknown where both sides' own agree, else each side's own
+      // (spreadPresence).
       const overridden = place?.element.spreadOverClass === true;
+      const ownPresent = { old: oldPresent[index] ?? "unknown", new: newPresent[index] ?? "unknown" } as const;
+      const presentOn = (side: Side) => (overridden ? spreadPresence(ownPresent.old, ownPresent.new, side) : ownPresent[side]);
       const classes: Record<Side, Classes> = {
         old: {
           words,
           open: overridden || passedBefore.length + built.length > 0,
           hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
-          present: overridden ? "unknown" : (oldPresent[index] ?? "unknown"),
+          present: presentOn("old"),
         },
         new: {
           words: [...stayed, ...plainAfter],
           open: overridden || passedAfter.length + built.length > 0,
           hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
-          present: overridden ? "unknown" : (newPresent[index] ?? "unknown"),
+          present: presentOn("new"),
         },
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
