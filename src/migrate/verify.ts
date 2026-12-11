@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
-import { cascadeWinners, conditionKey, conditionsOf, bySubject, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
+import { cascadeWinners, conditionKey, conditionsOf, bySubject, entrySpecificity, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
 import {
   globalsUnwrapped,
   kindOf,
@@ -35,7 +35,6 @@ import {
   pairRules,
   placements,
   rankOn,
-  spreadPresence,
   uncertainReason,
   unreadReason,
   type Classes,
@@ -123,13 +122,17 @@ export function baselineOrder(context: VerifyContext, start = GLOBAL_ORDER): num
 }
 
 /**
- * Each place the baseline may stand, `start` and `end` bounding the stylesheet in the order rules are placed on: right
- * after the reset (baselineOrder); where the stylesheet brings none, anywhere in it, so at its start and its end, each
- * compared, and the site said where they differ (BASELINE_UNPLACED).
+ * Each place the baseline may stand among the rules compared, their orders `shift`ed as reach boxes them: right after
+ * the reset (baselineOrder); where the stylesheet brings none, anywhere in it, so at its start, at its end, and right
+ * after each rule of no weight in the base layer that ranks there (the only places where which of them it beats
+ * changes), each compared, and the site said where they differ (BASELINE_UNPLACED).
  */
-export function baselinePlaces(context: VerifyContext, start = GLOBAL_ORDER, end = SHEET_ORDER): number[] {
+export function baselinePlaces(context: VerifyContext, entries: Entry[] = [], shift = 0): number[] {
+  const start = GLOBAL_ORDER + shift;
+  const end = SHEET_ORDER + shift;
   if (context.config.baseline === undefined || globalSheet(context)?.afterReset !== undefined) return [baselineOrder(context, start)];
-  return [start - 0.5, end - 0.5];
+  const after = entries.filter((entry) => entry.layer === "base" && entry.order >= start && entry.order < end && entrySpecificity(entry) === 0).map((entry) => entry.order + 0.5);
+  return [...new Set([start - 0.5, ...after, end - 0.5])].sort((a, b) => a - b);
 }
 
 /** Why a site whose comparison turns on where the baseline stands, where that can't be read, is unproved. */
@@ -1126,8 +1129,6 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const pairs = pairRules(elementRules.old, elementRules.new);
   /** How the comparison reads a longhand no rule sets: the project's base layer, the reset (rankOn weighs rules by it). */
   const reading = unsetReading(config);
-  /** Each place the project's base layer may stand (baselinePlaces): one, right after the reset, where that's read. */
-  const places = baselinePlaces(context);
   const unreadRules = pairs.flatMap((pair) => {
     const rule = (pair.old ?? pair.new)!;
     return rule.unread ? [rule] : [];
@@ -1165,7 +1166,9 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     // At each place the baseline may stand (baselinePlaces): said where they differ.
     let unplaced = false;
     const run = (oldExtra: Entry[], newExtra: Entry[]) => {
-      const [first, ...rest] = places.map((at) => compareEntries([...oldEntries, ...oldExtra], [...newEntries, ...newExtra], context, where, newValues, at));
+      const a = [...oldEntries, ...oldExtra];
+      const b = [...newEntries, ...newExtra];
+      const [first, ...rest] = baselinePlaces(context, [...a, ...b]).map((at) => compareEntries(a, b, context, where, newValues, at));
       if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
       return first!;
     };
@@ -1467,25 +1470,23 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       compared = true;
       // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
       // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
-      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. A spread
-      // after the className may pass another, or none: unknown where both sides' own agree, else each side's own
-      // (spreadPresence). A Module's own class, as a rule that names no class marks it, is the sheet's it's read from.
-      const overridden = place?.element.spreadOverClass === true;
-      const ownPresent = { old: oldPresent[index] ?? "unknown", new: newPresent[index] ?? "unknown" } as const;
-      const presentOn = (side: Side) => (overridden ? spreadPresence(ownPresent.old, ownPresent.new, side) : ownPresent[side]);
+      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. Each side is
+      // read by its own site alone, never one state for both: a spread written after the className that passes one
+      // gives both sides the same attribute, so only where it passes none can they differ, and there each has its own.
+      // A Module's own class, as a rule that names no class marks it, is the sheet's it's read from.
       const classes: Record<Side, Classes> = {
         old: {
           words,
-          open: overridden || passedBefore.length + built.length > 0,
+          open: passedBefore.length + built.length > 0,
           hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
-          present: presentOn("old"),
+          present: oldPresent[index] ?? "unknown",
           modules: moduleClassesOf("old", before),
         },
         new: {
           words: [...stayed, ...plainAfter],
-          open: overridden || passedAfter.length + built.length > 0,
+          open: passedAfter.length + built.length > 0,
           hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
-          present: presentOn("new"),
+          present: newPresent[index] ?? "unknown",
           modules: moduleClassesOf("new", after),
         },
       };

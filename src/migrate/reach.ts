@@ -285,8 +285,6 @@ export interface Element {
   /** Each attribute: its text when a literal, true when bare, null when an expression or a spread after it may pass another. */
   attributes: Map<string, string | true | null>;
   spread: boolean;
-  /** A spread after its className, which may pass another or none. */
-  spreadOverClass?: boolean;
   /** Its `className` site, when it has one. */
   site?: SiteView;
   /** Whether it's the first, the last child of its parent, as far as the JSX shows. */
@@ -499,17 +497,15 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
     const tag = opening.tagName.getText(file);
     const attributes = new Map<string, string | true | null>();
     const properties = opening.attributes.properties;
-    // A spread written after an attribute may pass that one too, or drop it: what the attribute says is unknown.
+    // A spread written after an attribute may pass that one too, or drop it: what the attribute says is unknown, the
+    // same on both sides, as the conversion changes no attribute but the class one (which each side reads by its site).
     const lastSpread = properties.reduce((last, property, index) => (t.isJsxSpreadAttribute(property) ? index : last), -1);
-    let spreadOverClass = false;
     properties.forEach((property, index) => {
       if (t.isJsxSpreadAttribute(property)) return;
       const name = property.name.getText(file);
       const init = property.initializer;
-      if (index < lastSpread) {
-        attributes.set(name, null);
-        if (name === "className" || name === "class") spreadOverClass = true;
-      } else if (!init) attributes.set(name, true);
+      if (index < lastSpread) attributes.set(name, null);
+      else if (!init) attributes.set(name, true);
       else if (t.isStringLiteral(init)) attributes.set(name, init.text);
       else if (t.isJsxExpression(init) && init.expression && t.isStringLiteralLike(init.expression)) attributes.set(name, init.expression.text);
       else attributes.set(name, null);
@@ -524,7 +520,6 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
       line: lineOf(opening),
       attributes,
       spread: lastSpread >= 0,
-      ...(spreadOverClass ? { spreadOverClass } : {}),
       first: "unknown",
       last: "unknown",
     };
@@ -746,15 +741,6 @@ export interface Classes {
 
 /** A Module's own class, marked as its sheet's (moduleClass): its name and the sheet's mark. */
 const MODULE_CLASS = /^(.*)@m([^@]+)$/;
-
-/**
- * Whether an element with a spread written after its className has a class attribute, on one side: unknown where the
- * two sides' own sites agree (what the spread passes is alike on both), else that side's own, so a change between the
- * sides still shows wherever the spread passes none.
- */
-export function spreadPresence(old: Presence, next: Presence, side: "old" | "new"): Presence {
-  return old === next ? "unknown" : side === "old" ? old : next;
-}
 
 function and(a: Tri, b: Tri): Tri {
   if (a === false || b === false) return false;
@@ -1901,8 +1887,6 @@ export function checkReach(input: ReachInput): ReachReport {
   const touched = new Set<number>();
   /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
   const reading = unsetReading(context.config);
-  /** Where the project's base layer may stand (verify's baselinePlaces), as a box of no weight: compared at each. */
-  const baselineAt = baselinePlaces(context).map((at) => at + SHIFT);
   /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
   const report = (line: number, reason: string, view?: SiteView) => {
     if (view) touched.add(view.site.id);
@@ -2081,6 +2065,9 @@ export function checkReach(input: ReachInput): ReachReport {
         return found;
       };
       if (input.elementRules.unread.some((rule) => landAt(rule.selector) !== false)) return true;
+      // The root's class attribute holds what the caller passes too, read here on neither side: a rule that turns on it
+      // and may land there competes.
+      if (input.elementRules.pairs.some((pair) => pair.byClass && landAt((pair.old ?? pair.new)!.selector) !== false)) return true;
       const ranked = rankOn(
         input.elementRules.pairs,
         (_side, rule) => landAt(rule.selector),
@@ -2177,19 +2164,13 @@ export function checkReach(input: ReachInput): ReachReport {
         };
         const ownView = element.site;
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
-        // No class site of its own: no class, unless a spread can pass one.
+        // No class site of its own: no class, unless a spread can pass one, the same on both sides. With one, each side is
+        // read by its own site alone: a spread after it that passes a className gives both sides the same attribute, so
+        // only where it passes none can they differ, and there each has its own.
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        // A spread after its className may pass another, or none: whether there's one at all is unknown where both sides
-        // would say the same without it; where they wouldn't, each side's own, so the change shows (spreadPresence).
         const classes: Classes = !own
           ? { words: [], open: element.spread, present: element.spread ? "unknown" : false }
-          : {
-              words: own.words,
-              open: own.open || element.spreadOverClass === true,
-              hashed: own.hashed,
-              present: element.spreadOverClass ? spreadPresence(combos[ownIndex]!.old.present, combos[ownIndex]!.new.present, side) : own.present,
-              modules: own.modules,
-            };
+          : { words: own.words, open: own.open, hashed: own.hashed, present: own.present, modules: own.modules };
         classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {
@@ -2270,7 +2251,10 @@ export function checkReach(input: ReachInput): ReachReport {
         // verify puts it, as one box of no weight; where that can't be read, at each place it may, said where they differ.
         let unplaced = false;
         const compared = compareRanked((oldExtra, newExtra) => {
-          const [first, ...rest] = baselineAt.map((at) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, at));
+          const old = [...a, ...oldExtra];
+          const next = [...b, ...newExtra];
+          // Where the project's base layer may stand (verify's baselinePlaces), as a box of no weight: compared at each.
+          const [first, ...rest] = baselinePlaces(context, [...old, ...next], SHIFT).map((at) => compareEntries(old, next, context, { line, classes: text }, newSideValues, at));
           if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
           return first!;
         }, here);

@@ -70,6 +70,8 @@ const SHEETS: Record<string, string> = {
   ".element-rules-tw.tmp.css": `@import "tailwindcss";\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
   // Tailwind's theme and utilities without its reset, and a base rule of no weight.
   ".element-rules-bare.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss/theme.css" layer(theme);\n@import "tailwindcss/utilities.css" layer(utilities);\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n}\n`,
+  // The same, with a second base rule of no weight after the first, on a p with no class.
+  ".element-rules-bare2.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss/theme.css" layer(theme);\n@import "tailwindcss/utilities.css" layer(utilities);\n@layer base {\n  :where(p) { margin-bottom: 1rem; }\n  :where(p:not([class])) { margin-bottom: 1rem; }\n}\n`,
   // A plugin, whose base styles no sheet here holds.
   ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
@@ -322,6 +324,20 @@ test("where the stylesheet brings no reset, a site whose comparison turns on whe
   assert.ok(!div.unproved.some((row) => /brings no Tailwind reset/.test(row.reason)), JSON.stringify(div.unproved));
 });
 
+test("where the stylesheet brings no reset, the baseline is compared right after each base rule of no weight too, not only at the ends", async () => {
+  // With no class, the new p gets `:where(p:not([class]))`; the old one, with "", doesn't. At either end both sides agree;
+  // with the baseline between the two rules, the old p reads it (0) and the new one the second rule (16px).
+  const bare = await contextOn("test/.element-rules-bare2.tmp.css", { baseline: { margin: "0" } });
+  const report = verify(bare, {
+    file: file("Between.tsx"),
+    oldSource: `export const a = (on: boolean) => <p className={on ? "text-sm" : ""}>x</p>;\n`,
+    newSource: `import styles from "./Between.module.css";\nexport const a = (on: boolean) => <p className={on ? styles.c0 : undefined}>x</p>;\n`,
+    moduleCss: [".c0 {\n  font-size: var(--text-sm);\n  line-height: var(--tw-leading, var(--text-sm--line-height));\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(report.unproved.some((row) => /brings no Tailwind reset/.test(row.reason)), JSON.stringify(report.unproved));
+});
+
 test("Tailwind's utilities stand where the stylesheet imports Tailwind: a sheet imported ahead of it comes before them", async () => {
   // Modules go in the components layer, below the utilities layer that `[data-tone]` and the utilities share.
   const legacy = await contextOn("test/.element-rules-legacy.tmp.css", { layers: [{ match: /Legacy/, layer: "components" }] });
@@ -369,10 +385,14 @@ test("whether a class site writes a class attribute is each combination's: a par
   const passed = convert(`export const a = (cls?: string) => <div className="[&_a]:underline"><a href="#" className={cls}>x</a></div>;\n`, "Passed.tsx").check();
   const said = [...passed.differences.map((row) => row.condition), ...passed.unproved.map((row) => row.reason)];
   assert.ok(said.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(passed));
-  // A spread after the className may pass another, or none.
+  // A spread after the className that passes one gives both sides the same attribute; where it passes none, each side
+  // has its own, and here both have a class: `a:not([class])` lands on neither.
   const spreadOver = convert(`export const a = (rest: object) => <div className="[&_a]:underline"><a href="#" className="font-bold" {...rest}>x</a></div>;\n`, "Over.tsx").check();
-  const over = [...spreadOver.differences.map((row) => row.condition), ...spreadOver.unproved.map((row) => row.reason)];
-  assert.ok(over.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(spreadOver));
+  assert.ok(!spreadOver.differences.some((row) => /text-decoration/.test(row.prop)), JSON.stringify(spreadOver));
+  // A rule on the class attribute's value is read on each side by its own classes, a spread after them or not: size-6
+  // kept `svg:not([class*="size-"])` off before; the Module's name may not after.
+  const sized = convert(`export const a = (props: object) => <svg className="size-6" {...props} />;\n`, "Sized.tsx").check();
+  assert.ok(sized.differences.some((row) => row.prop === "width" && row.before === "24px" && row.after === "16px" && /class\*="size-"/.test(row.condition)), JSON.stringify(sized));
   // A function whose body can run off its end renders nothing there.
   const ending = convert(
     `function tone(on: boolean) {\n  if (on) return "font-bold";\n}\nexport const a = (on: boolean) => <div className="[&_a]:underline"><a href="#" className={tone(on)}>x</a></div>;\n`,
