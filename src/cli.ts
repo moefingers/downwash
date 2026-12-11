@@ -27,9 +27,9 @@ import { supportCheck, type SupportOptions } from "./check/support.ts";
 import { loadFrom, loadOracle } from "./migrate/oracle.ts";
 import { translate, type Draft, type MigrateContext } from "./migrate/translate.ts";
 import { applyNames, namingRequest, reuseNames } from "./migrate/names.ts";
-import { moduleTextsFor, verify, type VerifyContext, type VerifyReport } from "./migrate/verify.ts";
+import { moduleTextsFor, projectUnproved, verify, type ProjectRow, type VerifyContext, type VerifyReport } from "./migrate/verify.ts";
 import { replay, ships } from "./migrate/replay.ts";
-import { rootOptions, settleUnproved, type MigrateConfig } from "./migrate/config.ts";
+import { rootOptions, settleProject, settleUnproved, type MigrateConfig } from "./migrate/config.ts";
 
 export interface DownwashConfig {
   migrate?: MigrateConfig;
@@ -172,6 +172,18 @@ function printProof(report: VerifyReport, settled: Settled) {
   for (const row of settled.accepted) console.log(`     line ${row.line}: accepted, not proved: ${row.accepted} (${row.reason})`);
 }
 
+/**
+ * The rows about the project every file's proof assumes (projectUnproved), once the config's `accept` has had its say:
+ * printed once, an open one as OPEN, and given to each file's entry in the report. No file is proved while one stands
+ * open.
+ */
+function settleProjectRows(config: MigrateConfig, context: VerifyContext): { accepted: (ProjectRow & { accepted: string })[]; open: ProjectRow[] } {
+  const settled = settleProject(config, context.typescript, projectUnproved(context));
+  for (const row of settled.open) console.log(`OPEN ${row.file}:${row.line} (project) ${row.reason}`);
+  for (const row of settled.accepted) console.log(`     ${row.file}:${row.line}: accepted, not proved: ${row.accepted} (${row.reason})`);
+  return settled;
+}
+
 /** How a proof reads once the config's `accept` has had its say: sites proved, and those accepted. */
 function verdictOf(report: VerifyReport, settled: Settled): string {
   return `${report.proved} sites proved${settled.accepted.length > 0 ? `, ${settled.accepted.length} accepted by the config` : ""}`;
@@ -184,6 +196,11 @@ async function runMigrate(config: DownwashConfig, files: string[], flags: { writ
     flags.names && existsSync(flags.names) ? JSON.parse(readFileSync(flags.names, "utf8")) : {};
   const report: unknown[] = [];
   let failed = 0;
+  // While a row about the project stands open, no draft is proved, so none is written.
+  const settledRows = settleProjectRows(config.migrate, context);
+  const settledProject = settledRows.open.length === 0;
+  /** The rows about the project, as verify()'s report carries them: one with `accepted` where the config took it. */
+  const project: ProjectRow[] = [...settledRows.open, ...settledRows.accepted];
   for (const path of files) {
     const file = resolve(config.migrate.root, path);
     let draft = translate(context, file, readFileSync(file, "utf8"), { oneClass: flags.oneClass });
@@ -199,7 +216,7 @@ async function runMigrate(config: DownwashConfig, files: string[], flags: { writ
     const settled = settleUnproved(config.migrate, context.typescript, { file, source: draft.source, unproved: proof.unproved });
     const proved = proof.structure.length + proof.differences.length + settled.open.length === 0;
     if (!proved) failed++;
-    if (flags.write && proved) writeDraft(draft);
+    if (flags.write && proved && settledProject) writeDraft(draft);
     report.push({
       file: rel,
       rules: JSON.parse(namingRequest(draft)).rules,
@@ -211,15 +228,20 @@ async function runMigrate(config: DownwashConfig, files: string[], flags: { writ
       ledger: Object.fromEntries(draft.ledger),
       named: complete,
       proof: { proved: proof.proved, structure: proof.structure, differences: proof.differences, unproved: settled.open, accepted: settled.accepted },
+      project,
     });
     const joined = draft.joined.length > 0 ? `, ${draft.joined.length} joined` : "";
-    const verdict = proved ? verdictOf(proof, settled) : `NOT PROVED${flags.write ? ", not written" : ""}`;
+    const verdict = !proved
+      ? `NOT PROVED${flags.write ? ", not written" : ""}`
+      : settledProject
+        ? verdictOf(proof, settled)
+        : `${verdictOf(proof, settled)}, but a row about the project stands open${flags.write ? ", not written" : ""}`;
     console.log(`${rel}: ${draft.rules.length} rules${joined}, ${draft.refused.length} refused, ${draft.kept.length} kept, ${draft.suspects.length} to read; ${verdict}`);
     printProof(proof, settled);
     for (const row of draft.refused) console.log(`  line ${row.line}: ${row.reason}: ${row.classes}`);
   }
   if (flags.report) writeFileSync(flags.report, `${JSON.stringify(report, null, 1)}\n`);
-  return failed === 0 ? 0 : 1;
+  return failed === 0 && settledProject ? 0 : 1;
 }
 
 async function runVerify(config: DownwashConfig, files: string[], base: string, reportPath?: string) {
@@ -228,6 +250,12 @@ async function runVerify(config: DownwashConfig, files: string[], base: string, 
   const { root } = config.migrate;
   let failed = 0;
   const reports: unknown[] = [];
+  // A row about the project stands for the run: each file's own rows stay as they are, and no file reads as proved
+  // while it's open.
+  const settledRows = settleProjectRows(config.migrate, context);
+  const settledProject = settledRows.open.length === 0;
+  /** The rows about the project, as verify()'s report carries them: one with `accepted` where the config took it. */
+  const project: ProjectRow[] = [...settledRows.open, ...settledRows.accepted];
   for (const path of files) {
     const file = resolve(root, path);
     const rel = relative(root, file).split(sep).join("/");
@@ -242,13 +270,14 @@ async function runVerify(config: DownwashConfig, files: string[], base: string, 
     sayElsewhere(root, report.elsewhere ?? []);
     const settled = settleUnproved(config.migrate, context.typescript, { file: rel, source: oldSource, unproved: report.unproved });
     const problems = report.structure.length + report.differences.length + settled.open.length;
-    console.log(`${problems === 0 ? "ok  " : "FAIL"} ${rel}: ${verdictOf(report, settled)}`);
+    const verdict = problems > 0 ? "FAIL" : settledProject ? "ok  " : "OPEN";
+    console.log(`${verdict} ${rel}: ${verdictOf(report, settled)}${problems === 0 && !settledProject ? ", but a row about the project stands open" : ""}`);
     printProof(report, settled);
     if (problems > 0) failed++;
-    reports.push({ ...report, unproved: settled.open, accepted: settled.accepted, ledger: Object.fromEntries(report.ledger) });
+    reports.push({ ...report, unproved: settled.open, accepted: settled.accepted, ledger: Object.fromEntries(report.ledger), project });
   }
   if (reportPath) writeFileSync(reportPath, `${JSON.stringify(reports, null, 1)}\n`);
-  return failed === 0 ? 0 : 1;
+  return failed === 0 && settledProject ? 0 : 1;
 }
 
 /**

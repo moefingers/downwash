@@ -5,28 +5,47 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
-import { cascadeWinners, conditionKey, conditionsOf, bySubject, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
-import { globalsUnwrapped, kindOf, localMentions, readModule, readStylesheet, withoutGlobals, type Apply, type ModuleRules, type TokenTables, type UnreadImport } from "../css/sheet.ts";
-import { specificity } from "../css/selector.ts";
+import { cascadeWinners, conditionKey, conditionsOf, bySubject, entrySpecificity, type Condition, type Entry, type LayerOrder, type Winner } from "../css/cascade.ts";
+import {
+  globalsUnwrapped,
+  isImported,
+  kindOf,
+  localMentions,
+  moduleClass,
+  readModule,
+  readStylesheet,
+  withoutGlobals,
+  type Apply,
+  type ModuleRules,
+  type TokenTables,
+  type UnreadImport,
+} from "../css/sheet.ts";
+import { escapeClass, specificity } from "../css/selector.ts";
 import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, baselineReading, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
-import { combinations, presences, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
-import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
+import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
+import { classKind, cssImports, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
   asElementConditions,
+  CLASS_ATTRIBUTE,
+  classAttributeReason,
   checkReach,
   compareRanked,
   landOn,
+  layoutOf,
+  matchedOf,
   pairRules,
-  placements,
   rankOn,
+  selectorOf,
   uncertainReason,
   unreadReason,
   type Classes,
+  type Layout,
   type Place,
   type PlacedRule,
+  type ReachInput,
   type RuleLanding,
 } from "./reach.ts";
 
@@ -57,6 +76,11 @@ export interface VerifyReport {
   /** Sites proved equal, and how many values differ under each ledger entry. */
   proved: number;
   ledger: Map<string, number>;
+  /**
+   * The rows about the project this proof assumes (projectUnproved), the same for every file: while one stands open
+   * (settleProject), the file isn't proved, whatever its own rows say.
+   */
+  project?: ProjectRow[];
   /** Imports the file's Modules make of paths the site serves from elsewhere (servedElsewhere): not followed, by choice. */
   elsewhere?: UnreadImport[];
 }
@@ -100,11 +124,61 @@ const COMPOSED_ORDER = -1_000_000;
 
 /**
  * Where what the project's base layer gives every element (config.baseline) stands: as its stylesheet's `*` rule, right
- * after the import that brings Tailwind's reset, before anything the stylesheet says or imports after it; at its start
- * where it imports no reset. `start` is where the stylesheet's rules start in the order they're placed on.
+ * after Tailwind's reset (its preflight's own rules, at any depth it's imported), before anything the stylesheet says or
+ * imports after it. `start` is where the stylesheet's rules start in the order they're placed on. Where the stylesheet
+ * brings no reset, its place can't be read: the first of baselinePlaces, the start.
  */
 export function baselineOrder(context: VerifyContext, start = GLOBAL_ORDER): number {
   return start + (globalSheet(context)?.afterReset ?? 0) - 0.5;
+}
+
+/**
+ * Each place the baseline may stand among the rules compared, their orders `shift`ed as reach boxes them: right after
+ * the reset (baselineOrder); where the stylesheet brings none, anywhere in it, so at its start, at its end, and right
+ * after each rule of no weight in the base layer that ranks there (the only places where which of them it beats
+ * changes), each compared, and the site said where they differ (BASELINE_UNPLACED).
+ */
+export function baselinePlaces(context: VerifyContext, entries: Entry[] = [], shift = 0): number[] {
+  const start = GLOBAL_ORDER + shift;
+  const end = SHEET_ORDER + shift;
+  if (context.config.baseline === undefined || globalSheet(context)?.afterReset !== undefined) return [baselineOrder(context, start)];
+  const after = entries.filter((entry) => entry.layer === "base" && entry.order >= start && entry.order < end && entrySpecificity(entry) === 0).map((entry) => entry.order + 0.5);
+  return [...new Set([start - 0.5, ...after, end - 0.5])].sort((a, b) => a - b);
+}
+
+/** Why a site whose comparison turns on where the baseline stands, where that can't be read, is unproved. */
+export const BASELINE_UNPLACED = "the stylesheet brings no Tailwind reset, so where `baseline`'s `*` rule stands among its base rules can't be read, and that changes what wins here";
+
+/** A row about the project rather than one file: what each proof assumes until a person accepts it (`accept`). */
+export interface ProjectRow {
+  /** The sheet that says it, from the root, `/`-separated. */
+  file: string;
+  line: number;
+  /** What the row is keyed to, as `accept` is asked about it: the at-rule as written (`@plugin "@example/forms"`). */
+  site: string;
+  reason: string;
+  /** The reason a person gave for it in the config's `accept` (settleProject), where one did: the run's report says so. */
+  accepted?: string;
+}
+
+/**
+ * The rows about the project its files' proofs share: each `@plugin` and `@config` the stylesheet names, as a plugin
+ * can add rules to the base layer that no sheet the proof reads holds. Each proof assumes it adds none; while a row
+ * stands open, no run is proved, though each file's own rows stay as they are.
+ */
+export function projectUnproved(context: VerifyContext): ProjectRow[] {
+  const { root } = context.config;
+  return (globalSheet(context)?.plugins ?? []).map(({ text, file, line }) => ({
+    file: relative(root, file).split(sep).join("/"),
+    line,
+    site: text,
+    reason: `${text}: a plugin's base styles aren't read here, so each file's proof assumes it adds none`,
+  }));
+}
+
+/** A comparison's differences as one text: two comparisons that say the same. */
+export function sameRows(comparison: Comparison): string {
+  return JSON.stringify(comparison.differences.map((row) => [row.theme, row.condition, row.subject, row.prop, row.before, row.after]));
 }
 
 /**
@@ -954,11 +1028,24 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   for (const rules of modules) structure.push(...strayLocals(rules, namedBefore));
 
   const sheets = new Map<string, Sheet | null>();
-  /** A Module by its path: the text given for it, else its file; the sheets it imports read with it. */
+  /**
+   * A Module by its path: the text given for it, else its file; the sheets it imports read with it. A plain sheet the
+   * file imports (`import "./x.css"`) is read as the stylesheet is, its classes global; one that can't be read is null.
+   */
   const sheetAt = (path: string): Sheet | undefined => {
     if (!sheets.has(path)) {
-      const text = textAt.get(path) ?? (kindOf(path) === "file" ? readFileSync(path, "utf8") : undefined);
-      sheets.set(path, text === undefined ? null : { rules: readModule(text, moduleAt(config, path)), dir: dirname(path) });
+      if (!path.endsWith(".module.css") && !textAt.has(path)) {
+        let rules: ModuleRules | undefined;
+        try {
+          rules = kindOf(path) === "file" ? readStylesheet(path, config.root, rootOptions(config), applyFor(context), true) : undefined;
+        } catch {
+          rules = undefined;
+        }
+        sheets.set(path, rules ? { rules, dir: dirname(path) } : null);
+      } else {
+        const text = textAt.get(path) ?? (kindOf(path) === "file" ? readFileSync(path, "utf8") : undefined);
+        sheets.set(path, text === undefined ? null : { rules: readModule(text, moduleAt(config, path)), dir: dirname(path) });
+      }
     }
     return sheets.get(path) ?? undefined;
   };
@@ -973,11 +1060,13 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
    * imports moved are compared in the order each loads them. Every sheet either side reads is read here,
    * before any comparison, so its layers are known.
    */
-  const documentOrder = (side: Side, imports: ModuleImport[]): Map<string, number> => {
+  const stylesheetPath = resolve(config.root, config.stylesheet);
+  const documentOrder = (side: Side, imports: { path: string | undefined }[]): Map<string, number> => {
     const placed = new Map<string, number>();
     const visiting = new Set<string>();
     const place = (path: string | undefined) => {
-      if (!path || placed.has(path) || visiting.has(path)) return;
+      // The project's stylesheet, imported by the file too, already stands first.
+      if (!path || path === stylesheetPath || placed.has(path) || visiting.has(path)) return;
       visiting.add(path);
       const sheet = sheetOn(side, path);
       for (const list of sheet?.rules.composes.values() ?? []) {
@@ -988,7 +1077,35 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     for (const row of imports) place(row.path);
     return placed;
   };
-  const offsets: Record<Side, Map<string, number>> = { new: documentOrder("new", newImports), old: documentOrder("old", oldImports) };
+  // Every sheet each side's file brings, a Module however it's imported and a plain sheet, where its import stands.
+  const sheetImports = { new: cssImports(t, newFile, config, dir), old: cssImports(t, oldFile, config, dir) };
+  const offsets: Record<Side, Map<string, number>> = { new: documentOrder("new", sheetImports.new), old: documentOrder("old", sheetImports.old) };
+  // A sheet the file brings that can't be read could hold rules that name no class, for any element here.
+  // So could a sheet one of its sheets imports and can't read: a Module read through its default name says so at the
+  // sites that read it (unreadIn); any other sheet says so here.
+  // One read as text or a URL is said at its import, which `accept` may take.
+  const unreadSheets = new Set<string>();
+  const injectedAt = new Map<string, UnprovedRow>();
+  for (const side of ["old", "new"] as const) {
+    for (const { spec, path, bound, preprocessor, unresolved, injected, line } of sheetImports[side]) {
+      if (path === stylesheetPath) continue;
+      const sheet = path === undefined ? undefined : sheetOn(side, path);
+      if (injected) {
+        if (!injectedAt.has(spec)) {
+          const reason = `import "${spec}" isn't read: the file reads that sheet as text or a URL, and where it puts it on the page, rules in it that name no class could style any element here`;
+          injectedAt.set(spec, { line, reason, site: `import "${spec}"` });
+        }
+      } else if (preprocessor) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't read a preprocessor's sheet, and rules in it that name no class could style any element here`);
+      else if (unresolved) unreadSheets.add(`import "${spec}" isn't read: this proof can't resolve it to tell whether it brings a stylesheet, and rules in one that name no class could style any element here`);
+      else if (path === undefined) unreadSheets.add(`import "${spec}" isn't read: this proof doesn't find that sheet, and rules in it that name no class could style any element here`);
+      else if (!sheet) unreadSheets.add(`import "${spec}" isn't read: no file there it can read, and rules in it that name no class could style any element here`);
+      else if (!bound || !path.endsWith(".module.css")) {
+        for (const row of sheet.rules.unread ?? []) unreadSheets.add(`@import "${row.spec}" in ${relative(config.root, row.file).split(sep).join("/")} isn't read: ${row.reason}`);
+      }
+    }
+  }
+  for (const reason of unreadSheets) unproved.push({ line: 0, reason });
+  unproved.push(...injectedAt.values());
   const global = globalSheet(context);
   // A sheet the stylesheet or the token sheets import from the root, held by neither the project's root nor
   // its public folder, is missing on both sides. Those sheets apply to the whole page: it could declare layers,
@@ -1028,20 +1145,22 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const rule = (pair.old ?? pair.new)!;
     return rule.unread ? [rule] : [];
   });
-  const layout = placements(t, oldFile, config.passThrough ?? []);
+  /** The old file's elements, each class site read on both sides (layoutOf): set once the sites are paired, before any is compared. */
+  let layout: Layout | undefined;
   /** Where a site's classes land: on its element itself for a className on a tag or a passThrough, else somewhere that element renders. */
   const placeOf = (site: Site): Place | undefined => {
     if (!site.attribute || !t.isJsxAttribute(site.node)) return undefined;
-    const element = layout.at(site.node.parent.parent);
+    const element = layout?.at(site.node.parent.parent);
     return element && { element, exact: (site.attribute === "className" || site.attribute === "class") && element.closed };
   };
-  /** Where each rule lands where a site's classes do: read once per selector, and once per side's classes for one that turns on them. */
+  /** Where each rule lands where a site's classes do: read once per selector, and once per side's classes for one that names a class. */
   const landerFor = (place: Place | undefined) => {
     const landings = new Map<string, RuleLanding | false>();
     return (rule: PlacedRule, classes: Classes | undefined): RuleLanding | false => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
+      const selector = matchedOf(rule);
+      const key = classes ? `${selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : selector;
       let found = landings.get(key);
-      if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout.parents)));
+      if (found === undefined) landings.set(key, (found = landOn(selector, place, classes, layout?.parents ?? new Map())));
       return found;
     };
   };
@@ -1058,7 +1177,15 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     land: ReturnType<typeof landerFor>,
     classes: Record<Side, Classes>,
   ): { result: Comparison; reasons: string[] } => {
-    const run = (oldExtra: Entry[], newExtra: Entry[]) => compareEntries([...oldEntries, ...oldExtra], [...newEntries, ...newExtra], context, where);
+    // At each place the baseline may stand (baselinePlaces): said where they differ.
+    let unplaced = false;
+    const run = (oldExtra: Entry[], newExtra: Entry[]) => {
+      const a = [...oldEntries, ...oldExtra];
+      const b = [...newEntries, ...newExtra];
+      const [first, ...rest] = baselinePlaces(context, [...a, ...b]).map((at) => compareEntries(a, b, context, where, newValues, at));
+      if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
+      return first!;
+    };
     const reasons: string[] = [];
     for (const rule of unreadRules) if (land(rule, undefined) !== false) reasons.push(unreadReason(rule));
     // What the site's rules give each box, as the comparison reads them: what each rule is weighed against.
@@ -1073,6 +1200,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     );
     const { result, uncertain } = compareRanked(run, landed);
     for (const row of uncertain) reasons.push(uncertainReason(row));
+    if (unplaced) reasons.push(BASELINE_UNPLACED);
     return { result, reasons };
   };
 
@@ -1173,19 +1301,50 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     return { entries: [...composed, ...ownEntries], others, unread };
   };
 
-  const project = projectClasses(config);
   /**
-   * What the project's stylesheet gives a word on an element (classKind): a class it names, its rules, beside
-   * Tailwind's utility where Tailwind knows the name too; a word neither defines, why it can't be compared.
+   * The Module classes a combination's reads put on the element, each marked as its sheet's (moduleClass): what each
+   * composes too, from its own sheet or another; where it reads a sheet by a key, or into a class, any of that sheet's.
    */
-  const projectRules = (word: string): { entries: Entry[]; others: Other[]; unknown?: string } => {
-    const kind = classKind(word, project, (each) => Boolean(oracle.classCss(each)), config.markers);
-    if (kind === "unknown") return { entries: [], others: [], unknown: `.${word} is kept, and neither the stylesheet nor Tailwind defines it: what it gives the element can't be compared` };
-    if (kind !== "project") return { entries: [], others: [] };
-    return {
-      entries: (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order })),
-      others: global ? othersNaming(global, word) : [],
+  const moduleClassesOf = (side: Side, reads: { classes: ModuleClass[]; keyed: { binding: string }[]; nested: { binding: string }[] }): string[] => {
+    const imports = side === "old" ? oldImports : newImports;
+    const out = new Set<string>();
+    const add = (path: string | undefined, name: string) => {
+      if (path === undefined || out.has(moduleClass(path, name))) return;
+      out.add(moduleClass(path, name));
+      const sheet = sheetOn(side, path);
+      for (const reference of sheet?.rules.composes.get(name) ?? []) add(reference.from ? sheetPath(config, reference.from, sheet!.dir) : path, reference.name);
     };
+    for (const { binding, name } of reads.classes) add(pathOf(imports, binding), name);
+    for (const { binding } of [...reads.keyed, ...reads.nested]) {
+      const path = pathOf(imports, binding);
+      if (path !== undefined) out.add(moduleClass(path, "*"));
+    }
+    return [...out];
+  };
+
+  const project = projectClasses(config);
+  /** Each plain sheet a side's file imports (`import "./card.css"`), and where its import stands. */
+  const plainSheets = (side: Side): { rules: ModuleRules; offset: number }[] =>
+    [...offsets[side]].flatMap(([path, offset]) => {
+      const sheet = path.endsWith(".module.css") ? undefined : sheetOn(side, path);
+      return sheet ? [{ rules: sheet.rules, offset }] : [];
+    });
+  /**
+   * What the project gives a word on an element on one side (classKind): a class its stylesheet names, its rules, and,
+   * for the file, a class a plain sheet that side imports names, its rules ranked where the import stands, beside
+   * Tailwind's utility where Tailwind knows the name too; a word none defines, why it can't be compared.
+   */
+  const projectRules =(word: string, side: Side = "new"): { entries: Entry[]; others: Other[]; unknown?: string } => {
+    const plain = plainSheets(side).filter(({ rules }) => rules.classes.has(word) || rules.byClass.has(word) || rules.mentioned?.has(word) === true || rules.mentioned?.has(escapeClass(word)) === true);
+    const fromPlain = plain.flatMap(({ rules, offset }) => (rules.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: offset + entry.order })));
+    const othersPlain = plain.flatMap(({ rules }) => othersNaming(rules, word));
+    const kind = classKind(word, project, (each) => Boolean(oracle.classCss(each)), config.markers);
+    if (kind === "unknown" && plain.length === 0) {
+      return { entries: [], others: [], unknown: `.${word} is kept, and neither the stylesheet nor Tailwind defines it: what it gives the element can't be compared` };
+    }
+    const fromGlobal = kind === "project" ? (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order })) : [];
+    const othersGlobal = kind === "project" && global ? othersNaming(global, word) : [];
+    return { entries: [...fromGlobal, ...fromPlain], others: [...othersGlobal, ...othersPlain] };
   };
 
   const oldBound = new Set(oldImports.map((row) => row.binding));
@@ -1239,8 +1398,6 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const newPassed = opaqueTexts(newTree);
     const passedBefore = oldPassed.filter((part) => !isStyleRead(part.text, "old", part.at)).map((part) => part.text).sort();
     const passedAfter = newPassed.filter((part) => !isStyleRead(part.text, "new", part.at)).map((part) => part.text).sort();
-    const oldPresent = presences(oldSite.tree, (text, at) => isStyleRead(text, "old", at));
-    const newPresent = presences(newTree, (text, at) => isStyleRead(text, "new", at));
     if (passedBefore.join("\n") !== passedAfter.join("\n")) {
       unproved.push({ line, reason: `what's passed through changed: ${passedBefore.join(", ")} / ${passedAfter.join(", ")}`, kind: "change", site });
       return;
@@ -1274,12 +1431,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       const oldRules = lookUp("old", before.classes);
       const newRules = lookUp("new", after.classes);
       const entriesOf = (rows: typeof oldRules) => JSON.stringify(rows.map((row) => row.found?.entries ?? null));
-      // A site that stayed as it was, its Module classes saying what they said and its class attribute there or not as
-      // before, has nothing to prove. A read by a computed key, or into a class, says what it said where its sheet does,
-      // every class of it.
+      // A site that stayed as it was, its Module classes saying what they said, has nothing to prove. A read by a
+      // computed key, or into a class, says what it said where its sheet does, every class of it.
       const sameKeyed = keyedOn("old", oldImports, [...before.keyed, ...before.nested]) === keyedOn("new", newImports, [...after.keyed, ...after.nested]);
-      const samePresence = oldPresent[index] === newPresent[index];
-      if (sameModules && sameKeyed && samePresence && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
+      if (sameModules && sameKeyed && sortedWords(stayed) === sortedWords(tokens) && entriesOf(oldRules) === entriesOf(newRules)) return;
       for (const { text } of [...before.keyed, ...after.keyed]) {
         reasons.add(`${text} reads a class by a key that can't be read here, so what it gives can't be compared`);
       }
@@ -1301,10 +1456,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // built at run time are no class of their own: that name is said as what it is.
       const { whole, built } = splitBuilt(combo);
       const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
-      for (const [list, into] of [[words, sides[0]!], [[...stayed, ...plainAfter], sides[1]!]] as const) {
+      for (const [list, into, side] of [[words, sides[0]!, "old"], [[...stayed, ...plainAfter], sides[1]!, "new"]] as const) {
         for (const word of list) {
           if (pieces.has(word)) continue;
-          const { entries, others, unknown } = projectRules(word);
+          const { entries, others, unknown } = projectRules(word, side);
           naming.push(...others);
           into.push(...entries);
           if (unknown) reasons.add(unknown);
@@ -1332,28 +1487,43 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         else if (onIt) reasons.add(`${selector} styles the element with .${name}, and can't be pinned to one element to compare`);
         else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
       }
+      // A rule of the site's own that tests the class attribute (`[&[class*=x]]:p-2`), which the conversion rewrites, isn't
+      // compared (CLASS_ATTRIBUTE): said. One that reaches another element is said by reach.ts.
+      for (const entry of [...sides[0]!, ...sides[1]!]) {
+        if ((entry.subject === "" || entry.subject.startsWith("::")) && CLASS_ATTRIBUTE.test(entry.states.join(" "))) reasons.add(classAttributeReason(selectorOf(entry)));
+      }
       compared = true;
-      // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
-      // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
-      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. A spread
-      // after the className may pass another, or none.
-      const overridden = place?.element.spreadOverClass === true;
+      // The classes on each side, for a rule that names no class but names one of them as an alternative (`a:not(.btn)`):
+      // more join them where what's passed in, built at run time, or a spread may pass does, and a Module's name where it
+      // reads one. A Module's own class, as a rule that names no class marks it, is the sheet's it's read from.
+      const spread = place?.element.spread === true;
       const classes: Record<Side, Classes> = {
         old: {
           words,
-          open: overridden || passedBefore.length + built.length > 0,
+          open: passedBefore.length + built.length > 0 || spread,
           hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
-          present: overridden ? "unknown" : (oldPresent[index] ?? "unknown"),
+          modules: moduleClassesOf("old", before),
         },
         new: {
           words: [...stayed, ...plainAfter],
-          open: overridden || passedAfter.length + built.length > 0,
+          open: passedAfter.length + built.length > 0 || spread,
           hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
-          present: overridden ? "unknown" : (newPresent[index] ?? "unknown"),
+          modules: moduleClassesOf("new", after),
         },
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
+      // A sheet a Module imports is the Module's where a bundler inlines it; where one scopes it on its own, the Module's
+      // classes get none of its rules. Both readings are compared: what differs only under the second is said.
+      if ([...sides[0]!, ...sides[1]!].some(isImported)) {
+        const inlined = new Set(result.differences.map((row) => JSON.stringify([row.theme, row.condition, row.subject, row.prop, row.before, row.after])));
+        const own = (entries: Entry[]) => entries.filter((entry) => !isImported(entry));
+        const apart = compareOnElement(own(sides[0]!), own(sides[1]!), { line, classes: text }, land, classes).result;
+        const props = [...new Set(apart.differences.filter((row) => !inlined.has(JSON.stringify([row.theme, row.condition, row.subject, row.prop, row.before, row.after]))).map((row) => row.prop))];
+        if (props.length > 0) {
+          reasons.add(`where a bundler scopes a sheet a Module imports on its own, the Module's classes get none of that sheet's rules, and then this differs (${props.join(", ")})`);
+        }
+      }
       differences.push(...result.differences);
       if (result.differences.length > 0) ok = false;
       for (const reason of result.unproved) reasons.add(reason);
@@ -1400,6 +1570,30 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   if (oldSites.length !== newSites.length) {
     unproved.push({ line: 0, reason: `${oldSites.length} class sites before, ${newSites.length} after`, kind: "change" });
   }
+  // What reach.ts reads, and the file's elements with each site read on both sides (layoutOf), before any is compared.
+  const reachInput: ReachInput = {
+    typescript: t,
+    context,
+    oldFile,
+    pairs: [
+      ...(oldSites.length === newSites.length ? oldSites.map((site, index) => ({ site, tree: newSites[index]!.tree, merged: newSites[index]!.merged })) : []),
+      ...lonePairs.flatMap(({ site, tree, merged }) => (tree ? [{ site, tree, merged: merged ?? false }] : [])),
+    ],
+    readModules: (tree, side) => moduleCombinations(tree, readers[side].text),
+    rulesOf,
+    projectRules,
+    projectReaches: (start) =>
+      [...(global ? [global] : []), ...plainSheets("old").map((row) => row.rules), ...plainSheets("new").map((row) => row.rules)].some(
+        (rules) =>
+          rules.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
+          [...rules.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::"))),
+      ),
+    isStyleRead,
+    moduleClasses: moduleClassesOf,
+    elementRules: { pairs, unread: unreadRules },
+  };
+  const placed = layoutOf(reachInput);
+  layout = placed;
   oldSites.forEach((oldSite, siteIndex) => {
     const newSite = newSites[siteIndex];
     if (newSite) compareSite(oldSite, newSite.tree, newSite.merged);
@@ -1439,26 +1633,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   }
 
   // Rules that style another element (space-y-*, divide-*, *:, [&_svg]:), compared there with its own: reach.ts.
-  const reach = checkReach({
-    typescript: t,
-    context,
-    oldFile,
-    pairs: [
-      ...(oldSites.length === newSites.length ? oldSites.map((site, index) => ({ site, tree: newSites[index]!.tree, merged: newSites[index]!.merged })) : []),
-      ...lonePairs.flatMap(({ site, tree, merged }) => (tree ? [{ site, tree, merged: merged ?? false }] : [])),
-    ],
-    readModules: (tree, side) => moduleCombinations(tree, readers[side].text),
-    rulesOf,
-    projectRules,
-    projectReaches: (start) =>
-      Boolean(
-        global &&
-          (global.otherRules.some((rule) => rule.classes.some((name) => name.startsWith(start) && !rule.subjectClasses.includes(name))) ||
-            [...global.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")))),
-      ),
-    isStyleRead,
-    elementRules: { pairs, unread: unreadRules },
-  });
+  const reach = checkReach(reachInput, placed);
   differences.push(...reach.differences);
   unproved.push(...reach.unproved);
   // A site counted proved whose rules a finding there is about is taken back: each site counts once in the verdict.
@@ -1466,5 +1641,15 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
 
   const elsewhere = [...sheets.values(), oldOwnSheet].flatMap((sheet) => sheet?.rules.elsewhere ?? []);
   const rows = unproved.map((row) => ({ ...row, kind: row.kind ?? ("unread" as const) }));
-  return { file, structure, differences, unproved: rows, proved, ledger, ...(elsewhere.length > 0 ? { elsewhere } : {}) };
+  const projectRows = projectUnproved(context);
+  return {
+    file,
+    structure,
+    differences,
+    unproved: rows,
+    proved,
+    ledger,
+    ...(projectRows.length > 0 ? { project: projectRows } : {}),
+    ...(elsewhere.length > 0 ? { elsewhere } : {}),
+  };
 }

@@ -137,16 +137,19 @@ test("a child's margin moves to a layer below utilities while its parent's space
   provedClean(convert(source, "LowControl.tsx").check());
 });
 
-test("an attribute selector on the class attribute is read on each side: a hashed Module name no longer says size-", () => {
+test("a rule that tests the class attribute isn't compared: it's said at its site and at each converted site it may reach", () => {
   const source = `export const a = (tone: string) => (
   <button className={\`[&_svg:not([class*='size-'])]:size-4 text-\${tone}-600\`}>
     <svg className="size-5" />
   </button>
 );
 `;
-  // In a layer below utilities, the icon's own size loses to the parent's rule, which now matches it.
+  // The button's site keeps its classes as written (a name built at run time): its rule reaches the svg, whose site
+  // converts, and is said there.
   const report = convert(source, "Guard.tsx", layered("components")).check();
-  assert.ok(report.differences.some((row) => row.line === 3 && row.prop === "width" && row.after === "16px" && /class\*='size-'/.test(row.condition)), JSON.stringify(report));
+  const said = (line: number) => report.unproved.some((row) => row.line === line && /class\*=["']?size-.*tests the class attribute/.test(row.reason));
+  assert.ok(said(3), JSON.stringify(report.unproved));
+  assert.ok(!said(2), JSON.stringify(report.unproved));
 });
 
 test("an element reached through a fragment, a condition or a list the file renders is compared too", () => {

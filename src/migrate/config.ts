@@ -1,11 +1,11 @@
 // What a project tells the migration about itself.
 
-import { relative, resolve, sep } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
 import type { Condition } from "../css/cascade.ts";
 import { canonical } from "../css/longhands.ts";
 import { escapeClass } from "../css/selector.ts";
-import { isRootPath, kindOf, readStylesheet, rootFile, type ModuleAt, type RootOptions } from "../css/sheet.ts";
+import { isRootPath, kindOf, packageSheet, readStylesheet, rootFile, type ModuleAt, type RootOptions } from "../css/sheet.ts";
 import type { MergeSource } from "./oracle.ts";
 
 /**
@@ -205,6 +205,25 @@ export function settleUnproved<Row extends { line: number; reason: string; kind?
   return { accepted, open };
 }
 
+/**
+ * The project's rows (verify's projectUnproved) put to the config's `accept`, each as a row about the sheet and the line
+ * that say it, keyed to the at-rule as written: those a person gave a reason for, and those still open.
+ */
+export function settleProject<Row extends { file: string; line: number; reason: string; site: string }>(
+  config: MigrateConfig,
+  typescript: typeof ts,
+  rows: Row[],
+): { accepted: (Row & { accepted: string })[]; open: Row[] } {
+  const accepted: (Row & { accepted: string })[] = [];
+  const open: Row[] = [];
+  for (const row of rows) {
+    const settled = settleUnproved(config, typescript, { file: row.file, source: "", unproved: [row] });
+    accepted.push(...settled.accepted);
+    open.push(...settled.open);
+  }
+  return { accepted, open };
+}
+
 /** Whether a ledger row's property names this one: a name by the property it is (an alias is the property it names), a pattern as written. */
 export function matchesProp(pattern: string | RegExp, prop: string): boolean {
   return typeof pattern === "string" ? pattern === prop || canonical(pattern) === canonical(prop) : pattern.test(prop);
@@ -231,7 +250,82 @@ export function rootOptions(config: MigrateConfig): RootOptions {
   return { publicFolder: config.publicFolder, servedElsewhere: config.servedElsewhere };
 }
 
+/** A stylesheet a file brings onto the page (cssImports). */
+export interface SheetImport {
+  spec: string;
+  /** Undefined where it can't be found, is a preprocessor's, or is read as text or a URL. */
+  path: string | undefined;
+  /** It binds a default name, through which the file reads a Module's classes. */
+  bound: boolean;
+  /** A preprocessor's sheet (`.scss`, `.less`), which the proof doesn't read. */
+  preprocessor?: boolean;
+  /** A package's path with no extension that can't be resolved: whether it brings a stylesheet can't be told. */
+  unresolved?: boolean;
+  /** Read as text or a URL (`?inline`, `?url`, `?raw`): on the page only where the file puts it there. */
+  injected?: boolean;
+  /** The import's line in its file. */
+  line: number;
+}
+
+/**
+ * Every stylesheet a file brings onto the page, in import order: a Module however it's imported (a default, a namespace,
+ * names, for its own sake) or re-exported, a plain sheet (`import "./x.css"`), a package's by its file or by a path the
+ * package names one by (`import "@example/carousel/css"`), a preprocessor's sheet, and one read as text or a URL, which
+ * the file may put on the page itself.
+ */
+export function cssImports(t: typeof ts, sourceFile: ts.SourceFile, config: MigrateConfig, dir: string): SheetImport[] {
+  const out: SheetImport[] = [];
+  for (const statement of sourceFile.statements) {
+    const declaration = t.isImportDeclaration(statement) || t.isExportDeclaration(statement) ? statement : undefined;
+    if (!declaration?.moduleSpecifier || !t.isStringLiteral(declaration.moduleSpecifier)) continue;
+    if (t.isImportDeclaration(declaration) ? declaration.importClause?.isTypeOnly : declaration.isTypeOnly) continue;
+    const spec = declaration.moduleSpecifier.text;
+    const bound = t.isImportDeclaration(declaration) && Boolean(declaration.importClause?.name);
+    const bare = !spec.startsWith(".") && !spec.startsWith("/");
+    const line = sourceFile.getLineAndCharacterOfPosition(declaration.getStart(sourceFile)).line + 1;
+    if (/\.(?:css|scss|sass|less|styl)\?(?:[^#]*&)?(?:inline|url|raw)\b/.test(spec)) out.push({ spec, path: undefined, bound, injected: true, line });
+    else if (/\.(?:scss|sass|less|styl)(?:[?#].*)?$/.test(spec)) out.push({ spec, path: undefined, bound, preprocessor: true, line });
+    else if (/\.css(?:[?#].*)?$/.test(spec)) out.push({ spec, path: sheetPath(config, spec, dir) ?? (bare ? (packageSheet(spec, config.root) ?? undefined) : undefined), bound, line });
+    else if (bare && t.isImportDeclaration(declaration) && !declaration.importClause) {
+      // A package's import for its own sake by a path with no extension: a stylesheet where it resolves to one, and
+      // unknown where the package is there but the path can't be resolved.
+      const path = packageSheet(spec, config.root);
+      if (path) out.push({ spec, path, bound: false, line });
+      else if (path === undefined) out.push({ spec, path: undefined, bound: false, unresolved: true, line });
+    }
+  }
+  return out;
+}
+
 const projectNames = new WeakMap<MigrateConfig, Set<string>>();
+const plainNames = new WeakMap<MigrateConfig, Map<string, Set<string>>>();
+
+/**
+ * Every class that's the project's for one file (classKind): what the stylesheet names (projectClasses), and what each
+ * plain sheet the file imports names (`import "./card.css"`, a package's sheet), its imports followed. The migration,
+ * the proof and the replay read a file's classes by it.
+ */
+export function fileClasses(config: MigrateConfig, typescript: typeof ts, sourceFile: ts.SourceFile): Set<string> {
+  const at = resolve(config.root, sourceFile.fileName);
+  const sheets = cssImports(typescript, sourceFile, config, dirname(at)).flatMap((row) => (row.path && !row.path.endsWith(".module.css") ? [row.path] : []));
+  if (sheets.length === 0) return projectClasses(config);
+  let cache = plainNames.get(config);
+  if (!cache) plainNames.set(config, (cache = new Map()));
+  const out = new Set(projectClasses(config));
+  for (const path of sheets) {
+    let names = cache.get(path);
+    if (!names) {
+      try {
+        names = kindOf(path) === "file" ? (readStylesheet(path, config.root, rootOptions(config), undefined, true).mentioned ?? new Set()) : new Set();
+      } catch {
+        names = new Set();
+      }
+      cache.set(path, names);
+    }
+    for (const name of names) out.add(name);
+  }
+  return out;
+}
 
 /**
  * Every class the project's stylesheet names, in any selector, nested or in an at-rule, its imports followed:

@@ -15,12 +15,24 @@ import type ts from "typescript";
 import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type Condition, type Decl, type Entry, type LayerOrder } from "../css/cascade.ts";
 import { canonical, expand, longhandsOf } from "../css/longhands.ts";
 import { specificity, writeSelector } from "../css/selector.ts";
-import { globalsUnwrapped, kindOf, readModule, type ElementRule, type ModuleRules } from "../css/sheet.ts";
+import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, type ElementRule, type ModuleRules } from "../css/sheet.ts";
 import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
-import { builtCouldReach, combinations, presences, readSites, splitBuilt, type BuiltName, type ClassTree, type Presence, type Site } from "./sites.ts";
-import { baselineOrder, compareEntries, newValues, unsetReading, utilitiesOrder, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
+import {
+  BASELINE_UNPLACED,
+  baselinePlaces,
+  compareEntries,
+  newValues,
+  sameRows,
+  unsetReading,
+  utilitiesOrder,
+  type Comparison,
+  type Difference,
+  type Theme,
+  type VerifyContext,
+} from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -189,7 +201,7 @@ const isPseudoElement = (simple: string) => simple.startsWith("::");
 const plain = (text: string) => text.replace(/:global\((\.[^()]+)\)/g, "$1");
 
 /** A rule's selector in `&` form, `:global(…)` unwrapped. */
-function selectorOf(entry: Pick<Entry, "states" | "subject">): string {
+export function selectorOf(entry: Pick<Entry, "states" | "subject">): string {
   return plain(writeSelector(entry.states, entry.subject));
 }
 
@@ -273,8 +285,6 @@ export interface Element {
   /** Each attribute: its text when a literal, true when bare, null when an expression or a spread after it may pass another. */
   attributes: Map<string, string | true | null>;
   spread: boolean;
-  /** A spread after its className, which may pass another or none. */
-  spreadOverClass?: boolean;
   /** Its `className` site, when it has one. */
   site?: SiteView;
   /** Whether it's the first, the last child of its parent, as far as the JSX shows. */
@@ -304,8 +314,8 @@ interface Side {
   words: string[];
   open: boolean;
   hashed: boolean;
-  /** Whether it writes a class attribute at all (sites.ts presences). */
-  present: Presence;
+  /** The Module classes it reads, each marked as its sheet's (ReachInput.moduleClasses). */
+  modules: string[];
   /**
    * Why some of its rules can't all be known: a sheet its Module classes' Modules import that wasn't read, a
    * class neither the project's stylesheet nor Tailwind defines.
@@ -357,12 +367,17 @@ export interface ReachInput {
    * that wasn't read leaves them unknown.
    */
   rulesOf: (side: "old" | "new", piece: { binding: string; name: string }) => { entries: Entry[]; unread: string[] } | undefined;
-  /** A word's rules in the project's stylesheet, as verify reads them (classKind); `unknown`, why a word neither defines can't be compared. */
-  projectRules: (word: string) => { entries: Entry[]; unknown?: string };
+  /**
+   * A word's rules in the project's stylesheet and the plain sheets the file imports on that side, as verify reads them
+   * (classKind); `unknown`, why a word none defines can't be compared.
+   */
+  projectRules: (word: string, side?: "old" | "new") => { entries: Entry[]; unknown?: string };
   /** Whether the project's stylesheet has a class starting so whose rules style other elements than its own. */
   projectReaches: (start: string) => boolean;
   /** Whether an opaque part of one side's tree reads a Module, as the names where it stands (`at`) are bound. */
   isStyleRead: (text: string, side: "old" | "new", at?: number) => boolean;
+  /** The Module classes a combination's reads put on the element, each marked as its sheet's (moduleClass), what they compose included. */
+  moduleClasses: (side: "old" | "new", reads: { classes: { binding: string; name: string }[]; keyed: { binding: string }[]; nested: { binding: string }[] }) => string[];
   /** The rules that name no class the sides' documents load, paired (pairRules), and those with an at-rule this reader doesn't read. */
   elementRules: { pairs: RulePair[]; unread: PlacedRule[] };
 }
@@ -406,10 +421,6 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const oldModules = input.readModules(site.tree, "old");
   const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
   const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
-  const present = {
-    old: presences(site.tree, (text, at) => input.isStyleRead(text, "old", at)),
-    new: presences(tree, (text, at) => input.isStyleRead(text, "new", at)),
-  };
   const known = (word: string) => Boolean(oracle.classCss(word));
   let changed = false;
   const combos = oldCombos.map((combo, index): Combo | null => {
@@ -443,26 +454,26 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const { whole, built } = splitBuilt(combo);
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
     // Each word's rules from the project's stylesheet, Tailwind's name or not, as verify reads them.
-    const sideOf = (tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, hashed: boolean, present: Presence): Side => {
-      const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word));
+    const sideOf = (side: "old" | "new", tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, reads: typeof before): Side => {
+      const found = all.filter((word) => !pieces.has(word)).map((word) => input.projectRules(word, side));
       return {
         tokens,
         extra: [...found.flatMap((row) => row.entries), ...module.entries],
         words: all,
         open: open || built.length > 0,
-        hashed,
-        present,
+        hashed: reads.classes.length > 0,
+        modules: input.moduleClasses(side, reads),
         unknown: [...module.unread, ...found.flatMap((row) => (row.unknown ? [row.unknown] : []))],
         built,
       };
     };
     const view: Combo = {
       text,
-      old: sideOf(words.filter(known), words, oldModule, opaqueOld, before.classes.length > 0, present.old[index] ?? "unknown"),
-      new: sideOf(stayed, [...stayed, ...keptNew], newModule, opaqueNew, after.classes.length > 0, present.new[index] ?? "unknown"),
+      old: sideOf("old", words.filter(known), words, oldModule, opaqueOld, before),
+      new: sideOf("new", stayed, [...stayed, ...keptNew], newModule, opaqueNew, after),
     };
     const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
-    if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra) || view.old.present !== view.new.present) changed = true;
+    if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra)) changed = true;
     return view;
   });
   return { site, line, combos, changed };
@@ -482,17 +493,16 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
     const tag = opening.tagName.getText(file);
     const attributes = new Map<string, string | true | null>();
     const properties = opening.attributes.properties;
-    // A spread written after an attribute may pass that one too, or drop it: what the attribute says is unknown.
+    // A spread written after an attribute may pass that one too, or drop it: what the attribute says is unknown, the
+    // same on both sides, as the conversion changes no attribute but the class one, which no comparison reads (a rule
+    // that tests it is said instead: classAttributeReason).
     const lastSpread = properties.reduce((last, property, index) => (t.isJsxSpreadAttribute(property) ? index : last), -1);
-    let spreadOverClass = false;
     properties.forEach((property, index) => {
       if (t.isJsxSpreadAttribute(property)) return;
       const name = property.name.getText(file);
       const init = property.initializer;
-      if (index < lastSpread) {
-        attributes.set(name, null);
-        if (name === "className" || name === "class") spreadOverClass = true;
-      } else if (!init) attributes.set(name, true);
+      if (index < lastSpread) attributes.set(name, null);
+      else if (!init) attributes.set(name, true);
       else if (t.isStringLiteral(init)) attributes.set(name, init.text);
       else if (t.isJsxExpression(init) && init.expression && t.isStringLiteralLike(init.expression)) attributes.set(name, init.expression.text);
       else attributes.set(name, null);
@@ -507,7 +517,6 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
       line: lineOf(opening),
       attributes,
       spread: lastSpread >= 0,
-      ...(spreadOverClass ? { spreadOverClass } : {}),
       first: "unknown",
       last: "unknown",
     };
@@ -706,6 +715,23 @@ export function placements(t: typeof ts, file: ts.SourceFile, passThrough: strin
   return { at: (opening) => byOpening.get(opening), parents: parentsOf(all, kidsOf) };
 }
 
+/**
+ * The old file's elements with each class site read on both sides (viewOf), read once: what verify places a site's
+ * element by, and checkReach reads.
+ */
+export interface Layout extends Placements {
+  views: SiteView[];
+  all: Element[];
+  kidsOf: (element: Element) => Kid[];
+  elsewhere: { view: SiteView; on: Element }[];
+}
+
+export function layoutOf(input: ReachInput): Layout {
+  const views = input.pairs.map((pair) => viewOf(input, pair));
+  const { all, kidsOf, elsewhere, byOpening } = readElements(input.typescript, input.oldFile, views, input.context.config.passThrough ?? []);
+  return { views, all, kidsOf, elsewhere, at: (opening) => byOpening.get(opening), parents: parentsOf(all, kidsOf) };
+}
+
 // Matching a compound against an element, as far as the file can tell.
 
 /** The class attribute an element has on one side of one combination. */
@@ -716,11 +742,29 @@ export interface Classes {
   /** A Module's class joins them: a name the bundler writes, never a word of yours, though it may hold one's letters. */
   hashed?: boolean;
   /**
-   * Whether it has a class attribute at all: as its site's combination writes one (sites.ts presences); with no class
-   * site, none, or unknown where a spread may pass one. Present unless said.
+   * The Module classes it reads, each marked as its sheet's (moduleClass), what it composes included; `*@m<sheet>` where
+   * it reads a sheet's classes by a key it can't read (any of them).
    */
-  present?: Presence;
+  modules?: string[];
 }
+
+/**
+ * A selector that tests the class attribute itself (`[class^="text-"]`, `[class]`, `:not([class])`), anywhere in it. A
+ * conversion always rewrites that attribute, so such a test is never read: the rule is said wherever it may land near
+ * a converted site (classAttributeReason).
+ */
+export const CLASS_ATTRIBUTE = /\[\s*class\s*(?:[~|^$*]?=|\])/i;
+
+/** Why a rule that tests the class attribute leaves a converted site unproved (CLASS_ATTRIBUTE). */
+export function classAttributeReason(selector: string): string {
+  return `\`${selector}\` tests the class attribute, which the conversion rewrites: what it gives here, or around here, isn't compared`;
+}
+
+/**
+ * A Module's own class, marked as its sheet's (moduleClass, a number): its name, the sheet's mark, and `~` where it's in
+ * a sheet the Module imports (ElementRule.matched); never Tailwind's `@md:…`.
+ */
+const MODULE_CLASS = /^(.+)@m(\d+|\?)(~?)$/;
 
 function and(a: Tri, b: Tri): Tri {
   if (a === false || b === false) return false;
@@ -832,8 +876,16 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
   if (/^[a-zA-Z]/.test(simple)) return element.intrinsic ? simple.toLowerCase() === element.tag.toLowerCase() : "unknown";
   if (simple.startsWith(".")) {
     if (!classes) return "unknown";
-    if (classes.present === false) return false;
     const name = simple.slice(1).replace(/\\(.)/g, "$1");
+    // A Module's own class: on the element where it reads that class from that sheet, never as one of its words. One
+    // in a sheet the Module imports is the Module's where a bundler inlines that sheet, and on no element where one
+    // scopes it on its own: both readings, so unknown wherever the first puts it there.
+    const own = MODULE_CLASS.exec(name);
+    if (own) {
+      const either = own[3] === "~";
+      if (classes.modules?.includes(`${own[1]}@m${own[2]}`)) return either ? "unknown" : true;
+      return classes.open || classes.modules?.includes(`*@m${own[2]}`) ? "unknown" : false;
+    }
     if (classes.words.includes(name)) return true;
     return classes.open ? "unknown" : false;
   }
@@ -845,20 +897,8 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     const name = rawName!.toLowerCase();
     const wanted = (double ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
     const insensitive = flag === "i";
-    if (name === "class") {
-      if (!classes) return "unknown";
-      // No class attribute: nothing about it holds, `[class]` itself neither; one a spread may pass, unknown.
-      if (classes.present === false) return false;
-      if (classes.present === "unknown") return "unknown";
-      const text = classes.words.join(" ");
-      const more = classes.open || Boolean(classes.hashed);
-      if (attributeMatches(op, text, wanted, insensitive)) {
-        // More classes can only add to a containing match; an exact or anchored one they could break.
-        return !more || op === undefined || op === "~=" || op === "*=" ? true : "unknown";
-      }
-      // A Module's name is never one of your words (`~=`), but may hold its letters or start the attribute.
-      return classes.open || (classes.hashed && op !== "~=") ? "unknown" : false;
-    }
+    // The class attribute itself, which a conversion rewrites, is never read: it may hold or not (CLASS_ATTRIBUTE).
+    if (name === "class") return "unknown";
     if (!element.intrinsic) return "unknown";
     const value = domAttribute(element, name);
     if (value === undefined) return element.spread ? "unknown" : false;
@@ -1059,14 +1099,10 @@ function holdsAbove(parts: Part[], index: number, from: Place | undefined, paren
  * Where a rule that names no class lands on an element, and what must hold for it; false where it can't. A part of its
  * own compound the file can't settle is a state; the parts above the element, where the file shows them but can't
  * settle them, are one state, `:is(<above> *)`, as an `<ancestor> &` rule's are. What only the page around the file
- * could settle, or a selector this can't read, is said in `uncertain`.
+ * could settle, or a selector this can't read, is said in `uncertain`. `classes` are the element's own, on one side;
+ * every other element's are unknown, and the class attribute itself is never read (CLASS_ATTRIBUTE).
  */
-export function landOn(
-  selector: string,
-  place: Place | undefined,
-  classes: Classes | undefined,
-  parents: Map<Element, Element[]>,
-): { pseudo: string; states: string[]; uncertain?: string } | false {
+export function landOn(selector: string, place: Place | undefined, classes: Classes | undefined, parents: Map<Element, Element[]>): RuleLanding | false {
   const parts = partsOf(selector);
   const last = parts?.at(-1);
   const simples = last && splitCompound(last.compound);
@@ -1075,6 +1111,7 @@ export function landOn(
   const facts: Facts = shown && place ? place.element : UNSHOWN;
   const states: string[] = [];
   const why: string[] = [];
+  const found = { outside: false };
   let pseudo = "";
   let unshown = false;
   for (const simple of simples.map(asPseudo)) {
@@ -1090,7 +1127,6 @@ export function landOn(
   }
   if (unshown) why.push("this file doesn't show what element that is");
   if (parts.length > 1) {
-    const found = { outside: false };
     const above = holdsAbove(parts, parts.length - 2, place, parents, found);
     if (above === false) return false;
     if (above === "unknown" && found.outside) why.push("what's around it is outside this file");
@@ -1123,9 +1159,12 @@ export interface RulePair {
   byClass: boolean;
 }
 
+/** A rule that names no class, its selector as the proof matches it (ElementRule.matched). */
+export const matchedOf = (rule: ElementRule): string => rule.matched ?? rule.selector;
+
 /** Each side's rules that name no class, each paired with its twin in order; one only a side loads stands alone. */
 export function pairRules(old: PlacedRule[], next: PlacedRule[]): RulePair[] {
-  const key = (rule: ElementRule) => JSON.stringify([rule.selector, rule.at, rule.layer ?? null, rule.decls, rule.unread ?? null]);
+  const key = (rule: ElementRule) => JSON.stringify([matchedOf(rule), rule.at, rule.layer ?? null, rule.decls, rule.unread ?? null]);
   const twins = new Map<string, PlacedRule[]>();
   for (const rule of next) {
     const list = twins.get(key(rule));
@@ -1163,7 +1202,10 @@ export interface Landed {
 }
 
 const sameLanding = (a: RuleLanding, b: RuleLanding) =>
-  a.pseudo === b.pseudo && a.uncertain === b.uncertain && a.states.length === b.states.length && a.states.every((state, index) => state === b.states[index]);
+  a.pseudo === b.pseudo &&
+  a.uncertain === b.uncertain &&
+  a.states.length === b.states.length &&
+  a.states.every((state, index) => state === b.states[index]);
 
 type Setters = Map<string, { entry: Entry; decl: Decl }[]>;
 
@@ -1447,7 +1489,7 @@ const HELD = Symbol("held");
 const ELEMENT = "rules that name no class";
 /** On a Tailwind rule: object spreads carry it through every copy. */
 const UTILITY = Symbol("utility");
-type Tagged = Entry & { [SOURCE]?: string; [HELD]?: boolean; [UTILITY]?: boolean };
+type Tagged = Entry & { [SOURCE]?: string; [HELD]?: boolean; [UTILITY]?: boolean; [IMPORTED]?: true };
 
 /**
  * Every rule on a reached element is read as one box, whatever selector it came by: its weight goes in
@@ -1458,7 +1500,7 @@ const WEIGHT = 1e9;
 const SHIFT = 5e8;
 
 function boxed(entry: Entry, weight: number, pseudo: string, at: string[], states: string[], source: string, held: boolean): Tagged {
-  return {
+  const out: Tagged = {
     at,
     states,
     subject: `${BOX}${pseudo}`,
@@ -1468,6 +1510,9 @@ function boxed(entry: Entry, weight: number, pseudo: string, at: string[], state
     [SOURCE]: source,
     [HELD]: held,
   };
+  // From a sheet a Module imports: both bundlers' readings are compared (isImported).
+  if (isImported(entry)) out[IMPORTED] = true;
+  return out;
 }
 
 /** Each list's Tailwind classes ranked together, as one stylesheet holds them, where it writes them (utilitiesOrder). */
@@ -1852,7 +1897,7 @@ function straightRoot(input: ReachInput, component: Element): RootClasses | unde
  * Rules that reach other elements, each compared there with that element's own, old against new; what they
  * reach that the file can't show, reported. verify calls it once per file.
  */
-export function checkReach(input: ReachInput): ReachReport {
+export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)): ReachReport {
   const { typescript: t, context, oldFile } = input;
   const { oracle } = context;
   const differences: Difference[] = [];
@@ -1861,8 +1906,6 @@ export function checkReach(input: ReachInput): ReachReport {
   const touched = new Set<number>();
   /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
   const reading = unsetReading(context.config);
-  /** Where the project's base layer stands (verify's baselineOrder), as a box of no weight. */
-  const baselineAt = baselineOrder(context) + SHIFT;
   /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
   const report = (line: number, reason: string, view?: SiteView) => {
     if (view) touched.add(view.site.id);
@@ -1871,9 +1914,7 @@ export function checkReach(input: ReachInput): ReachReport {
     unproved.set(JSON.stringify([line, site ?? null, reason]), { line, reason, ...(site !== undefined ? { site } : {}) });
   };
 
-  const views = input.pairs.map((pair) => viewOf(input, pair));
-  const { all, kidsOf, elsewhere } = readElements(t, oldFile, views, context.config.passThrough ?? []);
-  const parents = parentsOf(all, kidsOf);
+  const { views, all, kidsOf, elsewhere, parents } = layout;
 
   /** Whether `inner` is among the elements `outer` holds, as the JSX shows them. */
   const holds = new Map<Element, Set<Element>>();
@@ -1934,6 +1975,62 @@ export function checkReach(input: ReachInput): ReachReport {
   const incoming = new Map<Element, { view: SiteView; from: Element; reach: Reach; landing: Landing[] }[]>();
   const holders = new Map<SiteView, Element>();
   for (const element of all) if (element.site) holders.set(element.site, element);
+
+  /**
+   * The elements around one the file shows, as a selector can name them: those above it, those it holds, those beside
+   * it, and theirs; and whether what's around it opens onto what the file can't show (a component, `{children}`).
+   */
+  const nearOf = (element: Element): { near: Element[]; open: boolean } => {
+    const near = new Set<Element>();
+    let open = false;
+    const down = (at: Element) => {
+      if (!at.closed) open = true;
+      for (const kid of kidsOf(at)) {
+        if (!("element" in kid)) open = true;
+        else if (kid.element !== element && !near.has(kid.element)) {
+          near.add(kid.element);
+          down(kid.element);
+        }
+      }
+    };
+    const up = (at: Element) => {
+      for (const parent of parents.get(at) ?? []) {
+        if (near.has(parent)) continue;
+        near.add(parent);
+        for (const kid of kidsOf(parent)) {
+          if (!("element" in kid)) open = true;
+          else if (kid.element !== at && kid.element !== element && !near.has(kid.element)) {
+            near.add(kid.element);
+            down(kid.element);
+          }
+        }
+        up(parent);
+      }
+    };
+    down(element);
+    up(element);
+    return { near: [...near], open };
+  };
+
+  // A rule that tests the class attribute (CLASS_ATTRIBUTE), which a conversion always rewrites, is never compared. A
+  // rule that names no class and tests it is said at every converted site where it may land, every test of the class
+  // attribute taken to hold or not: on the site's element, on an element around it the file shows, or, where what's
+  // around opens onto what the file can't show, on any element.
+  const attributeRules = input.elementRules.pairs.flatMap((pair) => (CLASS_ATTRIBUTE.test(pair.selector) ? [{ selector: pair.selector, matched: matchedOf((pair.old ?? pair.new)!) }] : []));
+  if (attributeRules.length > 0) {
+    for (const view of views) {
+      if (!view.changed) continue;
+      const holder = holders.get(view);
+      const shown = holder && holder.closed && holder.intrinsic ? holder : undefined;
+      const around = shown ? nearOf(shown) : { near: [], open: true };
+      for (const rule of attributeRules) {
+        const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, undefined, parents) !== false;
+        const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || (around.open && lands()) : lands();
+        if (may) report(view.line, classAttributeReason(rule.selector), view);
+      }
+    }
+  }
+
   for (const view of views) {
     if (!view.combos) continue;
     const rules = reachingRules(view);
@@ -1941,6 +2038,12 @@ export function checkReach(input: ReachInput): ReachReport {
     const from = holders.get(view);
     for (const [selector, row] of rules) {
       const reach = row.reach;
+      // One whose own selector tests the class attribute is said at its site, where that changed, and at each converted
+      // site around the element it starts from.
+      if (CLASS_ATTRIBUTE.test(selector)) {
+        if (view.changed) report(view.line, classAttributeReason(selector), view);
+        if (from) for (const element of nearOf(from).near) if (element.site?.changed) report(element.site.line, classAttributeReason(selector), element.site);
+      }
       if (!reach) {
         if (view.changed) report(view.line, `reaches through a selector this can't follow, ${describe(selector, row)}`, view);
         continue;
@@ -2040,10 +2143,17 @@ export function checkReach(input: ReachInput): ReachReport {
         if (found === undefined) landings.set(selector, (found = landOn(selector, { element: root, exact: true }, undefined, parents)));
         return found;
       };
-      if (input.elementRules.unread.some((rule) => landAt(rule.selector) !== false)) return true;
+      if (input.elementRules.unread.some((rule) => landAt(matchedOf(rule)) !== false)) return true;
+      // The root's class attribute holds what the caller passes too, read here on neither side: a rule that turns on it,
+      // may land there and sets what the reaching rule sets competes.
+      const competes = (pair: RulePair) => {
+        const rule = (pair.old ?? pair.new)!;
+        return pair.byClass && touch(reaching, [{ at: rule.at, states: [], subject: "", decls: rule.decls, order: rule.order }]) && landAt(matchedOf(rule)) !== false;
+      };
+      if (input.elementRules.pairs.some(competes)) return true;
       const ranked = rankOn(
         input.elementRules.pairs,
-        (_side, rule) => landAt(rule.selector),
+        (_side, rule) => landAt(matchedOf(rule)),
         (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
         (side, box) => (box === "" ? others[side] : []),
         context.layers,
@@ -2096,12 +2206,13 @@ export function checkReach(input: ReachInput): ReachReport {
         for (const name of combo!.old.built) if (view === element.site || couldReach(name)) report(line, builtReason(name, view, element), view);
       }
     }
-    // Rules that name no class may land on it: each read once, and once per side's classes for one that turns on them.
+    // Rules that name no class may land on it: each read once, and once per side's classes for one that names a class.
     const landings = new Map<string, RuleLanding | false>();
     const landedOn = (rule: PlacedRule, classes: Classes | undefined) => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
+      const selector = matchedOf(rule);
+      const key = classes ? `${selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : selector;
       let found = landings.get(key);
-      if (found === undefined) landings.set(key, (found = landOn(rule.selector, { element, exact: true }, classes, parents)));
+      if (found === undefined) landings.set(key, (found = landOn(selector, { element, exact: true }, classes, parents)));
       return found;
     };
     // One with an at-rule this reader doesn't read could give it anything.
@@ -2125,7 +2236,7 @@ export function checkReach(input: ReachInput): ReachReport {
     for (const tuple of tuples) {
       const combos = sources.map((view, index) => view.combos![tuple[index]!]!);
       const boxes = { old: new Map<string, Tagged[]>(), new: new Map<string, Tagged[]>() };
-      /** The class attribute it has on each side. */
+      /** The classes it has on each side: its own site's words, for a rule that names one of them. */
       const classesOn = {} as Record<"old" | "new", Classes>;
       for (const side of ["old", "new"] as const) {
         // A straight root's own utilities sit in the same sheet as the sites', after theirs in the lists.
@@ -2137,14 +2248,12 @@ export function checkReach(input: ReachInput): ReachReport {
         };
         const ownView = element.site;
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
-        // No class site of its own: no class, unless a spread can pass one.
+        // No class site of its own: no class, unless a spread can pass one, the same on both sides. With one, each side's
+        // own words, and any a spread written after it may pass in their place (open).
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        // A spread after its className may pass another, or none.
         const classes: Classes = !own
-          ? { words: [], open: element.spread, present: element.spread ? "unknown" : false }
-          : element.spreadOverClass
-            ? { words: own.words, open: true, hashed: own.hashed, present: "unknown" }
-            : { words: own.words, open: own.open, hashed: own.hashed, present: own.present };
+          ? { words: [], open: element.spread }
+          : { words: own.words, open: own.open || element.spread, hashed: own.hashed, modules: own.modules };
         classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {
@@ -2222,11 +2331,19 @@ export function checkReach(input: ReachInput): ReachReport {
         const text = combos.map((combo, index) => `${sources[index] === element.site ? "" : `L${sources[index]!.line}: `}${combo.text}`).join(" | ");
         // As verify compares an element, a held utility valued as the old side values it. A change the ledger
         // allows passes, uncounted here: the sites' own comparisons count theirs. The project's base layer stands where
-        // verify puts it, as one box of no weight.
-        const compared = compareRanked(
-          (oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, baselineAt),
-          here,
-        );
+        // verify puts it, as one box of no weight; where that can't be read, at each place it may, said where they differ.
+        let unplaced = false;
+        const run = (x: Entry[], y: Entry[]) =>
+          compareRanked((oldExtra, newExtra) => {
+            const old = [...x, ...oldExtra];
+            const next = [...y, ...newExtra];
+            // Where the project's base layer may stand (verify's baselinePlaces), as a box of no weight: compared at each.
+            const [first, ...rest] = baselinePlaces(context, [...old, ...next], SHIFT).map((at) => compareEntries(old, next, context, { line, classes: text }, newSideValues, at));
+            if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
+            return first!;
+          }, here);
+        const compared = run(a, b);
+        if (unplaced) report(line, `${labelOf(element)}: ${BASELINE_UNPLACED}`, element.site);
         const result = compared.result;
         for (const row of compared.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
         for (const when of result.cut) cut.set(conditionKey(when), when);
@@ -2237,6 +2354,18 @@ export function checkReach(input: ReachInput): ReachReport {
           if (seen.has(key)) continue;
           seen.add(key);
           differences.push({ ...difference, subject: `${label}${pseudo}` });
+        }
+        // A sheet a Module imports is the Module's where a bundler inlines it; where one scopes it on its own, the
+        // Module's classes get none of its rules. Both readings are compared, as verify compares a site's own.
+        if ([...a, ...b].some(isImported)) {
+          const keyOf = (row: Difference) => JSON.stringify([row.theme, row.condition, row.prop, row.before, row.after]);
+          const inlined = new Set(result.differences.map(keyOf));
+          const own = (entries: Tagged[]) => entries.filter((entry) => !isImported(entry));
+          const props = [...new Set(run(own(a), own(b)).result.differences.filter((row) => !inlined.has(keyOf(row))).map((row) => row.prop))];
+          if (props.length > 0) {
+            for (const view of sources) touched.add(view.site.id);
+            report(line, `${labelOf(element)}: where a bundler scopes a sheet a Module imports on its own, the Module's classes get none of that sheet's rules, and then this differs (${props.join(", ")})`, element.site);
+          }
         }
       }
     }

@@ -591,7 +591,7 @@ export const a = <p data-tone="good" className={styles.c0} />;\n`, "Thing.tsx", 
   assert.deepEqual(addedAttribute, []);
 });
 
-test("a Module's own @import is read with it: a class it brings is compared, and one it can't read leaves the sites that read the Module unproved", () => {
+test("a Module's own @import is read with it, under both bundlers' readings: a class it brings is compared, and one it can't read leaves the sites that read the Module unproved", () => {
   const dir = join(scratch, "module-imports");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "loud.css"), ".box {\n  padding: 2rem;\n}\n");
@@ -607,8 +607,11 @@ test("a Module's own @import is read with it: a class it brings is compared, and
   };
   const loud = check("Loud");
   assert.ok(loud.differences.some((row) => row.prop === "padding-top" && row.before === "16px" && row.after === "32px"), JSON.stringify(loud));
+  // Even: alike where a bundler inlines the sheet into the Module; where one scopes it on its own, `s.box` gets none of
+  // its padding, and that reading is said.
   const even = check("Even");
-  assert.deepEqual([even.differences, even.unproved, even.proved], [[], [], 1]);
+  assert.deepEqual([even.differences, even.proved], [[], 0]);
+  assert.ok(even.unproved.some((row) => /^where a bundler scopes a sheet a Module imports on its own, .*\(padding/.test(row.reason)), JSON.stringify(even.unproved));
   const lost = check("Lost");
   assert.deepEqual(lost.differences, []);
   assert.ok(lost.unproved.some((row) => row.line === 1 && /^@import "\.\/gone\.css" in .*Lost\.module\.css isn't read: no \.\/gone\.css beside it$/.test(row.reason)), JSON.stringify(lost.unproved));
