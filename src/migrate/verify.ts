@@ -12,21 +12,22 @@ import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/val
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
-import { combinations, memberRead, memberReadOf, readSites, splitBuilt, type ClassTree, type Site } from "./sites.ts";
+import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
 import { classKind, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
   asElementConditions,
-  boxOf,
   checkReach,
+  compareRanked,
   landOn,
+  pairRules,
   placements,
-  relevantRules,
+  rankOn,
   uncertainReason,
-  withElementRules,
+  unreadReason,
   type Classes,
   type Place,
   type PlacedRule,
-  type RuleEntry,
+  type RuleLanding,
 } from "./reach.ts";
 
 export type Theme = "light" | "dark";
@@ -553,10 +554,12 @@ interface ModuleClass {
   name: string;
 }
 
-/** A read from a Module by a computed key (`styles[key]`): any class the Module holds. */
+/** A read from a Module by a computed key (`styles[key]`): any class the Module holds; or one past a class (`styles.x.y`). */
 interface KeyedRead {
   binding: string;
   text: string;
+  /** Past a class: the class it reads first (`x`), where that's named. */
+  first?: string;
 }
 
 /**
@@ -669,30 +672,101 @@ function opaqueTexts(tree: ClassTree): string[] {
   }
 }
 
-/** The binding a text reads from first (`styles` in `styles.x.y`), where it reads one by `.`, `?.` or `[`. */
-const READ_FROM = /^[\s(]*([A-Za-z_$][\w$]*)\s*(?:\?\.|[.[])/;
+/** What a text reads off a Module: one class by name, any class by a computed key, or past a class (`styles.x.y`). */
+type ModuleRead = { kind: "class"; binding: string; name: string } | { kind: "keyed" | "nested"; binding: string; text: string; first?: string };
+
+/** Where a name reads a Module from: the import's name it stands for, and the class it is where it's one (`card` in `const { card } = styles`). */
+interface ModuleAlias {
+  binding: string;
+  name?: string;
+}
+
+/**
+ * A file's reads off its Modules (bound: the names its imports bind): through an import's name, a const that holds it
+ * (`const s = styles`), or a name destructured from it (`const { card } = styles`), through parentheses and type
+ * assertions too.
+ */
+function moduleReader(t: typeof ts, sourceFile: ts.SourceFile, bound: Set<string>): ModuleReader {
+  const aliases = new Map<string, ModuleAlias>();
+  const destructured: ModuleReader["destructured"] = [];
+  const resolve = (name: string): ModuleAlias | undefined => (bound.has(name) ? { binding: name } : aliases.get(name));
+  const declarations: ts.VariableDeclaration[] = [];
+  const walk = (node: ts.Node) => {
+    if (t.isVariableDeclaration(node) && node.initializer && t.isVariableDeclarationList(node.parent) && (node.parent.flags & t.NodeFlags.Const) !== 0) declarations.push(node);
+    t.forEachChild(node, walk);
+  };
+  walk(sourceFile);
+  // A const can hold one that another const holds: read until nothing new is found.
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const declaration of declarations) {
+      const initializer = unwrap(t, declaration.initializer!);
+      const from = t.isIdentifier(initializer) ? resolve(initializer.text) : undefined;
+      if (!from || from.name !== undefined) continue;
+      const set = (name: string, alias: ModuleAlias) => {
+        if (aliases.has(name) || bound.has(name)) return;
+        aliases.set(name, alias);
+        grew = true;
+      };
+      if (t.isIdentifier(declaration.name)) set(declaration.name.text, from);
+      else if (t.isObjectBindingPattern(declaration.name)) {
+        for (const element of declaration.name.elements) {
+          if (!t.isIdentifier(element.name)) continue;
+          if (element.dotDotDotToken) {
+            set(element.name.text, from);
+            continue;
+          }
+          const key = element.propertyName ?? element.name;
+          const name = t.isIdentifier(key) || t.isStringLiteralLike(key) ? key.text : undefined;
+          if (name !== undefined && !aliases.has(element.name.text)) destructured.push({ node: element, binding: from.binding, name });
+          set(element.name.text, name === undefined ? from : { binding: from.binding, name });
+        }
+      }
+    }
+  }
+  const readOf = (path: ReadPath | undefined, text: () => string): ModuleRead | undefined => {
+    const from = path && resolve(path.root);
+    if (!path || !from) return undefined;
+    const steps = from.name === undefined ? path.steps : [from.name, ...path.steps];
+    if (path.call || steps.length !== 1) return { kind: "nested", binding: from.binding, text: text(), ...(steps[0] !== undefined ? { first: steps[0] } : {}) };
+    // A computed key could read any class the Module holds.
+    return steps[0] === undefined ? { kind: "keyed", binding: from.binding, text: text() } : { kind: "class", binding: from.binding, name: steps[0] };
+  };
+  return {
+    text: (text) => readOf(readPathOf(t, text), () => text),
+    node: (node) => readOf(readPath(t, node), () => node.getText(sourceFile)),
+    destructured,
+  };
+}
+
+/** A file's reads off its Modules (moduleReader). */
+interface ModuleReader {
+  /** What an opaque part's text reads. */
+  text: (text: string) => ModuleRead | undefined;
+  /** What an expression of the file reads. */
+  node: (node: ts.Expression) => ModuleRead | undefined;
+  /** Each class a const destructures from a Module (`card` in `const { card } = styles`), where it's read. */
+  destructured: { node: ts.Node; binding: string; name: string }[];
+}
 
 /**
  * Each combination of a site, walked as sites.ts walks it: its Module classes, read from the text of its
  * opaque parts (`styles.x`, or `styles["x"]` with a plain string), its literal words, its Module reads
  * by a computed key, and its reads into a Module's class.
  */
-function moduleCombinations(t: typeof ts, tree: ClassTree, bindings: Set<string>): ModuleCombination[] {
+function moduleCombinations(tree: ClassTree, read: (text: string) => ModuleRead | undefined): ModuleCombination[] {
   const none = (): ModuleCombination => ({ classes: [], plain: [], keyed: [], nested: [] });
   const go = (node: ClassTree): ModuleCombination[] => {
     switch (node.kind) {
       case "literal":
         return [{ ...none(), plain: node.leaf.tokens }];
       case "opaque": {
-        const read = memberReadOf(t, node.text);
-        if (!read || !bindings.has(read.binding)) {
-          // Anything else read off a Module (`styles.x.y`): no class the sheet holds says what it is.
-          const from = READ_FROM.exec(node.text)?.[1];
-          return from !== undefined && bindings.has(from) ? [{ ...none(), nested: [{ binding: from, text: node.text }] }] : [none()];
-        }
-        // A computed key could read any class the Module holds.
-        if (read.name === undefined) return [{ ...none(), keyed: [{ binding: read.binding, text: node.text }] }];
-        return [{ ...none(), classes: [{ binding: read.binding, name: read.name }] }];
+        const found = read(node.text);
+        if (!found) return [none()];
+        if (found.kind === "class") return [{ ...none(), classes: [{ binding: found.binding, name: found.name }] }];
+        // Anything else read off a Module (`styles.x.y`): no class the sheet holds says what it is.
+        const row: KeyedRead = { binding: found.binding, text: found.text, ...(found.first !== undefined ? { first: found.first } : {}) };
+        return [found.kind === "keyed" ? { ...none(), keyed: [row] } : { ...none(), nested: [row] }];
       }
       case "maybe":
         return [none(), ...go(node.item)];
@@ -851,6 +925,12 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     old: [...placedFrom(global, GLOBAL_ORDER), ...[...offsets.old].flatMap(([path, offset]) => placedFrom(sheetOn("old", path)?.rules, offset))],
     new: [...placedFrom(global, GLOBAL_ORDER), ...[...offsets.new].flatMap(([path, offset]) => placedFrom(sheetOn("new", path)?.rules, offset))],
   };
+  /** Each rule paired with its twin on the other side, once (pairRules); those with an at-rule this reader doesn't read. */
+  const pairs = pairRules(elementRules.old, elementRules.new);
+  const unreadRules = pairs.flatMap((pair) => {
+    const rule = (pair.old ?? pair.new)!;
+    return rule.unread ? [rule] : [];
+  });
   const layout = placements(t, oldFile, config.passThrough ?? []);
   /** Where a site's classes land: on its element itself for a className on a tag or a passThrough, else somewhere that element renders. */
   const placeOf = (site: Site): Place | undefined => {
@@ -858,54 +938,42 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const element = layout.at(site.node.parent.parent);
     return element && { element, exact: (site.attribute === "className" || site.attribute === "class") && element.closed };
   };
+  /** Where each rule lands where a site's classes do: read once per selector, and once per side's classes for one that turns on them. */
+  const landerFor = (place: Place | undefined) => {
+    const landings = new Map<string, RuleLanding | false>();
+    return (rule: PlacedRule, classes: Classes | undefined): RuleLanding | false => {
+      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}` : rule.selector;
+      let found = landings.get(key);
+      if (found === undefined) landings.set(key, (found = landOn(rule.selector, place, classes, layout.parents)));
+      return found;
+    };
+  };
 
   /**
-   * Old rules against new on one site's element, with the rules that name no class that may land there and could
-   * change what wins (relevantRules), ranked as the cascade ranks them. One that lands only where the page around the
-   * file says is compared on its own, and said where it changes what wins; one with an at-rule this reader doesn't
-   * read is said.
+   * Old rules against new on one site's element, with the rules that name no class that rank there (rankOn), as the
+   * cascade ranks them; one that lands only where the page around the file says, compared over them and said where it
+   * changes what wins (compareRanked); one with an at-rule this reader doesn't read, said.
    */
   const compareOnElement = (
     oldEntries: Entry[],
     newEntries: Entry[],
     where: { line: number; classes: string },
-    place: Place | undefined,
+    land: ReturnType<typeof landerFor>,
     classes: Record<Side, Classes>,
   ): { result: Comparison; reasons: string[] } => {
     const run = (oldExtra: Entry[], newExtra: Entry[]) => compareEntries([...oldEntries, ...oldExtra], [...newEntries, ...newExtra], context, where);
     const reasons: string[] = [];
+    for (const rule of unreadRules) if (land(rule, undefined) !== false) reasons.push(unreadReason(rule));
     // What the site's rules give each box, as the comparison reads them: what each rule is weighed against.
     const boxes = { old: bySubject(asElementConditions(oldEntries)), new: bySubject(asElementConditions(newEntries)) };
-    const candidates = { old: new Map<string, RuleEntry[]>(), new: new Map<string, RuleEntry[]>() };
-    for (const side of ["old", "new"] as const) {
-      for (const rule of elementRules[side]) {
-        if (rule.unread) {
-          if (landOn(rule.selector, place, undefined, layout.parents) !== false) {
-            reasons.push(`${rule.selector} { ${rule.unread} }: ${rule.unread.split(" ")[0]} isn't read here, so what it gives the element can't be compared`);
-          }
-          continue;
-        }
-        const box = boxOf(rule.selector);
-        const entry: Entry = { at: rule.at, states: [], subject: box, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) };
-        candidates[side].set(box, [...(candidates[side].get(box) ?? []), { rule, entry }]);
-      }
-    }
-    const landed = { old: [] as RuleEntry[], new: [] as RuleEntry[] };
-    for (const box of new Set([...candidates.old.keys(), ...candidates.new.keys()])) {
-      const relevant = relevantRules(
-        { old: candidates.old.get(box) ?? [], new: candidates.new.get(box) ?? [] },
-        { old: boxes.old.get(box) ?? [], new: boxes.new.get(box) ?? [] },
-        context.layers,
-      );
-      for (const side of ["old", "new"] as const) {
-        for (const item of relevant[side]) {
-          const at = landOn(item.rule.selector, place, classes[side], layout.parents);
-          if (at === false) continue;
-          landed[side].push({ rule: item.rule, entry: { ...item.entry, states: at.states, subject: at.pseudo }, ...(at.uncertain ? { uncertain: at.uncertain } : {}) });
-        }
-      }
-    }
-    const { result, uncertain } = withElementRules(run, landed);
+    const landed = rankOn(
+      pairs,
+      (side, rule, pair) => land(rule, pair.byClass ? classes[side] : undefined),
+      (rule, at) => ({ at: rule.at, states: at.states, subject: at.pseudo, decls: rule.decls, order: rule.order, specificity: rule.weight, ...(rule.layer ? { layer: rule.layer } : {}) }),
+      (side, box) => boxes[side].get(box) ?? [],
+      context.layers,
+    );
+    const { result, uncertain } = compareRanked(run, landed);
     for (const row of uncertain) reasons.push(uncertainReason(row));
     return { result, reasons };
   };
@@ -1022,29 +1090,27 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
 
   const oldBound = new Set(oldImports.map((row) => row.binding));
   const newBound = new Set(newImports.map((row) => row.binding));
-  const allBindings = new Set([...oldBound, ...newBound]);
-  const isStyleRead = (text: string) => {
-    const match = /^([A-Za-z_$][\w$]*)(?:\.|\[)/.exec(text);
-    return Boolean(match && allBindings.has(match[1]!));
-  };
+  /** What a text reads off each side's Modules, through a const that holds one or a name destructured from it too. */
+  const readers = { old: moduleReader(t, oldFile, oldBound), new: moduleReader(t, newFile, newBound) };
+  const isStyleRead = (text: string) => readers.old.text(text) !== undefined || readers.new.text(text) !== undefined;
   /** Module classes some compared site reads after the conversion. */
   const reached = new Set<string>();
+  /** The sites counted proved, by id: one a finding about the elements its rules reach names after is taken back. */
+  const provedSites = new Set<number>();
 
   const compareSite = (oldSite: Site, newTree: ClassTree, newMerged: boolean) => {
     const line = oldSite.line;
     const site = siteKey(oldSite.node, oldFile, t);
     const place = placeOf(oldSite);
+    const land = landerFor(place);
     const oldCombos = combinations(oldSite.tree);
-    const newCombos = moduleCombinations(t, newTree, newBound);
+    const newCombos = moduleCombinations(newTree, readers.new.text);
     const reach = () => {
       for (const combo of newCombos) {
         for (const { binding, name } of combo.classes) reached.add(keyOf(pathOf(newImports, binding), binding, name));
         for (const { binding, text } of combo.keyed) reached.add(keyedKeyOf(pathOf(newImports, binding), binding, text));
         // A read into a class reads the class first: `styles.x` in `styles.x.y`, said at this site.
-        for (const { binding, text } of combo.nested) {
-          const first = memberReadOf(t, /^[\s(]*[A-Za-z_$][\w$]*\s*(?:\?\.\s*[A-Za-z_$][\w$]*|\.\s*[A-Za-z_$][\w$]*|\[[^\]]*\])/.exec(text)?.[0] ?? "");
-          if (first?.name !== undefined) reached.add(keyOf(pathOf(newImports, binding), binding, first.name));
-        }
+        for (const { binding, first } of combo.nested) if (first !== undefined) reached.add(keyOf(pathOf(newImports, binding), binding, first));
       }
     };
     if (!oldCombos) {
@@ -1055,7 +1121,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     // What the old file already read from a Module is on the element on both sides: it's compared too, at
     // every site, whatever Tailwind text the site has. Declarations joined to a class reach each element that
     // carries it.
-    const oldModules = moduleCombinations(t, oldSite.tree, oldBound);
+    const oldModules = moduleCombinations(oldSite.tree, readers.old.text);
     const hasText = oldCombos.some((combo) => combo.some((leaf) => leaf.text.trim()));
     const classed =
       hasText ||
@@ -1163,12 +1229,12 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       }
       compared = true;
       // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
-      // joins it where anything this can't read does, a Module's hashed name among them.
+      // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
       const classes: Record<Side, Classes> = {
-        old: { words, open: passedBefore.length > 0 || before.classes.length + before.keyed.length + before.nested.length + built.length > 0 },
-        new: { words: [...stayed, ...plainAfter], open: passedAfter.length > 0 || after.classes.length + after.keyed.length + after.nested.length + built.length > 0 },
+        old: { words, open: passedBefore.length + built.length > 0, hashed: before.classes.length + before.keyed.length + before.nested.length > 0 },
+        new: { words: [...stayed, ...plainAfter], open: passedAfter.length + built.length > 0, hashed: after.classes.length + after.keyed.length + after.nested.length > 0 },
       };
-      const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, place, classes);
+      const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
       differences.push(...result.differences);
       if (result.differences.length > 0) ok = false;
@@ -1180,7 +1246,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       for (const [id, count] of result.ledger) ledger.set(id, (ledger.get(id) ?? 0) + count);
     });
     for (const reason of reasons) unproved.push({ line, reason, site, ...(changes.has(reason) ? { kind: "change" as const } : {}) });
-    if (ok && reasons.size === 0 && (hasText || compared)) proved++;
+    if (ok && reasons.size === 0 && (hasText || compared)) {
+      proved++;
+      provedSites.add(oldSite.id);
+    }
   };
 
   // A joining call with one string, outside any attribute, can vanish: `const x = cn("a")` reads
@@ -1202,7 +1271,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       if (newSite) {
         replacing.add(newSite.node);
         lonePairs.push({ site, tree: newSite.tree, merged: newSite.merged });
-      } else if (there && newBound.has(memberRead(t, there)?.binding ?? "")) {
+      } else if (there && t.isExpression(there) && readers.new.node(there) !== undefined) {
         lonePairs.push({ site, tree: { kind: "opaque", text: there.getText(newFile) }, merged: false });
       } else lonePairs.push({ site });
     }
@@ -1228,27 +1297,26 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     }
   }
 
-  // Coverage: every class the conversion reads anew, by name or by a computed key, is compared at some site.
-  const readsIn = (sourceFile: ts.SourceFile, imports: ModuleImport[]): Map<string, { node: ts.Node; what: string }> => {
-    const bound = new Set(imports.map((row) => row.binding));
+  // Coverage: every class the conversion reads anew, by name or by a computed key, through a const that holds the
+  // Module or a name destructured from it too, is compared at some site.
+  const readsIn = (sourceFile: ts.SourceFile, imports: ModuleImport[], reader: ModuleReader): Map<string, { node: ts.Node; what: string }> => {
     const out = new Map<string, { node: ts.Node; what: string }>();
+    const note = (key: string, node: ts.Node, what: string) => {
+      if (!out.has(key)) out.set(key, { node, what });
+    };
+    for (const { node, binding, name } of reader.destructured) note(keyOf(pathOf(imports, binding), binding, name), node, `.${name}`);
     const walk = (node: ts.Node) => {
-      const read = (t.isPropertyAccessExpression(node) || t.isElementAccessExpression(node)) && memberRead(t, node);
-      if (read && bound.has(read.binding)) {
-        const path = pathOf(imports, read.binding);
-        const text = node.getText(sourceFile);
-        const key = read.name === undefined ? keyedKeyOf(path, read.binding, text) : keyOf(path, read.binding, read.name);
-        const what = read.name === undefined ? text : `.${read.name}`;
-        if (!out.has(key)) out.set(key, { node, what });
-      }
+      const read = (t.isPropertyAccessExpression(node) || t.isElementAccessExpression(node)) && reader.node(node);
+      if (read && read.kind === "class") note(keyOf(pathOf(imports, read.binding), read.binding, read.name), node, `.${read.name}`);
+      else if (read && read.kind === "keyed") note(keyedKeyOf(pathOf(imports, read.binding), read.binding, read.text), node, read.text);
       t.forEachChild(node, walk);
     };
     walk(sourceFile);
     return out;
   };
-  const readBefore = readsIn(oldFile, oldImports);
+  const readBefore = readsIn(oldFile, oldImports, readers.old);
   // Placed on the file as it was, where its element is (inOld); about no class site, as nothing compared reached it.
-  for (const [key, { node, what }] of readsIn(newFile, newImports)) {
+  for (const [key, { node, what }] of readsIn(newFile, newImports, readers.new)) {
     if (!readBefore.has(key) && !reached.has(key)) unproved.push({ line: inOld(node).line, reason: `${what} is read here, and no compared site reaches it` });
   }
 
@@ -1261,7 +1329,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       ...(oldSites.length === newSites.length ? oldSites.map((site, index) => ({ site, tree: newSites[index]!.tree, merged: newSites[index]!.merged })) : []),
       ...lonePairs.flatMap(({ site, tree, merged }) => (tree ? [{ site, tree, merged: merged ?? false }] : [])),
     ],
-    readModules: (tree, side) => moduleCombinations(t, tree, side === "old" ? oldBound : newBound),
+    readModules: (tree, side) => moduleCombinations(tree, readers[side].text),
     rulesOf,
     projectRules,
     projectReaches: (start) =>
@@ -1271,10 +1339,12 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
             [...global.byClass].some(([name, entries]) => name.startsWith(start) && entries.some((entry) => entry.subject !== "" && !entry.subject.startsWith("::")))),
       ),
     isStyleRead,
-    elementRules,
+    elementRules: { pairs, unread: unreadRules },
   });
   differences.push(...reach.differences);
   unproved.push(...reach.unproved);
+  // A site counted proved whose rules a finding there is about is taken back: each site counts once in the verdict.
+  for (const id of reach.sites) if (provedSites.delete(id)) proved--;
 
   const elsewhere = [...sheets.values(), oldOwnSheet].flatMap((sheet) => sheet?.rules.elsewhere ?? []);
   const rows = unproved.map((row) => ({ ...row, kind: row.kind ?? ("unread" as const) }));

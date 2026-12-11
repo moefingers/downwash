@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import ts from "typescript";
+import { specificity } from "../src/css/selector.ts";
 import { emptyTables, readModule, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
 import { translate } from "../src/migrate/translate.ts";
@@ -29,6 +30,7 @@ const THEME = `
 @layer base {
   :root { --foreground: hsl(0 0% 10%); }
   h2 { font-size: 2rem; }
+  h6 { margin-top: 0 !important; }
 }
 h1 { font-size: 2rem; }
 [data-tone="loud"] { font-weight: 900; }
@@ -36,9 +38,16 @@ h1 { font-size: 2rem; }
 :is(h4, h5) { font-size: 2rem; }
 article p { line-height: 2; }
 body h6 { letter-spacing: 1px; }
+h6 { margin-top: 2rem; }
 table td { padding: 2rem; }
 :where(li) { margin-bottom: 2rem; }
 :is(dt, dd) { margin-bottom: 2rem; }
+svg:not([class*="size-"]) { width: 1rem; height: 1rem; }
+small[class^="text-"] { letter-spacing: 2px; }
+blockquote[class^="text-"] { margin-bottom: 0; }
+[readonly] { background-color: #eee; }
+:is(figcaption, .note) { font-size: 2rem; }
+:where(p:first-child) { margin-top: 1rem; }
 `;
 
 let context: Parameters<typeof translate>[0] & Parameters<typeof verify>[0];
@@ -157,6 +166,8 @@ test(":where() ranks with no weight and :is() with its argument's", () => {
     "Steps.tsx",
   ).check();
   assert.ok(list.differences.some((row) => row.line === 3 && row.prop === "margin-bottom" && row.before === "32px" && row.after === "16px"), JSON.stringify(list));
+  // The ul's own rule proves where it is, but what it does to the li doesn't: the site isn't counted proved.
+  assert.equal(list.proved, 0);
   // Control: :is(dt, dd) weighs as dt does, so it still beats the parent's :where() after, as it beat the utility before.
   provedClean(
     convert(
@@ -218,4 +229,95 @@ test("where one side's rules set what a rule that names no class sets and outran
 test("a rule that matches no element of the file changes nothing", () => {
   // `table td` and `:where(li)` set what these classes set, on elements the file doesn't have.
   provedClean(convert(`export const a = <div className="p-4"><p className="mb-2">x</p></div>;\n`, "Cells.tsx").check());
+});
+
+// Each rule landed first on each side, then counted.
+
+test("a rule on the class attribute that lands on one side only, or in other states, ranks though it wins on both", () => {
+  // Before, size-5 kept `svg:not([class*="size-"])` off; after, the Module's name may not, and the rule (0,1,1) beats it.
+  const icon = convert(`export const a = <svg className="size-5" />;\n`, "Glyph.tsx").check();
+  assert.ok(icon.differences.some((row) => row.prop === "width" && row.before === "20px" && row.after === "16px" && /class\*="size-"/.test(row.condition)), JSON.stringify(icon));
+  // Before, `small[class^="text-"]` landed for certain; after, only where the Module's name starts so.
+  const note = convert(`export const a = <small className="text-sm tracking-wide">x</small>;\n`, "Note.tsx").check();
+  assert.ok(note.differences.some((row) => row.prop === "letter-spacing" && row.before === "2px" && row.condition === "(always)"), JSON.stringify(note));
+  // On an element a rule reaches: the parent's space-y, and a rule landing for certain before and in a state after.
+  const quote = convert(
+    `export const a = (
+  <div className="space-y-4">
+    <blockquote className="text-sm">A</blockquote>
+    <p>B</p>
+  </div>
+);
+`,
+    "Quote.tsx",
+  ).check();
+  assert.ok(quote.differences.some((row) => row.line === 3 && /reached from/.test(row.subject) && row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(quote.differences));
+});
+
+test("a rule kept out, that outranks one ranked, ranks beside it", () => {
+  // `h6 { margin-top: 0 !important }` in base wins on both sides alike, over the unlayered `h6` rule too: nothing changes.
+  provedClean(convert(`export const a = <h6 className="mt-4">x</h6>;\n`, "Pinned.tsx").check());
+});
+
+test("a JSX prop is read as the DOM attribute it writes", () => {
+  const report = convert(`export const a = <input readOnly className="bg-white" />;\n`, "Field.tsx").check();
+  assert.ok(report.differences.some((row) => row.prop === "background-color" && row.before === "#eee"), JSON.stringify(report));
+  // Control: one without it.
+  provedClean(convert(`export const a = <input className="bg-white" />;\n`, "Plain.tsx").check());
+});
+
+test("a rule naming a class only as one alternative of :is() ranks on an element without that class", () => {
+  const report = convert(`export const a = <figcaption className="text-sm">x</figcaption>;\n`, "Caption.tsx").check();
+  assert.ok(report.differences.some((row) => row.prop === "font-size" && row.before === "32px" && row.after === "14px"), JSON.stringify(report));
+});
+
+test("a top-level at-rule this reader doesn't read is kept, through each rule in it that names no class", () => {
+  writeFileSync(file("Scoped.module.css"), "@scope (article) {\n  p {\n    line-height: 2;\n  }\n}\n");
+  const head = `import scoped from "./Scoped.module.css";\n`;
+  const oldSource = `${head}export const a = <p className="leading-tight">x</p>;\n`;
+  const newSource = `${head}import styles from "./Within.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`;
+  const report = verify(context, { file: file("Within.tsx"), oldSource, newSource, moduleCss: [".c0 {\n  line-height: 1.25;\n}\n"], oldModuleCss: "" });
+  assert.ok(report.unproved.some((row) => row.line === 2 && row.reason === "@scope (article) isn't read here, so what `p` gives the element can't be compared"), JSON.stringify(report.unproved));
+  assert.equal(report.proved, 0);
+});
+
+test("a component beside an element may render nothing: it leaves first and last open", () => {
+  const source = `import { Tooltip } from "@example/kit";
+export const a = (
+  <div>
+    <Tooltip />
+    <p className="mt-0">x</p>
+  </div>
+);
+`;
+  const report = convert(source, "Tipped.tsx").check();
+  assert.ok(report.differences.some((row) => row.prop === "margin-top" && row.before === "16px" && row.after === "0" && /first-child/.test(row.condition)), JSON.stringify(report));
+});
+
+test("a Module class read through a name destructured from it, or a type assertion, is on the element", () => {
+  writeFileSync(file("Pick.module.css"), ".box {\n  margin: 2rem;\n}\n");
+  const was = ".box {\n  margin: 2rem;\n}\n";
+  const sites = (piece: string) => `import { cn } from "./cn";
+import styles from "./Pick.module.css";
+const { box } = styles;
+export const a = <div className={cn(box, ${piece})} />;
+export const b = <p className={cn((styles as Record<string, string>).box, ${piece})} />;
+`;
+  const report = verify(context, { file: file("Pick.tsx"), oldSource: sites(`"m-4"`), newSource: sites("styles.c0"), moduleCss: [`${was}\n.c0 {\n  margin: 1rem;\n}\n`], oldModuleCss: was });
+  // .box beat m-4 before; the Module's later .c0 beats .box after.
+  for (const line of [4, 5]) {
+    assert.ok(report.differences.some((row) => row.line === line && row.prop === "margin-top" && row.before === "32px" && row.after === "16px"), `${line}: ${JSON.stringify(report)}`);
+  }
+});
+
+test("a pseudo-element written with one colon weighs as one", () => {
+  for (const name of ["first-line", "first-letter", "before", "after"]) assert.equal(specificity(`p:${name}`), specificity(`p::${name}`), name);
+});
+
+test("an anonymous layer is its own sheet's: two sheets' never meet, and one sheet's reads alike each time", () => {
+  const text = "@layer {\n  .a {\n    color: red;\n  }\n}\n";
+  const one = readModule(text, { file: file("One.module.css"), root });
+  const two = readModule(text, { file: file("Two.module.css"), root });
+  assert.notEqual(one.layers[0], two.layers[0]);
+  assert.equal(readModule(text, { file: file("One.module.css"), root }).layers[0], one.layers[0]);
 });
