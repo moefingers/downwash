@@ -97,8 +97,15 @@ const UTILITIES = "utilities";
 const GLOBAL_ORDER = 3_000_000;
 const SHEET_ORDER = 10_000_000;
 const COMPOSED_ORDER = -1_000_000;
-/** Where the project's base layer (baseline) stands: after the rest of its stylesheet, before every Module. */
-export const BASELINE_ORDER = SHEET_ORDER - 1;
+
+/**
+ * Where what the project's base layer gives every element (config.baseline) stands: as its stylesheet's `*` rule, after
+ * the sheets the stylesheet imports (the reset among them) and before its own rules. `start` is where the stylesheet's
+ * rules start in the order they're placed on.
+ */
+export function baselineOrder(context: VerifyContext, start = GLOBAL_ORDER): number {
+  return start + (globalSheet(context)?.ownStart ?? 0) - 0.5;
+}
 
 const NEW_DARK = /^:where\(\s*:global\(\.dark\)\s*,\s*:global\(\.dark\)\s*\*\s*\)$/;
 
@@ -324,8 +331,8 @@ export function compareEntries(
   context: VerifyContext,
   where: { line: number; classes: string },
   newSide: SideValues = newValues,
-  /** Where the project's base layer (baseline) ranks among the rules given: after the stylesheet, below every Module. */
-  baselineOrder: number = BASELINE_ORDER,
+  /** Where the project's base layer (baseline) ranks among the rules given, in their order (baselineOrder). */
+  baselineAt: number = baselineOrder(context),
 ): Comparison {
   const dark = context.config.darkStates ?? [DEFAULT_DARK_STATE];
   const differences: Difference[] = [];
@@ -339,8 +346,8 @@ export function compareEntries(
     const before = bySubject(inTheme(plainGlobals(oldOnes), theme, dark));
     const after = bySubject(inTheme(plainGlobals(newOnes), theme, dark));
     for (const subject of new Set([...before.keys(), ...after.keys()])) {
-      const a = onBaseline(subject, before.get(subject) ?? [], context.config.baseline, baselineOrder);
-      const b = onBaseline(subject, after.get(subject) ?? [], context.config.baseline, baselineOrder);
+      const a = onBaseline(subject, before.get(subject) ?? [], context.config.baseline, baselineAt);
+      const b = onBaseline(subject, after.get(subject) ?? [], context.config.baseline, baselineAt);
       // What either side names, and what holds together (hover with focus-visible): a value composed
       // from two classes can differ only there, with no rule on either side naming it.
       const conditions = new Map<string, Condition>();
@@ -1147,8 +1154,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       if (!source || !found) return undefined;
       others.push(...othersNaming(source.rules, reference.name));
       if (reference.from) unread.push(...unreadIn(source));
-      // A class of the same sheet keeps its own place in it: composing it only adds its name to the element.
-      for (const entry of found) composed.push({ ...entry, order: reference.from ? offset + lowest++ : offset + entry.order });
+      // Composing a class only adds its name to the element: its rules keep their place in their own sheet, which loads
+      // first where it's another (documentOrder), so the rules that name no class around them there rank as on the page.
+      const at = from === undefined ? offset : offsets[side].get(from);
+      for (const entry of found) composed.push({ ...entry, order: at === undefined ? offset + lowest++ : at + entry.order });
     }
     const ownEntries = (sheet.rules.byClass.get(name) ?? []).map((entry) => ({ ...entry, order: offset + entry.order }));
     return { entries: [...composed, ...ownEntries], others, unread };

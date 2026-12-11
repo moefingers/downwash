@@ -21,7 +21,7 @@ import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import type { Oracle } from "./oracle.ts";
 import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
-import { BASELINE_ORDER, compareEntries, newValues, unsetReading, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
+import { baselineOrder, compareEntries, newValues, unsetReading, type Comparison, type Difference, type Theme, type VerifyContext } from "./verify.ts";
 
 // Selectors, read as compounds.
 
@@ -1821,6 +1821,8 @@ export function checkReach(input: ReachInput): ReachReport {
   const touched = new Set<number>();
   /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
   const reading = unsetReading(context.config);
+  /** Where the project's base layer stands (verify's baselineOrder), as a box of no weight. */
+  const baselineAt = baselineOrder(context) + SHIFT;
   /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
   const report = (line: number, reason: string, view?: SiteView) => {
     if (view) touched.add(view.site.id);
@@ -2177,7 +2179,7 @@ export function checkReach(input: ReachInput): ReachReport {
         // allows passes, uncounted here: the sites' own comparisons count theirs. The project's base layer stands where
         // verify puts it, as one box of no weight.
         const compared = compareRanked(
-          (oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, BASELINE_ORDER + SHIFT),
+          (oldExtra, newExtra) => compareEntries([...a, ...oldExtra], [...b, ...newExtra], context, { line, classes: text }, newSideValues, baselineAt),
           here,
         );
         const result = compared.result;

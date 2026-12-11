@@ -2088,15 +2088,22 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
         }
         return order.map(sheetLabel).join(" before ");
       };
-      const flatten = (groups: Placed[], order: string[]): Entry[] => {
+      const positions = (order: string[]): Map<string, number> => {
         const position = new Map(order.map((sheet, index) => [sheet, index]));
         for (const sheet of all) if (!position.has(sheet)) position.set(sheet, position.size);
+        return position;
+      };
+      const flatten = (groups: Placed[], order: string[]): Entry[] => {
+        const position = positions(order);
         return groups.flatMap(({ sheet, entries }) => entries.map((entry) => ({ ...entry, order: position.get(sheet)! * SHEET_GAP + entry.order })));
       };
+      // What the project's base layer gives every element stands in the stylesheet, where its own rules start, after
+      // the sheets it imports (verify's baselineOrder).
+      const baselineAt = (order: string[]): number => (positions(order).get(GLOBAL) ?? -1) * SHEET_GAP + KEPT_ORDER + (globalSheet()?.ownStart ?? 0) - 0.5;
 
       compared = true;
       // The model must give the element as it is before it can say what changes.
-      const itself = compareEntries(flatten(oldSide, orders[0]!), flatten([written(before), ...fixed], orders[0]!), verifyContext, where);
+      const itself = compareEntries(flatten(oldSide, orders[0]!), flatten([written(before), ...fixed], orders[0]!), verifyContext, where, undefined, baselineAt(orders[0]!));
       const cutAt = (cut: { at: string[]; states: string[] }[], when: string) => {
         if (cut.length === 0) return;
         const named = cut.map((condition) => [...condition.at, ...condition.states].join(" ")).join("; ");
@@ -2113,7 +2120,7 @@ export function replay(context: ReplayContext, options: ReplayOptions): ReplayRe
       for (const run of runs) {
         const seen = new Map<string, { difference: Difference; orders: number[] }>();
         orders.forEach((order, index) => {
-          const result = compareEntries(flatten(oldSide, order), flatten(run.groups, order), verifyContext, where);
+          const result = compareEntries(flatten(oldSide, order), flatten(run.groups, order), verifyContext, where, undefined, baselineAt(order));
           cutAt(result.cut, `when the ${run.scenario} converts`);
           for (const reason of result.unproved) say("unmodelled", `when the ${run.scenario} converts, ${reason}`);
           for (const difference of result.differences) {

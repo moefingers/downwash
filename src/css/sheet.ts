@@ -296,6 +296,8 @@ export interface ModuleRules extends NotRead {
   attributes?: Map<string, string[]>;
   /** The rules whose selector names no class, in the sheet's order, a nested one as its own selector. readModule and readStylesheet fill it. */
   elementRules?: ElementRule[];
+  /** Where the sheet's own rules start in its order, after every sheet it imports. readModule and readStylesheet fill it. */
+  ownStart?: number;
 }
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
@@ -736,6 +738,8 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   const elementRules: ElementRule[] = [];
   const read = new Set<string>(file ? [file] : []);
   let order = 0;
+  /** Where the sheet's own rules start: after the sheets its imports bring. */
+  let ownStart = 0;
   let anonymous = 0;
   /** An anonymous layer's name: its sheet's, and its place there, so no two sheets' meet. */
   const anonymousLayer = (from: string | undefined) => `<anonymous ${sheetId(from)}-${anonymous++}>`;
@@ -927,6 +931,8 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
           } else if (!path && spec === "tailwindcss") {
             for (const listed of TAILWIND_LAYERS) noteLayer(within(into, listed));
           }
+          // An import comes before the sheet's own rules: they start after the last one's.
+          if (from === file) ownStart = order;
         } else if (rule.name === "apply" && name && options.apply?.(rule.params)) {
           // Tailwind writes the classes' rules in place, under this rule's selector, in its layer.
           flush();
@@ -987,7 +993,7 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
     flush();
   };
   visit(parse(text, file), [], undefined, null, "&", file);
-  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules };
+  return { byClass, other, otherRules, classes, composes, layers, mentioned, attributes, elementRules, ownStart };
 }
 
 /** Where a Module's file is, so the sheets it imports are read with it: its path, the project's root, and RootOptions. */

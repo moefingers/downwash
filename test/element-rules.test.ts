@@ -53,7 +53,8 @@ a:not([class]) { text-decoration: none; }
 [tabindex] { fill: #123456; }
 `;
 
-// A project whose base layer gives every element margin 0 (config.baseline) and a p its own margin below.
+// A project whose base layer gives every element margin 0 (config.baseline) and a p its own margin below: with weight,
+// and with none, after the `*` rule the baseline stands for.
 const baseFile = join(root, "test", ".element-rules-base.tmp.css");
 const BASE = `
 @layer theme, base, components, utilities;
@@ -62,12 +63,21 @@ const BASE = `
   p { margin-bottom: 1rem; }
 }
 `;
+const whereFile = join(root, "test", ".element-rules-where.tmp.css");
+const WHERE = `
+@layer theme, base, components, utilities;
+@import "tailwindcss";
+@layer base {
+  :where(p) { margin-bottom: 1rem; }
+}
+`;
 
 let context: Parameters<typeof translate>[0] & Parameters<typeof verify>[0];
 
 before(async () => {
   writeFileSync(themeFile, THEME);
   writeFileSync(baseFile, BASE);
+  writeFileSync(whereFile, WHERE);
   writeFileSync(join(scratch, "tokens.css"), ":root { --foreground: hsl(0 0% 10%); }\n");
   const config: MigrateConfig = {
     root,
@@ -89,6 +99,7 @@ before(async () => {
 after(() => {
   rmSync(themeFile, { force: true });
   rmSync(baseFile, { force: true });
+  rmSync(whereFile, { force: true });
   rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -242,20 +253,25 @@ test("where one side's rules set what a rule that names no class sets and outran
   provedClean(convert(`export const a = <p className="border p-2">x</p>;\n`, "Framed.tsx").check());
 });
 
-test("the proof reads an unset property as the config's baseline gives it, and a base rule that outweighs the baseline ranks", async () => {
-  const config: MigrateConfig = { ...context.config, stylesheet: "test/.element-rules-base.tmp.css", baseline: { margin: "0" } };
+/** The proof under a config whose baseline gives margin 0, with a stylesheet of the project's base rules. */
+async function basedOn(stylesheet: string) {
+  const config: MigrateConfig = { ...context.config, stylesheet, baseline: { margin: "0" } };
   const based = {
     ...context,
     config,
-    oracle: await loadOracle({ root, stylesheet: config.stylesheet }),
-    oldTables: readTokens([config.stylesheet], root, emptyTables()),
+    oracle: await loadOracle({ root, stylesheet }),
+    oldTables: readTokens([stylesheet], root, emptyTables()),
   };
   // A Module that leaves the margin to the baseline, as the config says one may.
-  const leaning = (source: string, name: string) => {
+  return (source: string, name: string) => {
     const draft = translate(based, file(name), source);
     const moduleCss = draft.moduleCss.replace(/^[ \t]*margin-(?:bottom|block-end):[^;\n]*;\r?\n/gm, "");
     return verify(based, { file: file(name), oldSource: source, newSource: draft.output, moduleCss: [moduleCss], oldModuleCss: draft.moduleBefore });
   };
+}
+
+test("the proof reads an unset property as the config's baseline gives it, and a base rule that outweighs the baseline ranks", async () => {
+  const leaning = await basedOn("test/.element-rules-base.tmp.css");
   // `p { margin-bottom: 1rem }` in the base layer outweighs the baseline's `*`: mb-0 said 0 before, and the p says 16px after.
   const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Based.tsx");
   assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
@@ -266,6 +282,18 @@ test("the proof reads an unset property as the config's baseline gives it, and a
   assert.equal(reached.proved, 0);
   // Control: no base rule names a div, so the baseline gives it what mb-0 did.
   provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "BasedDiv.tsx"));
+});
+
+test("the baseline stands where the stylesheet's own rules start: a base rule of no weight after it beats it", async () => {
+  const leaning = await basedOn("test/.element-rules-where.tmp.css");
+  // `:where(p)` weighs what the baseline's `*` does, and comes after it in the stylesheet: the p says 16px after.
+  const own = leaning(`export const a = <p className="mb-0 text-sm">x</p>;\n`, "Wherever.tsx");
+  assert.ok(own.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(own));
+  assert.equal(own.proved, 0);
+  const reached = leaning(`export const a = <div className="text-sm [&_p]:mb-0"><p>x</p></div>;\n`, "WhereverReach.tsx");
+  assert.ok(reached.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(reached));
+  // Control: no base rule names a div, so the baseline gives it what mb-0 did.
+  provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "WhereverDiv.tsx"));
 });
 
 test("an element with no class attribute has none: `:not([class])` lands on it; one a spread may pass leaves it open", () => {
@@ -406,6 +434,15 @@ export const b = <p className={cn(box, ${piece})} />;
   assert.ok(report.differences.some((row) => row.line === 5 && row.prop === "margin-top" && row.before === "32px" && row.after === "16px"), JSON.stringify(report));
   // Line 4's box is whatever the caller passes: no .box there, and m-4 and .c0 say the same.
   assert.ok(!report.differences.some((row) => row.line === 4), JSON.stringify(report.differences));
+});
+
+test("a class composed from another sheet ranks where it stands in that sheet, among the rules there that name no class", () => {
+  writeFileSync(file("Tone.module.css"), ".base {\n  margin-bottom: 0;\n}\n[data-tone] {\n  margin-bottom: 1rem;\n}\n");
+  const oldSource = `export const a = <p data-tone="x" className="mb-0">x</p>;\n`;
+  const newSource = `import styles from "./Toned.module.css";\nexport const a = <p data-tone="x" className={styles.c0}>x</p>;\n`;
+  const report = verify(context, { file: file("Toned.tsx"), oldSource, newSource, moduleCss: [`.c0 {\n  composes: base from "./Tone.module.css";\n}\n`], oldModuleCss: "" });
+  // `[data-tone]` weighs what `.base` does and comes after it in their sheet: it gives the p 16px, as on the page.
+  assert.ok(report.differences.some((row) => row.prop === "margin-bottom" && row.before === "0" && row.after === "16px"), JSON.stringify(report));
 });
 
 test("a pseudo-element written with one colon weighs as one", () => {
