@@ -687,6 +687,8 @@ export interface Classes {
   open: boolean;
   /** A Module's class joins them: a name the bundler writes, never a word of yours, though it may hold one's letters. */
   hashed?: boolean;
+  /** Whether it has a class attribute at all: absent with no class site and no spread, unknown with a spread. Present unless said. */
+  present?: boolean | "unknown";
 }
 
 function and(a: Tri, b: Tri): Tri {
@@ -731,30 +733,51 @@ function attributeMatches(op: string | undefined, actual: string, wanted: string
 /** What reading a selector against an element knows of it. */
 type Facts = Pick<Element, "tag" | "intrinsic" | "attributes" | "spread" | "first" | "last">;
 
-/** JSX props whose DOM attribute has another name. */
-const DOM_NAMES: Record<string, string> = { className: "class", htmlFor: "for", acceptCharset: "accept-charset", httpEquiv: "http-equiv" };
-/** SVG's elements: a camelCase prop on one is written hyphenated (`strokeWidth`, `stroke-width`), save the names SVG spells so itself. */
-const SVG_TAGS = new Set([
-  "svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect", "text", "tspan", "textPath", "use", "symbol",
-  "defs", "mask", "clipPath", "pattern", "marker", "image", "foreignObject", "linearGradient", "radialGradient", "stop", "filter",
-]);
-const SVG_CAMEL = new Set([
-  "viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "patternUnits", "patternContentUnits", "patternTransform",
-  "clipPathUnits", "maskUnits", "maskContentUnits", "markerUnits", "markerWidth", "markerHeight", "refX", "refY", "textLength",
-  "lengthAdjust", "startOffset", "spreadMethod", "pathLength", "stdDeviation", "baseFrequency", "numOctaves", "filterUnits",
+/** JSX props React writes as an attribute of another name. */
+const DOM_NAMES: Record<string, string> = {
+  className: "class",
+  htmlFor: "for",
+  acceptCharset: "accept-charset",
+  httpEquiv: "http-equiv",
+  defaultValue: "value",
+  defaultChecked: "checked",
+  xlinkActuate: "xlink:actuate",
+  xlinkArcrole: "xlink:arcrole",
+  xlinkHref: "xlink:href",
+  xlinkRole: "xlink:role",
+  xlinkShow: "xlink:show",
+  xlinkTitle: "xlink:title",
+  xlinkType: "xlink:type",
+  xmlBase: "xml:base",
+  xmlLang: "xml:lang",
+  xmlSpace: "xml:space",
+  xmlnsXlink: "xmlns:xlink",
+};
+/** SVG's presentation attributes: React writes these props hyphenated (`strokeWidth` is `stroke-width`), on any element. */
+const HYPHENATED = new Set([
+  "accentHeight", "alignmentBaseline", "arabicForm", "baselineShift", "capHeight", "clipPath", "clipRule", "colorInterpolation",
+  "colorInterpolationFilters", "colorProfile", "colorRendering", "dominantBaseline", "enableBackground", "fillOpacity", "fillRule",
+  "floodColor", "floodOpacity", "fontFamily", "fontSize", "fontSizeAdjust", "fontStretch", "fontStyle", "fontVariant", "fontWeight",
+  "glyphName", "glyphOrientationHorizontal", "glyphOrientationVertical", "horizAdvX", "horizOriginX", "imageRendering",
+  "letterSpacing", "lightingColor", "markerEnd", "markerMid", "markerStart", "overlinePosition", "overlineThickness", "paintOrder",
+  "pointerEvents", "renderingIntent", "shapeRendering", "stopColor", "stopOpacity", "strikethroughPosition",
+  "strikethroughThickness", "strokeDasharray", "strokeDashoffset", "strokeLinecap", "strokeLinejoin", "strokeMiterlimit",
+  "strokeOpacity", "strokeWidth", "textAnchor", "textDecoration", "textRendering", "underlinePosition", "underlineThickness",
+  "unicodeBidi", "unicodeRange", "unitsPerEm", "vAlphabetic", "vHanging", "vIdeographic", "vMathematical", "vectorEffect",
+  "vertAdvY", "vertOriginX", "vertOriginY", "wordSpacing", "writingMode", "xHeight",
 ]);
 
-/** The DOM attribute a JSX prop sets on an element of a tag, lowercased, as an attribute selector compares an HTML one. */
-function domName(prop: string, tag: string): string {
+/** The DOM attribute React writes for a JSX prop, lowercased, as an attribute selector compares an HTML one. */
+function domName(prop: string): string {
   const known = DOM_NAMES[prop];
   if (known) return known;
-  if (SVG_TAGS.has(tag) && !SVG_CAMEL.has(prop) && /[A-Z]/.test(prop)) return prop.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+  if (HYPHENATED.has(prop)) return prop.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
   return prop.toLowerCase();
 }
 
 /** What an element's JSX says of the attribute with this DOM name (lowercased): undefined where no prop sets it. */
 function domAttribute(element: Facts, name: string): string | true | null | undefined {
-  for (const [prop, value] of element.attributes) if (domName(prop, element.tag) === name) return value;
+  for (const [prop, value] of element.attributes) if (domName(prop) === name) return value;
   return undefined;
 }
 
@@ -765,6 +788,7 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
   if (/^[a-zA-Z]/.test(simple)) return element.intrinsic ? simple.toLowerCase() === element.tag.toLowerCase() : "unknown";
   if (simple.startsWith(".")) {
     if (!classes) return "unknown";
+    if (classes.present === false) return false;
     const name = simple.slice(1).replace(/\\(.)/g, "$1");
     if (classes.words.includes(name)) return true;
     return classes.open ? "unknown" : false;
@@ -779,6 +803,9 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     const insensitive = flag === "i";
     if (name === "class") {
       if (!classes) return "unknown";
+      // No class attribute: nothing about it holds, `[class]` itself neither; one a spread may pass, unknown.
+      if (classes.present === false) return false;
+      if (classes.present === "unknown") return "unknown";
       const text = classes.words.join(" ");
       const more = classes.open || Boolean(classes.hashed);
       if (attributeMatches(op, text, wanted, insensitive)) {
@@ -2017,7 +2044,7 @@ export function checkReach(input: ReachInput): ReachReport {
     // Rules that name no class may land on it: each read once, and once per side's classes for one that turns on them.
     const landings = new Map<string, RuleLanding | false>();
     const landedOn = (rule: PlacedRule, classes: Classes | undefined) => {
-      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}` : rule.selector;
+      const key = classes ? `${rule.selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.present ?? true}\u0000${classes.words.join(" ")}` : rule.selector;
       let found = landings.get(key);
       if (found === undefined) landings.set(key, (found = landOn(rule.selector, { element, exact: true }, classes, parents)));
       return found;
@@ -2057,7 +2084,7 @@ export function checkReach(input: ReachInput): ReachReport {
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
         // No class site of its own: no class, unless a spread can pass one.
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        const classes: Classes = own ? { words: own.words, open: own.open, hashed: own.hashed } : { words: [], open: element.spread };
+        const classes: Classes = own ? { words: own.words, open: own.open, hashed: own.hashed } : { words: [], open: element.spread, present: element.spread ? "unknown" : false };
         classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {

@@ -48,6 +48,9 @@ blockquote[class^="text-"] { margin-bottom: 0; }
 [readonly] { background-color: #eee; }
 :is(figcaption, .note) { font-size: 2rem; }
 :where(p:first-child) { margin-top: 1rem; }
+a:not([class]) { text-decoration: none; }
+[value="draft"] { background-color: #ddd; }
+[tabindex] { fill: #123456; }
 `;
 
 let context: Parameters<typeof translate>[0] & Parameters<typeof verify>[0];
@@ -226,6 +229,19 @@ test("where one side's rules set what a rule that names no class sets and outran
   provedClean(convert(`export const a = <p className="border p-2">x</p>;\n`, "Framed.tsx").check());
 });
 
+test("an element with no class attribute has none: `:not([class])` lands on it; one a spread may pass leaves it open", () => {
+  // Before, the reset's `a:not([class])` beat the parent's utility on the a; after, the Module's `.c0 a` outranks it.
+  const bare = convert(`export const a = <div className="[&_a]:underline"><a href="#">x</a></div>;\n`, "Bare.tsx").check();
+  assert.ok(bare.differences.some((row) => /text-decoration/.test(row.prop) && row.before === "none"), JSON.stringify(bare));
+  assert.equal(bare.proved, 0);
+  const spread = convert(`export const a = (props: object) => <div className="[&_a]:underline"><a {...props}>x</a></div>;\n`, "Spread.tsx").check();
+  const said = [...spread.differences.map((row) => row.condition), ...spread.unproved.map((row) => row.reason)];
+  assert.ok(said.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(spread));
+  // Control: an a with a class of its own.
+  const classed = convert(`export const a = <div className="[&_a]:underline"><a href="#" className="font-bold">x</a></div>;\n`, "Classed.tsx").check();
+  assert.ok(!classed.differences.some((row) => /text-decoration/.test(row.prop)), JSON.stringify(classed));
+});
+
 test("a rule that matches no element of the file changes nothing", () => {
   // `table td` and `:where(li)` set what these classes set, on elements the file doesn't have.
   provedClean(convert(`export const a = <div className="p-4"><p className="mb-2">x</p></div>;\n`, "Cells.tsx").check());
@@ -264,6 +280,16 @@ test("a JSX prop is read as the DOM attribute it writes", () => {
   assert.ok(report.differences.some((row) => row.prop === "background-color" && row.before === "#eee"), JSON.stringify(report));
   // Control: one without it.
   provedClean(convert(`export const a = <input className="bg-white" />;\n`, "Plain.tsx").check());
+});
+
+test("a JSX prop is read as the attribute React writes: defaultValue as value, and tabIndex as tabindex on SVG too", () => {
+  const draft = convert(`export const a = <input defaultValue="draft" className="bg-white" />;\n`, "Draft.tsx").check();
+  assert.ok(draft.differences.some((row) => row.prop === "background-color" && row.before === "#ddd"), JSON.stringify(draft));
+  // Only SVG's presentation attributes are written hyphenated (`strokeWidth`, `stroke-width`): tabIndex is tabindex.
+  const focus = convert(`export const a = <circle tabIndex="0" className="fill-white" />;\n`, "Focus.tsx").check();
+  assert.ok(focus.differences.some((row) => row.prop === "fill" && row.before === "#123456"), JSON.stringify(focus));
+  // Control: one without it.
+  provedClean(convert(`export const a = <circle className="fill-white" />;\n`, "Dot.tsx").check());
 });
 
 test("a rule naming a class only as one alternative of :is() ranks on an element without that class", () => {
