@@ -1335,19 +1335,21 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       compared = true;
       // The class attribute on each side, for a rule that names no class but selects on it (`[class*="size-"]`): more
       // joins it where what's passed in or built at run time does, and a Module's name where it reads one.
-      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none.
+      // Whether it's there at all is the combination's to say: a branch that renders nothing writes none. A spread
+      // after the className may pass another, or none.
+      const overridden = place?.element.spreadOverClass === true;
       const classes: Record<Side, Classes> = {
         old: {
           words,
-          open: passedBefore.length + built.length > 0,
+          open: overridden || passedBefore.length + built.length > 0,
           hashed: before.classes.length + before.keyed.length + before.nested.length > 0,
-          present: oldPresent[index] ?? "unknown",
+          present: overridden ? "unknown" : (oldPresent[index] ?? "unknown"),
         },
         new: {
           words: [...stayed, ...plainAfter],
-          open: passedAfter.length + built.length > 0,
+          open: overridden || passedAfter.length + built.length > 0,
           hashed: after.classes.length + after.keyed.length + after.nested.length > 0,
-          present: newPresent[index] ?? "unknown",
+          present: overridden ? "unknown" : (newPresent[index] ?? "unknown"),
         },
       };
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);

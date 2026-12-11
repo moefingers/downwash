@@ -155,7 +155,12 @@ export function readSites(typescript: typeof ts, sourceFile: ts.SourceFile, opti
           followedNames.add(node.expression.text);
           through.add(node.expression.text);
           const returned = returnsOf(t, target);
-          if (returned.length > 0) return { kind: "either", items: returned.map((r) => walk(r, next)) };
+          // Where its body can finish without a value (a bare `return`, or running off its end), it renders nothing.
+          if (returned.length > 0) {
+            const items = returned.map((r) => walk(r, next));
+            const nothing: ClassTree = { kind: "all", items: [], none: true };
+            return { kind: "either", items: endsEmpty(t, target) ? [...items, nothing] : items };
+          }
         }
       }
       return opaque(node);
@@ -562,6 +567,38 @@ function returnsOf(t: typeof ts, fn: ts.FunctionLikeDeclaration): ts.Expression[
   };
   visit(body);
   return out;
+}
+
+/** Whether a function can finish without a value: a bare `return`, or a block body whose end it can reach. */
+function endsEmpty(t: typeof ts, fn: ts.FunctionLikeDeclaration): boolean {
+  const body = fn.body;
+  if (!body || !t.isBlock(body)) return false;
+  let bare = false;
+  const visit = (node: ts.Node) => {
+    if (t.isFunctionLike(node)) return;
+    if (t.isReturnStatement(node) && !node.expression) bare = true;
+    t.forEachChild(node, visit);
+  };
+  visit(body);
+  /**
+   * Whether a statement always leaves the function: a return or a throw, an if both of whose branches do, a block one of
+   * whose statements does, a switch with a default each of whose cases does or falls into one that does.
+   */
+  const leaves = (statement: ts.Statement): boolean => {
+    if (t.isReturnStatement(statement) || t.isThrowStatement(statement)) return true;
+    if (t.isBlock(statement)) return statement.statements.some(leaves);
+    if (t.isIfStatement(statement)) return statement.elseStatement !== undefined && leaves(statement.thenStatement) && leaves(statement.elseStatement);
+    if (t.isSwitchStatement(statement)) {
+      const clauses = statement.caseBlock.clauses;
+      const last = clauses.length - 1;
+      return (
+        clauses.some((clause) => t.isDefaultClause(clause)) &&
+        clauses.every((clause, index) => (clause.statements.length === 0 && index < last) || (!clause.statements.some((each) => t.isBreakStatement(each)) && clause.statements.some(leaves)))
+      );
+    }
+    return false;
+  };
+  return bare || !body.statements.some(leaves);
 }
 
 /** Whether an expression is a boolean as written: `true`, `false`, `!x`, a comparison, `Boolean(x)`, or those joined by `&&` and `||`. */

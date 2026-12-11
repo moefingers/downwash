@@ -337,6 +337,16 @@ test("whether a class site writes a class attribute is each combination's: a par
   const passed = convert(`export const a = (cls?: string) => <div className="[&_a]:underline"><a href="#" className={cls}>x</a></div>;\n`, "Passed.tsx").check();
   const said = [...passed.differences.map((row) => row.condition), ...passed.unproved.map((row) => row.reason)];
   assert.ok(said.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(passed));
+  // A spread after the className may pass another, or none.
+  const spreadOver = convert(`export const a = (rest: object) => <div className="[&_a]:underline"><a href="#" className="font-bold" {...rest}>x</a></div>;\n`, "Over.tsx").check();
+  const over = [...spreadOver.differences.map((row) => row.condition), ...spreadOver.unproved.map((row) => row.reason)];
+  assert.ok(over.some((text) => /not\(\[class\]\)/.test(text)), JSON.stringify(spreadOver));
+  // A function whose body can run off its end renders nothing there.
+  const ending = convert(
+    `function tone(on: boolean) {\n  if (on) return "font-bold";\n}\nexport const a = (on: boolean) => <div className="[&_a]:underline"><a href="#" className={tone(on)}>x</a></div>;\n`,
+    "Ending.tsx",
+  ).check();
+  assert.ok(ending.differences.some((row) => /text-decoration/.test(row.prop) && row.before === "none"), JSON.stringify(ending));
   // On the site itself: `""` writes an empty class attribute and `undefined` none, so trading one for the other changes what lands.
   const emptied = verify(context, {
     file: file("Emptied.tsx"),

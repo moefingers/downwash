@@ -270,9 +270,11 @@ export interface Element {
    */
   closed: boolean;
   line: number;
-  /** Each attribute: its text when a literal, true when bare, null when an expression. */
+  /** Each attribute: its text when a literal, true when bare, null when an expression or a spread after it may pass another. */
   attributes: Map<string, string | true | null>;
   spread: boolean;
+  /** A spread after its className, which may pass another or none. */
+  spreadOverClass?: boolean;
   /** Its `className` site, when it has one. */
   site?: SiteView;
   /** Whether it's the first, the last child of its parent, as far as the JSX shows. */
@@ -479,21 +481,36 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
     const opening = t.isJsxElement(node) ? node.openingElement : node;
     const tag = opening.tagName.getText(file);
     const attributes = new Map<string, string | true | null>();
-    let spread = false;
-    for (const property of opening.attributes.properties) {
-      if (t.isJsxSpreadAttribute(property)) {
-        spread = true;
-        continue;
-      }
+    const properties = opening.attributes.properties;
+    // A spread written after an attribute may pass that one too, or drop it: what the attribute says is unknown.
+    const lastSpread = properties.reduce((last, property, index) => (t.isJsxSpreadAttribute(property) ? index : last), -1);
+    let spreadOverClass = false;
+    properties.forEach((property, index) => {
+      if (t.isJsxSpreadAttribute(property)) return;
       const name = property.name.getText(file);
       const init = property.initializer;
-      if (!init) attributes.set(name, true);
+      if (index < lastSpread) {
+        attributes.set(name, null);
+        if (name === "className" || name === "class") spreadOverClass = true;
+      } else if (!init) attributes.set(name, true);
       else if (t.isStringLiteral(init)) attributes.set(name, init.text);
       else if (t.isJsxExpression(init) && init.expression && t.isStringLiteralLike(init.expression)) attributes.set(name, init.expression.text);
       else attributes.set(name, null);
-    }
+    });
     const intrinsic = isIntrinsic(tag);
-    const element: Element = { node, opening, tag, intrinsic, closed: intrinsic || passThrough.includes(tag), line: lineOf(opening), attributes, spread, first: "unknown", last: "unknown" };
+    const element: Element = {
+      node,
+      opening,
+      tag,
+      intrinsic,
+      closed: intrinsic || passThrough.includes(tag),
+      line: lineOf(opening),
+      attributes,
+      spread: lastSpread >= 0,
+      ...(spreadOverClass ? { spreadOverClass } : {}),
+      first: "unknown",
+      last: "unknown",
+    };
     elements.set(node, element);
     byOpening.set(opening, element);
     return element;
@@ -2122,9 +2139,12 @@ export function checkReach(input: ReachInput): ReachReport {
         const ownIndex = ownView ? sources.indexOf(ownView) : -1;
         // No class site of its own: no class, unless a spread can pass one.
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        const classes: Classes = own
-          ? { words: own.words, open: own.open, hashed: own.hashed, present: own.present }
-          : { words: [], open: element.spread, present: element.spread ? "unknown" : false };
+        // A spread after its className may pass another, or none.
+        const classes: Classes = !own
+          ? { words: [], open: element.spread, present: element.spread ? "unknown" : false }
+          : element.spreadOverClass
+            ? { words: own.words, open: true, hashed: own.hashed, present: "unknown" }
+            : { words: own.words, open: own.open, hashed: own.hashed, present: own.present };
         classesOn[side] = classes;
         if (ownIndex >= 0) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {
