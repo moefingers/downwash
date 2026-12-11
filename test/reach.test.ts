@@ -144,9 +144,12 @@ test("a rule that tests the class attribute isn't compared: it's said at its sit
   </button>
 );
 `;
+  // The button's site keeps its classes as written (a name built at run time): its rule reaches the svg, whose site
+  // converts, and is said there.
   const report = convert(source, "Guard.tsx", layered("components")).check();
   const said = (line: number) => report.unproved.some((row) => row.line === line && /class\*=["']?size-.*tests the class attribute/.test(row.reason));
-  assert.ok(said(2) && said(3), JSON.stringify(report.unproved));
+  assert.ok(said(3), JSON.stringify(report.unproved));
+  assert.ok(!said(2), JSON.stringify(report.unproved));
 });
 
 test("an element reached through a fragment, a condition or a list the file renders is compared too", () => {

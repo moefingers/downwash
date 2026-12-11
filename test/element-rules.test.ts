@@ -382,13 +382,14 @@ test("the class attribute, there or not, is never read: a rule that tests it is 
   assert.ok(said(`export const a = (props: object) => <div className="[&_a]:underline"><a {...props}>x</a></div>;\n`, "Spread.tsx", "a:not([class])"));
   assert.ok(said(`export const a = <div className="[&_a]:underline"><a href="#" className="font-bold">x</a></div>;\n`, "Classed.tsx", "a:not([class])"));
   // Whatever the a's own site writes, or doesn't: a condition, `&&`, a prop, a spread after it, a function's end.
-  for (const [value, name] of [
+  const writes: [string, string][] = [
     [`{on ? "font-bold" : undefined}`, "Toggled"],
     [`{!on && "font-bold"}`, "Negated"],
     [`{on ? "font-bold" : ""}`, "Emptied"],
     [`"font-bold" {...rest}`, "Over"],
-  ]) {
-    assert.ok(said(`export const a = (on: boolean, rest: object) => <div className="[&_a]:underline"><a href="#" className=${value}>x</a></div>;\n`, `${name}.tsx`, "a:not([class])"), name);
+  ];
+  for (const [value, label] of writes) {
+    assert.ok(said(`export const a = (on: boolean, rest: object) => <div className="[&_a]:underline"><a href="#" className=${value}>x</a></div>;\n`, `${label}.tsx`, "a:not([class])"), label);
   }
   assert.ok(said(`function tone(on: boolean) {\n  if (on) return "font-bold";\n}\nexport const a = (on: boolean) => <a href="#" className={tone(on)}>x</a>;\n`, "Ending.tsx", "a:not([class])", 4));
   // A rule on the class attribute's value, on the element itself or one a converted rule reaches.
@@ -558,10 +559,11 @@ test("a Module's rule naming a class past a bare :global, and a rule in a sheet 
     oldModuleCss: "",
   });
   assert.ok(hosted.differences.some((row) => row.prop === "margin-bottom" && row.before === "16px" && row.after === "0"), JSON.stringify(hosted));
-  // On an element a Module's rule reaches too: `.wrap > p`, from the sheet it imports, wins on both sides inlined; scoped
-  // on its own, the parent's rules meet on the p, and they differ (2rem before, 3rem after).
+  // A rule a Module's class reaches by, from the sheet it imports: `.wrap > p` wins on both sides inlined; scoped on its
+  // own, the parent's rules for the p differ (2rem before, 3rem after). Said at the parent's site, which compares them.
   writeFileSync(file("HostReach.css"), ".wrap > p {\n  margin-bottom: 0;\n}\n");
   writeFileSync(file("HostReach.module.css"), '@import "./HostReach.css";\n.wrap {\n  display: block;\n}\n');
+  const scoped = /^where a bundler scopes a sheet a Module imports on its own, .*\(margin-bottom/;
   const reached = verify(context, {
     file: file("Reached.tsx"),
     oldSource: `import { cn } from "./cn";\nimport host from "./HostReach.module.css";\nexport const a = <div className={cn(host.wrap, "[&>p]:mb-8")}><p>x</p></div>;\n`,
@@ -569,7 +571,16 @@ test("a Module's rule naming a class past a bare :global, and a rule in a sheet 
     moduleCss: ["@layer components {\n  .c0 > p {\n    margin-bottom: 3rem;\n  }\n}\n"],
     oldModuleCss: "",
   });
-  assert.ok(reached.unproved.some((row) => /^<p L3>: where a bundler scopes a sheet a Module imports on its own/.test(row.reason)), JSON.stringify(reached.unproved));
+  assert.ok(reached.unproved.some((row) => row.line === 3 && scoped.test(row.reason)), JSON.stringify(reached.unproved));
+  // Where the p has rules of its own too, they meet the parent's on it, and both readings are compared there as well.
+  const met = verify(context, {
+    file: file("Met.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport host from "./HostReach.module.css";\nexport const a = <div className={cn(host.wrap, "[&>p]:mb-8")}><p className="mb-2">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport host from "./HostReach.module.css";\nimport styles from "./Met.module.css";\nexport const a = <div className={cn(host.wrap, styles.c0)}><p className={styles.c1}>x</p></div>;\n`,
+    moduleCss: ["@layer components {\n  .c0 > p {\n    margin-bottom: 3rem;\n  }\n  .c1 {\n    margin-bottom: 0.5rem;\n  }\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(met.unproved.some((row) => /^<p L3>: where a bundler scopes a sheet a Module imports on its own/.test(row.reason)), JSON.stringify(met.unproved));
   // The rule as written stays the rule's selector; how the proof matches it is apart.
   const [globalRule] = readModule(":global p.font-bold {\n  font-weight: 900;\n}\n", { file: file("Glob.module.css"), root }).elementRules!;
   assert.deepEqual([globalRule!.selector, globalRule!.matched], [":global p.font-bold", "p.font-bold"]);
