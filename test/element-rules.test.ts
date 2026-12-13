@@ -83,8 +83,14 @@ const SHEETS: Record<string, string> = {
     `[class^="text-"] > b + a { text-indent: 1px; }`,
     `div:not(:has(> [class^="text-"])) { text-indent: 2px; }`,
     `body:has([class^="text-"]) p { text-indent: 3px; }`,
+    `[class^="text-"] .card-title { letter-spacing: 3px; }`,
+    `:where(p):not(:where([class~="not-prose"] *)) { margin-top: 1rem; }`,
+    `p[cl\\61ss^="text-"] { word-spacing: 3px; }`,
+    `p[*|class$="-sm"] { word-spacing: 4px; }`,
     ``,
   ].join("\n"),
+  // An unlayered rule on every a, which a spread's className could leave to the parent's rules alone.
+  ".element-rules-spread.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\na { color: green; }\n`,
   // A plugin, whose base styles no sheet here holds.
   ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
@@ -375,6 +381,14 @@ test("a base rule of no weight in the stylesheet's own rules, after the reset, b
   provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "WhereverDiv.tsx"));
 });
 
+test("a spread after the className that passes one in its place leaves the element to the rules reaching it: compared too", async () => {
+  // Its own `text-blue-500!` wins on both sides; where the spread passes a className, `a { color: green }` beat the
+  // parent's utility before and loses to the parent's unlayered `.c0 > a` after.
+  const spread = await contextOn("test/.element-rules-spread.tmp.css");
+  const report = convert(`export const a = (rest: object) => <div className="[&>a]:text-red-500"><a href="#" className="text-blue-500!" {...rest}>x</a></div>;\n`, "Passes.tsx", spread).check();
+  assert.ok(report.differences.some((row) => row.prop === "color" && /where a spread passes its className/.test(row.subject)), JSON.stringify(report));
+});
+
 test("the class attribute, there or not, is never read: a rule that tests it is said at each converted site near where it may land", () => {
   const said = (source: string, name: string, selector: string, line = 1) => attributeRows(convert(source, name).check(), selector, line).length > 0;
   // `a:not([class])` on an a with no class site under a converted div, one a spread may give one, one with its own.
@@ -611,6 +625,21 @@ test("a rule that tests the class attribute is said at each converted site where
     oldModuleCss: "",
   });
   assert.ok(hop.unproved.some((row) => row.line === 2 && /tests the class attribute/.test(row.reason)), JSON.stringify(hop.unproved));
+  // A rule that names a class and tests the class attribute, on an element the conversion leaves alone.
+  assert.ok(said(`export const a = <div className="text-sm"><h2 className="card-title">x</h2></div>;\n`, "Titled.tsx", `[class^="text-"] .card-title`));
+  // The page around the file, for a rule with `:has()`: the caller's div, a p elsewhere.
+  assert.ok(said(`export const a = <p className="text-sm">x</p>;\n`, "Encircled.tsx", `div:has(> [class^="text-"])`));
+  assert.ok(said(`export const a = <span className="text-sm">x</span>;\n`, "Elsewhere.tsx", `body:has([class^="text-"]) p`));
+  // Escaped, or with a namespace.
+  assert.ok(said(`export const a = <p className="text-sm">x</p>;\n`, "Escaped.tsx", `p[cl\\61ss^="text-"]`));
+  assert.ok(said(`export const a = <p className="text-sm">x</p>;\n`, "Spaced.tsx", `p[*|class$="-sm"]`));
+  // `[class~="w"]` is the class `.w`: not said where the conversion leaves it alone.
+  const prose = convert(`export const a = <div className="mt-2"><p>x</p></div>;\n`, "Prose.tsx", above).check();
+  assert.ok(!prose.unproved.some((row) => /not-prose/.test(row.reason)), JSON.stringify(prose.unproved));
+  // A rule that names no class but tests one on another element, which the conversion changes: said there.
+  writeFileSync(file("Rounded.module.css"), "div:has(> :global(.rounded-lg)) {\n  padding: 1rem;\n}\n");
+  const rounded = convert(`import r from "./Rounded.module.css";\nexport const a = <div><p className="rounded-lg">x</p></div>;\n`, "Cornered.tsx").check();
+  assert.ok(rounded.unproved.some((row) => row.line === 2 && /^`div:has\(> :global\(\.rounded-lg\)\)` tests \.rounded-lg, which the conversion changes here/.test(row.reason)), JSON.stringify(rounded.unproved));
   // Control: a rule that can't land there with every class test taken to hold (another tag, nothing around it).
   assert.ok(!said(`export const a = <input className="bg-white" />;\n`, "Alone.tsx", `p[class^="text-"]`));
   // Control: a project with no rule that tests the class attribute gets no such row.

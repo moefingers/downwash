@@ -29,7 +29,6 @@ import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type
 import { classKind, cssImports, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
   asElementConditions,
-  CLASS_ATTRIBUTE,
   classAttributeReason,
   checkReach,
   compareRanked,
@@ -39,6 +38,7 @@ import {
   pairRules,
   rankOn,
   selectorOf,
+  testsClassAttribute,
   uncertainReason,
   unreadReason,
   type Classes,
@@ -1488,9 +1488,9 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
       }
       // A rule of the site's own that tests the class attribute (`[&[class*=x]]:p-2`), which the conversion rewrites, isn't
-      // compared (CLASS_ATTRIBUTE): said. One that reaches another element is said by reach.ts.
+      // compared (testsClassAttribute): said. One that reaches another element is said by reach.ts.
       for (const entry of [...sides[0]!, ...sides[1]!]) {
-        if ((entry.subject === "" || entry.subject.startsWith("::")) && CLASS_ATTRIBUTE.test(entry.states.join(" "))) reasons.add(classAttributeReason(selectorOf(entry)));
+        if ((entry.subject === "" || entry.subject.startsWith("::")) && testsClassAttribute(entry.states.join(" "))) reasons.add(classAttributeReason(selectorOf(entry)));
       }
       compared = true;
       // The classes on each side, for a rule that names no class but names one of them as an alternative (`a:not(.btn)`):
@@ -1570,6 +1570,24 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   if (oldSites.length !== newSites.length) {
     unproved.push({ line: 0, reason: `${oldSites.length} class sites before, ${newSites.length} after`, kind: "change" });
   }
+  // The rules that name a class and test the class attribute, in every sheet either side loads: a Module's own classes
+  // marked as its sheet's where its rule's class is the one an element reads, the rest loose (reach.ts says them).
+  const classAttributeRules = new Map<string, boolean>();
+  const testedIn = (rules: ModuleRules | undefined, path?: string) => {
+    if (!rules) return;
+    for (const [name, entries] of rules.byClass) {
+      const own = path ? moduleClass(path, name) : name;
+      for (const entry of entries) {
+        const selector = selectorOf(entry).replaceAll("&", `.${escapeClass(own)}`);
+        if (testsClassAttribute(selector)) classAttributeRules.set(selector, false);
+      }
+    }
+    for (const rule of rules.otherRules) if (testsClassAttribute(rule.selector) && !classAttributeRules.has(rule.selector)) classAttributeRules.set(rule.selector, Boolean(path));
+  };
+  testedIn(global);
+  for (const side of ["old", "new"] as const) {
+    for (const path of offsets[side].keys()) testedIn(sheetOn(side, path)?.rules, path.endsWith(".module.css") ? path : undefined);
+  }
   // What reach.ts reads, and the file's elements with each site read on both sides (layoutOf), before any is compared.
   const reachInput: ReachInput = {
     typescript: t,
@@ -1591,6 +1609,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     isStyleRead,
     moduleClasses: moduleClassesOf,
     elementRules: { pairs, unread: unreadRules },
+    classAttributeRules: [...classAttributeRules].map(([selector, loose]) => ({ selector, ...(loose ? { loose } : {}) })),
   };
   const placed = layoutOf(reachInput);
   layout = placed;

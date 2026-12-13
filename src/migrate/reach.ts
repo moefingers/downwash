@@ -285,6 +285,8 @@ export interface Element {
   /** Each attribute: its text when a literal, true when bare, null when an expression or a spread after it may pass another. */
   attributes: Map<string, string | true | null>;
   spread: boolean;
+  /** A spread written after its className, which may pass another in its place, or not: both are compared. */
+  spreadOverClass?: boolean;
   /** Its `className` site, when it has one. */
   site?: SiteView;
   /** Whether it's the first, the last child of its parent, as far as the JSX shows. */
@@ -380,6 +382,11 @@ export interface ReachInput {
   moduleClasses: (side: "old" | "new", reads: { classes: { binding: string; name: string }[]; keyed: { binding: string }[]; nested: { binding: string }[] }) => string[];
   /** The rules that name no class the sides' documents load, paired (pairRules), and those with an at-rule this reader doesn't read. */
   elementRules: { pairs: RulePair[]; unread: PlacedRule[] };
+  /**
+   * The rules that name a class and test the class attribute (testsClassAttribute), in any sheet the sides load, each as
+   * one selector: `loose` where its classes can't be matched to the ones an element reads (a Module's, unmarked).
+   */
+  classAttributeRules?: { selector: string; loose?: boolean }[];
 }
 
 export interface ReachReport {
@@ -497,12 +504,15 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
     // same on both sides, as the conversion changes no attribute but the class one, which no comparison reads (a rule
     // that tests it is said instead: classAttributeReason).
     const lastSpread = properties.reduce((last, property, index) => (t.isJsxSpreadAttribute(property) ? index : last), -1);
+    let spreadOverClass = false;
     properties.forEach((property, index) => {
       if (t.isJsxSpreadAttribute(property)) return;
       const name = property.name.getText(file);
       const init = property.initializer;
-      if (index < lastSpread) attributes.set(name, null);
-      else if (!init) attributes.set(name, true);
+      if (index < lastSpread) {
+        attributes.set(name, null);
+        if (name === "className" || name === "class") spreadOverClass = true;
+      } else if (!init) attributes.set(name, true);
       else if (t.isStringLiteral(init)) attributes.set(name, init.text);
       else if (t.isJsxExpression(init) && init.expression && t.isStringLiteralLike(init.expression)) attributes.set(name, init.expression.text);
       else attributes.set(name, null);
@@ -517,6 +527,7 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
       line: lineOf(opening),
       attributes,
       spread: lastSpread >= 0,
+      ...(spreadOverClass ? { spreadOverClass } : {}),
       first: "unknown",
       last: "unknown",
     };
@@ -746,18 +757,48 @@ export interface Classes {
    * it reads a sheet's classes by a key it can't read (any of them).
    */
   modules?: string[];
+  /** Words and Module classes on it on some sides or combinations, not all: there or not. */
+  maybe?: string[];
+}
+
+/** An attribute selector: its name, a namespace before it aside (`*|class`), its operator, and its flag. */
+const ATTRIBUTE_TEST = /\[\s*(?:(?:[\w-]+|\*)?\|(?!=))?([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)\s*([is])?\s*)?\]/gi;
+
+/** A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names. */
+function decoded(selector: string): string {
+  return selector.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex: string | undefined, ch: string | undefined) => (hex ? String.fromCodePoint(parseInt(hex, 16)) : ch!));
 }
 
 /**
- * A selector that tests the class attribute itself (`[class^="text-"]`, `[class]`, `:not([class])`), anywhere in it. A
+ * Whether a selector tests the class attribute itself (`[class^="text-"]`, `[class]`, `:not([class])`, escaped or with a
+ * namespace too: `[cl\61ss]`, `[*|class]`), anywhere in it. `[class~="w"]` is the class `.w`, not such a test. A
  * conversion always rewrites that attribute, so such a test is never read: the rule is said wherever it may land near
  * a converted site (classAttributeReason).
  */
-export const CLASS_ATTRIBUTE = /\[\s*class\s*(?:[~|^$*]?=|\])/i;
+export function testsClassAttribute(selector: string): boolean {
+  for (const text of [selector, decoded(selector)]) {
+    for (const match of text.matchAll(ATTRIBUTE_TEST)) if (match[1]!.toLowerCase() === "class" && !(match[2] === "~=" && !match[3])) return true;
+  }
+  return false;
+}
 
-/** Why a rule that tests the class attribute leaves a converted site unproved (CLASS_ATTRIBUTE). */
+/** Every class a selector names, `[class~="w"]` as `w` too, with its escapes read: in a Module, marked as its sheet's. */
+function classWords(selector: string): string[] {
+  const out = new Set<string>();
+  const bare = selector.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+  for (const match of bare.replace(/\[[^\]]*\]/g, "").matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) out.add(match[1]!.replace(/\\(.)/g, "$1"));
+  for (const match of decoded(selector).matchAll(/\[\s*class\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]]+))\s*\]/gi)) out.add(match[1] ?? match[2] ?? match[3]!);
+  return [...out];
+}
+
+/** Why a rule that tests the class attribute leaves a converted site unproved (testsClassAttribute). */
 export function classAttributeReason(selector: string): string {
   return `\`${selector}\` tests the class attribute, which the conversion rewrites: what it gives here, or around here, isn't compared`;
+}
+
+/** Why a rule that names no class but tests classes the conversion changes at a site leaves that site unproved. */
+export function classAroundReason(selector: string, words: string[]): string {
+  return `\`${selector}\` tests ${words.map((word) => `.${word}`).join(", ")}, which the conversion changes here, on an element this proof may not read on both sides: what it gives here, or around here, isn't compared`;
 }
 
 /**
@@ -884,10 +925,10 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     if (own) {
       const either = own[3] === "~";
       if (classes.modules?.includes(`${own[1]}@m${own[2]}`)) return either ? "unknown" : true;
-      return classes.open || classes.modules?.includes(`*@m${own[2]}`) ? "unknown" : false;
+      return classes.open || classes.maybe?.includes(`${own[1]}@m${own[2]}`) || classes.modules?.includes(`*@m${own[2]}`) ? "unknown" : false;
     }
     if (classes.words.includes(name)) return true;
-    return classes.open ? "unknown" : false;
+    return classes.open || classes.maybe?.includes(name) ? "unknown" : false;
   }
   if (simple.startsWith("#")) return simpleHolds(`[id="${simple.slice(1)}"]`, element, classes);
   if (simple.startsWith("[")) {
@@ -897,8 +938,9 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     const name = rawName!.toLowerCase();
     const wanted = (double ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
     const insensitive = flag === "i";
-    // The class attribute itself, which a conversion rewrites, is never read: it may hold or not (CLASS_ATTRIBUTE).
-    if (name === "class") return "unknown";
+    // A word of the class attribute is a class (`[class~="w"]` is `.w`); the attribute itself, which a conversion
+    // rewrites, is never read: it may hold or not (testsClassAttribute).
+    if (name === "class") return op === "~=" && !flag ? simpleHolds(`.${wanted.replace(/[^\w-]/g, (ch) => `\\${ch}`)}`, element, classes) : "unknown";
     if (!element.intrinsic) return "unknown";
     const value = domAttribute(element, name);
     if (value === undefined) return element.spread ? "unknown" : false;
@@ -1100,7 +1142,7 @@ function holdsAbove(parts: Part[], index: number, from: Place | undefined, paren
  * own compound the file can't settle is a state; the parts above the element, where the file shows them but can't
  * settle them, are one state, `:is(<above> *)`, as an `<ancestor> &` rule's are. What only the page around the file
  * could settle, or a selector this can't read, is said in `uncertain`. `classes` are the element's own, on one side;
- * every other element's are unknown, and the class attribute itself is never read (CLASS_ATTRIBUTE).
+ * every other element's are unknown, and the class attribute itself is never read (testsClassAttribute).
  */
 export function landOn(selector: string, place: Place | undefined, classes: Classes | undefined, parents: Map<Element, Element[]>): RuleLanding | false {
   const parts = partsOf(selector);
@@ -2012,11 +2054,41 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     return { near: [...near], open };
   };
 
-  // A rule that tests the class attribute (CLASS_ATTRIBUTE), which a conversion always rewrites, is never compared. A
-  // rule that names no class and tests it is said at every converted site where it may land, every test of the class
-  // attribute taken to hold or not: on the site's element, on an element around it the file shows, or, where what's
-  // around opens onto what the file can't show, on any element.
-  const attributeRules = input.elementRules.pairs.flatMap((pair) => (CLASS_ATTRIBUTE.test(pair.selector) ? [{ selector: pair.selector, matched: matchedOf((pair.old ?? pair.new)!) }] : []));
+  /**
+   * What an element's class attribute may hold on either side, for whether a rule may land on it: the words and Module
+   * classes its site gives it on every side and combination, those it gives on some as there or not (`maybe`), and more
+   * joining them where a prop or a spread may pass some.
+   */
+  const eitherSide = (element: Element): Classes | undefined => {
+    const view = element.site;
+    if (!view) return element.intrinsic && !element.attributes.has("className") && !element.attributes.has("class") ? { words: [], open: element.spread } : undefined;
+    if (!view.combos || view.combos.some((combo) => !combo)) return undefined;
+    const sides = view.combos.flatMap((combo) => [combo!.old, combo!.new]);
+    const common = (lists: string[][]) => lists[0]!.filter((word) => lists.every((list) => list.includes(word)));
+    const words = common(sides.map((side) => side.words));
+    const modules = common(sides.map((side) => side.modules));
+    const maybe = [...new Set(sides.flatMap((side) => [...side.words, ...side.modules]))].filter((word) => !words.includes(word) && !modules.includes(word));
+    return { words, open: element.spread || sides.some((side) => side.open), hashed: sides.some((side) => side.hashed), modules, maybe };
+  };
+  /** Whether a site's conversion changes whether the element has any of these classes. */
+  const flips = (view: SiteView, words: string[]) =>
+    !view.combos || view.combos.some((combo) => !combo || words.some((word) => [combo.old, combo.new].map((side) => side.words.includes(word) || side.modules.includes(word)).reduce((a, b) => a !== b)));
+
+  // A rule that tests the class attribute (testsClassAttribute), which a conversion always rewrites, is never compared,
+  // nor is one that names no class and tests a class on an element around the one it styles, where the conversion
+  // changes that class. Each is said at every converted site where it may land, every test of the class attribute taken
+  // to hold or not: on the site's element, on an element around it the file shows, or, where what's around opens onto
+  // what the file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, `+` or
+  // `~`), on any element.
+  const attributeRules = [
+    ...input.elementRules.pairs.flatMap((pair) => {
+      const matched = matchedOf((pair.old ?? pair.new)!);
+      if (testsClassAttribute(pair.selector)) return [{ selector: pair.selector, matched }];
+      const words = classWords(matched);
+      return words.length > 0 ? [{ selector: pair.selector, matched, words }] : [];
+    }),
+    ...(input.classAttributeRules ?? []).map((rule) => ({ selector: rule.selector, matched: rule.selector, loose: rule.loose })),
+  ];
   if (attributeRules.length > 0) {
     for (const view of views) {
       if (!view.changed) continue;
@@ -2024,9 +2096,14 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const shown = holder && holder.closed && holder.intrinsic ? holder : undefined;
       const around = shown ? nearOf(shown) : { near: [], open: true };
       for (const rule of attributeRules) {
-        const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, undefined, parents) !== false;
-        const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || (around.open && lands()) : lands();
-        if (may) report(view.line, classAttributeReason(rule.selector), view);
+        const words = "words" in rule ? rule.words.filter((word) => flips(view, [word])) : undefined;
+        if (words && words.length === 0) continue;
+        const parts = partsOf(rule.matched);
+        const outward = !parts || /:has\(/i.test(rule.matched) || parts.slice(1).some((part) => part.combinator === "+" || part.combinator === "~");
+        const loose = "loose" in rule && rule.loose === true;
+        const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
+        const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();
+        if (may) report(view.line, words ? classAroundReason(rule.selector, words) : classAttributeReason(rule.selector), view);
       }
     }
   }
@@ -2040,7 +2117,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const reach = row.reach;
       // One whose own selector tests the class attribute is said at its site, where that changed, and at each converted
       // site around the element it starts from.
-      if (CLASS_ATTRIBUTE.test(selector)) {
+      if (testsClassAttribute(selector)) {
         if (view.changed) report(view.line, classAttributeReason(selector), view);
         if (from) for (const element of nearOf(from).near) if (element.site?.changed) report(element.site.line, classAttributeReason(selector), element.site);
       }
@@ -2233,11 +2310,16 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     const seen = new Set<string>();
     const cut = new Map<string, Condition>();
     const rootRows = rootIncoming.get(element) ?? [];
-    for (const tuple of tuples) {
+    // A spread written after its className may pass one in its place, or not: both are compared. Where it does, neither
+    // side's own classes are there, and both have the same class attribute, whatever it passes.
+    const worlds = element.spreadOverClass && element.site ? [false, true] : [false];
+    for (const tuple of tuples) for (const passed of worlds) {
       const combos = sources.map((view, index) => view.combos![tuple[index]!]!);
       const boxes = { old: new Map<string, Tagged[]>(), new: new Map<string, Tagged[]>() };
       /** The classes it has on each side: its own site's words, for a rule that names one of them. */
       const classesOn = {} as Record<"old" | "new", Classes>;
+      /** The element, as rows about it name it. */
+      const named = passed ? `${labelOf(element)} where a spread passes its className` : labelOf(element);
       for (const side of ["old", "new"] as const) {
         // A straight root's own utilities sit in the same sheet as the sites', after theirs in the lists.
         const utilities = jointUtilities(context, [...combos.map((combo) => combo[side].tokens), ...rootRows.map((row) => row.root.tokens)]);
@@ -2251,11 +2333,13 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         // No class site of its own: no class, unless a spread can pass one, the same on both sides. With one, each side's
         // own words, and any a spread written after it may pass in their place (open).
         const own = ownIndex >= 0 ? combos[ownIndex]![side] : undefined;
-        const classes: Classes = !own
-          ? { words: [], open: element.spread }
-          : { words: own.words, open: own.open || element.spread, hashed: own.hashed, modules: own.modules };
+        const classes: Classes = passed
+          ? { words: [], open: true }
+          : !own
+            ? { words: [], open: element.spread }
+            : { words: own.words, open: own.open || element.spread, hashed: own.hashed, modules: own.modules };
         classesOn[side] = classes;
-        if (ownIndex >= 0) {
+        if (ownIndex >= 0 && !passed) {
           for (const entry of rulesFor(combos[ownIndex]![side], utilities[ownIndex]!)) {
             if (entry.subject !== "" && !entry.subject.startsWith("::")) continue;
             const weight = specificity(selectorOf(entry));
@@ -2343,17 +2427,17 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
             return first!;
           }, here);
         const compared = run(a, b);
-        if (unplaced) report(line, `${labelOf(element)}: ${BASELINE_UNPLACED}`, element.site);
+        if (unplaced) report(line, `${named}: ${BASELINE_UNPLACED}`, element.site);
         const result = compared.result;
-        for (const row of compared.uncertain) report(line, uncertainReason(row, labelOf(element)), element.site);
+        for (const row of compared.uncertain) report(line, uncertainReason(row, named), element.site);
         for (const when of result.cut) cut.set(conditionKey(when), when);
-        for (const reason of result.unproved) report(line, `${labelOf(element)}: ${reason}`, element.site);
+        for (const reason of result.unproved) report(line, `${named}: ${reason}`, element.site);
         for (const difference of result.differences) {
           for (const view of sources) touched.add(view.site.id);
           const key = JSON.stringify([pseudo, difference.theme, difference.condition, difference.prop, difference.before, difference.after]);
           if (seen.has(key)) continue;
           seen.add(key);
-          differences.push({ ...difference, subject: `${label}${pseudo}` });
+          differences.push({ ...difference, subject: `${label}${pseudo}${passed ? ", where a spread passes its className" : ""}` });
         }
         // A sheet a Module imports is the Module's where a bundler inlines it; where one scopes it on its own, the
         // Module's classes get none of its rules. Both readings are compared, as verify compares a site's own.
@@ -2364,7 +2448,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
           const props = [...new Set(run(own(a), own(b)).result.differences.filter((row) => !inlined.has(keyOf(row))).map((row) => row.prop))];
           if (props.length > 0) {
             for (const view of sources) touched.add(view.site.id);
-            report(line, `${labelOf(element)}: where a bundler scopes a sheet a Module imports on its own, the Module's classes get none of that sheet's rules, and then this differs (${props.join(", ")})`, element.site);
+            report(line, `${named}: where a bundler scopes a sheet a Module imports on its own, the Module's classes get none of that sheet's rules, and then this differs (${props.join(", ")})`, element.site);
           }
         }
       }
