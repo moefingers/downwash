@@ -1,14 +1,14 @@
 // CSS values as text: splitting at the top level, substituting var(), and reducing calc().
 
-/** Index of the parenthesis that closes the one at `open`, quotes respected. */
+/** Index of the parenthesis that closes the one at `open`, quotes and escapes (`.x\)`) respected. */
 export function closingParen(text: string, open: number): number {
   let depth = 0;
   let quote = "";
   for (let i = open; i < text.length; i++) {
     const ch = text[i]!;
-    if (quote) {
-      if (ch === "\\") i++;
-      else if (ch === quote) quote = "";
+    if (ch === "\\") i++;
+    else if (quote) {
+      if (ch === quote) quote = "";
     } else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === "(") depth++;
     else if (ch === ")" && --depth === 0) return i;

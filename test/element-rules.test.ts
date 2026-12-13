@@ -10,6 +10,7 @@ import ts from "typescript";
 import { specificity } from "../src/css/selector.ts";
 import { emptyTables, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
+import { testsClassAttribute } from "../src/migrate/reach.ts";
 import { translate } from "../src/migrate/translate.ts";
 import { projectUnproved, verify, type VerifyReport } from "../src/migrate/verify.ts";
 import { settleProject, type AcceptRequest, type MigrateConfig } from "../src/migrate/config.ts";
@@ -83,8 +84,16 @@ const SHEETS: Record<string, string> = {
     `[class^="text-"] > b + a { text-indent: 1px; }`,
     `div:not(:has(> [class^="text-"])) { text-indent: 2px; }`,
     `body:has([class^="text-"]) p { text-indent: 3px; }`,
+    `[class^="text-"] .card-title { letter-spacing: 3px; }`,
+    `:where(p):not(:where([class~="not-prose"] *)) { margin-top: 1rem; }`,
+    `p[cl\\61ss^="text-"] { word-spacing: 3px; }`,
+    `p[*|class$="-sm"] { word-spacing: 4px; }`,
+    `p[class~="\\31 0"][class^="text-"] { word-spacing: 5px; }`,
+    `p:is([class^="text-"] ~ *) { text-indent: 4px; }`,
     ``,
   ].join("\n"),
+  // An unlayered rule on every a, which a spread's className could leave to the parent's rules alone.
+  ".element-rules-spread.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\na { color: green; }\n`,
   // A plugin, whose base styles no sheet here holds.
   ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
@@ -375,6 +384,14 @@ test("a base rule of no weight in the stylesheet's own rules, after the reset, b
   provedClean(leaning(`export const a = <div className="mb-0 text-sm">x</div>;\n`, "WhereverDiv.tsx"));
 });
 
+test("a spread after the className that passes one in its place leaves the element to the rules reaching it: compared too", async () => {
+  // Its own `text-blue-500!` wins on both sides; where the spread passes a className, `a { color: green }` beat the
+  // parent's utility before and loses to the parent's unlayered `.c0 > a` after.
+  const spread = await contextOn("test/.element-rules-spread.tmp.css");
+  const report = convert(`export const a = (rest: object) => <div className="[&>a]:text-red-500"><a href="#" className="text-blue-500!" {...rest}>x</a></div>;\n`, "Passes.tsx", spread).check();
+  assert.ok(report.differences.some((row) => row.prop === "color" && /where a spread passes its className/.test(row.subject)), JSON.stringify(report));
+});
+
 test("the class attribute, there or not, is never read: a rule that tests it is said at each converted site near where it may land", () => {
   const said = (source: string, name: string, selector: string, line = 1) => attributeRows(convert(source, name).check(), selector, line).length > 0;
   // `a:not([class])` on an a with no class site under a converted div, one a spread may give one, one with its own.
@@ -611,6 +628,68 @@ test("a rule that tests the class attribute is said at each converted site where
     oldModuleCss: "",
   });
   assert.ok(hop.unproved.some((row) => row.line === 2 && /tests the class attribute/.test(row.reason)), JSON.stringify(hop.unproved));
+  // A rule that names a class and tests the class attribute, on an element the conversion leaves alone.
+  assert.ok(said(`export const a = <div className="text-sm"><h2 className="card-title">x</h2></div>;\n`, "Titled.tsx", `[class^="text-"] .card-title`));
+  // The page around the file, for a rule with `:has()`: the caller's div, a p elsewhere.
+  assert.ok(said(`export const a = <p className="text-sm">x</p>;\n`, "Encircled.tsx", `div:has(> [class^="text-"])`));
+  assert.ok(said(`export const a = <span className="text-sm">x</span>;\n`, "Elsewhere.tsx", `body:has([class^="text-"]) p`));
+  // Escaped, or with a namespace.
+  assert.ok(said(`export const a = <p className="text-sm">x</p>;\n`, "Escaped.tsx", `p[cl\\61ss^="text-"]`));
+  assert.ok(said(`export const a = <p className="text-sm">x</p>;\n`, "Spaced.tsx", `p[*|class$="-sm"]`));
+  // `[class~="w"]` is the class `.w`: not said where the conversion leaves it alone.
+  const prose = convert(`export const a = <div className="mt-2"><p>x</p></div>;\n`, "Prose.tsx", above).check();
+  assert.ok(!prose.unproved.some((row) => /not-prose/.test(row.reason)), JSON.stringify(prose.unproved));
+  // A rule that names no class but tests one on another element, which the conversion changes: said there.
+  writeFileSync(file("Rounded.module.css"), "div:has(> :global(.rounded-lg)) {\n  padding: 1rem;\n}\n");
+  const rounded = convert(`import r from "./Rounded.module.css";\nexport const a = <div><p className="rounded-lg">x</p></div>;\n`, "Cornered.tsx").check();
+  assert.ok(rounded.unproved.some((row) => row.line === 2 && /^`div:has\(> :global\(\.rounded-lg\)\)` tests \.rounded-lg, which the conversion changes here/.test(row.reason)), JSON.stringify(rounded.unproved));
+  // A `[class~="w"]` of the site's own, where the conversion changes `w`: said.
+  writeFileSync(file("Flexed.module.css"), '.card[class~="flex"] {\n  gap: 1rem;\n}\n');
+  const flexed = verify(context, {
+    file: file("Flexing.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Flexed.module.css";\nexport const a = <div className={cn(s.card, "flex")}>x</div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Flexed.module.css";\nimport styles from "./Flexing.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}>x</div>;\n`,
+    moduleCss: [".c0 {\n  display: flex;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(flexed.unproved.some((row) => row.line === 3 && /tests the class attribute/.test(row.reason)), JSON.stringify(flexed.unproved));
+  // A `[class~="w"]` of the site's own that tests another element (in `:has()`): said, whatever the site's own words.
+  writeFileSync(file("Padded.module.css"), '.card:has(> [class~="font-bold"]) {\n  padding: 2rem;\n}\n');
+  const padded = verify(context, {
+    file: file("Padding.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Padded.module.css";\nexport const a = <div className={cn(s.card, "mt-2")}><p className="font-bold">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Padded.module.css";\nimport styles from "./Padding.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}><p className={styles.c1}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  margin-top: calc(var(--spacing) * 2);\n}\n.c1 {\n  font-weight: var(--font-weight-bold);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(padded.unproved.some((row) => row.line === 3 && /:has\(> \[class~="font-bold"\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(padded.unproved));
+  // Parentheses in a quoted value don't move a test in or out: a word with them, and a `)` before the test in `:has()`.
+  writeFileSync(file("Sided.module.css"), '.card[class~="w-(--side)"] {\n  padding: 2rem;\n}\n.card:has(> [title=")"][class~="font-bold"]) {\n  margin: 1rem;\n}\n');
+  const sided = verify(context, {
+    file: file("Siding.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Sided.module.css";\nexport const a = <div className={cn(s.card, "w-(--side)")}><p title=")" className="font-bold">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Sided.module.css";\nimport styles from "./Siding.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}><p title=")" className={styles.c1}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  width: var(--side);\n}\n.c1 {\n  font-weight: var(--font-weight-bold);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(sided.unproved.some((row) => row.line === 3 && /w-\(--side\)"\]` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
+  assert.ok(sided.unproved.some((row) => row.line === 3 && /\[class~="font-bold"\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
+  // An escaped parenthesis in a class name doesn't end the `:has()` it stands in.
+  writeFileSync(file("Escaping.module.css"), '.card:has(> .x\\)[class~="font-bold"]:is(.y\\()) {\n  margin: 1rem;\n}\n');
+  const escaping = verify(context, {
+    file: file("Escaped2.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Escaping.module.css";\nexport const a = <div className={cn(s.card, "mt-2")}><p className="font-bold">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Escaping.module.css";\nimport styles from "./Escaped2.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}><p className={styles.c1}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  margin-top: calc(var(--spacing) * 2);\n}\n.c1 {\n  font-weight: var(--font-weight-bold);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(escaping.unproved.some((row) => row.line === 3 && /font-bold"\]:is\(\.y\\\(\)\)` tests the class attribute/.test(row.reason)), JSON.stringify(escaping.unproved));
+  // An escape past U+10FFFF is U+FFFD, as a browser reads it, not a crash.
+  assert.equal(testsClassAttribute('p[class~="\\110000"]'), false);
+  // An escaped word, read as a browser reads it (`\31 0` is `10`), on the element whose classes are known.
+  assert.ok(said(`export const a = <p className="10 text-sm">x</p>;\n`, "Tenth.tsx", `p[class~="\\31 0"][class^="text-"]`));
+  // A `~` inside `:is()`: an element outside the file.
+  assert.ok(said(`export const a = <span className="text-sm">x</span>;\n`, "Followed.tsx", `p:is([class^="text-"] ~ *)`));
   // Control: a rule that can't land there with every class test taken to hold (another tag, nothing around it).
   assert.ok(!said(`export const a = <input className="bg-white" />;\n`, "Alone.tsx", `p[class^="text-"]`));
   // Control: a project with no rule that tests the class attribute gets no such row.
