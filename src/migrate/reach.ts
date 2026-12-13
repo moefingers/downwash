@@ -787,6 +787,13 @@ function classWords(selector: string): string[] {
   const out = new Set<string>();
   const bare = selector.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
   for (const match of bare.replace(/\[[^\]]*\]/g, "").matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) out.add(match[1]!.replace(/\\(.)/g, "$1"));
+  for (const word of classAttributeWords(selector)) out.add(word);
+  return [...out];
+}
+
+/** The words a selector's `[class~="w"]` tests name (none with a flag, which testsClassAttribute takes), escapes read. */
+export function classAttributeWords(selector: string): string[] {
+  const out = new Set<string>();
   for (const match of decoded(selector).matchAll(/\[\s*class\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]]+))\s*\]/gi)) out.add(match[1] ?? match[2] ?? match[3]!);
   return [...out];
 }
@@ -936,7 +943,7 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
     if (!match) return "unknown";
     const [, rawName, op, double, single, bare, flag] = match;
     const name = rawName!.toLowerCase();
-    const wanted = (double ?? single ?? bare ?? "").replace(/\\(.)/g, "$1");
+    const wanted = decoded(double ?? single ?? bare ?? "");
     const insensitive = flag === "i";
     // A word of the class attribute is a class (`[class~="w"]` is `.w`); the attribute itself, which a conversion
     // rewrites, is never read: it may hold or not (testsClassAttribute).
@@ -2099,7 +2106,8 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         const words = rule.words?.filter((word) => flips(view, [word]));
         if (words && words.length === 0) continue;
         const parts = partsOf(rule.matched);
-        const outward = !parts || /:has\(/i.test(rule.matched) || parts.slice(1).some((part) => part.combinator === "+" || part.combinator === "~");
+        // `+` or `~` anywhere, inside `:is()` or `:not()` too (`p:is([class^="x"] ~ *)`); a `+` in `:nth-child(2n+1)` counts as well.
+        const outward = !parts || /:has\(|[+~](?!=)/i.test(rule.matched.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""'));
         const loose = rule.loose === true;
         const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
         const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();

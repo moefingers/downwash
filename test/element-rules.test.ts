@@ -87,6 +87,8 @@ const SHEETS: Record<string, string> = {
     `:where(p):not(:where([class~="not-prose"] *)) { margin-top: 1rem; }`,
     `p[cl\\61ss^="text-"] { word-spacing: 3px; }`,
     `p[*|class$="-sm"] { word-spacing: 4px; }`,
+    `div:has(> [class~="\\31 0"][class^="text-"]) { word-spacing: 5px; }`,
+    `p:is([class^="text-"] ~ *) { text-indent: 4px; }`,
     ``,
   ].join("\n"),
   // An unlayered rule on every a, which a spread's className could leave to the parent's rules alone.
@@ -640,6 +642,20 @@ test("a rule that tests the class attribute is said at each converted site where
   writeFileSync(file("Rounded.module.css"), "div:has(> :global(.rounded-lg)) {\n  padding: 1rem;\n}\n");
   const rounded = convert(`import r from "./Rounded.module.css";\nexport const a = <div><p className="rounded-lg">x</p></div>;\n`, "Cornered.tsx").check();
   assert.ok(rounded.unproved.some((row) => row.line === 2 && /^`div:has\(> :global\(\.rounded-lg\)\)` tests \.rounded-lg, which the conversion changes here/.test(row.reason)), JSON.stringify(rounded.unproved));
+  // A `[class~="w"]` of the site's own, where the conversion changes `w`: said.
+  writeFileSync(file("Flexed.module.css"), '.card[class~="flex"] {\n  gap: 1rem;\n}\n');
+  const flexed = verify(context, {
+    file: file("Flexing.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Flexed.module.css";\nexport const a = <div className={cn(s.card, "flex")}>x</div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Flexed.module.css";\nimport styles from "./Flexing.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}>x</div>;\n`,
+    moduleCss: [".c0 {\n  display: flex;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(flexed.unproved.some((row) => row.line === 3 && /tests the class attribute/.test(row.reason)), JSON.stringify(flexed.unproved));
+  // An escaped word, read as a browser reads it (`\31 0` is `10`).
+  assert.ok(said(`export const a = <div><p className="10 text-sm">x</p></div>;\n`, "Tenth.tsx", `div:has(> [class~="\\31 0"][class^="text-"])`));
+  // A `~` inside `:is()`: an element outside the file.
+  assert.ok(said(`export const a = <span className="text-sm">x</span>;\n`, "Followed.tsx", `p:is([class^="text-"] ~ *)`));
   // Control: a rule that can't land there with every class test taken to hold (another tag, nothing around it).
   assert.ok(!said(`export const a = <input className="bg-white" />;\n`, "Alone.tsx", `p[class^="text-"]`));
   // Control: a project with no rule that tests the class attribute gets no such row.

@@ -39,6 +39,7 @@ import {
   rankOn,
   selectorOf,
   testsClassAttribute,
+  classAttributeWords,
   uncertainReason,
   unreadReason,
   type Classes,
@@ -1511,6 +1512,13 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
           modules: moduleClassesOf("new", after),
         },
       };
+      // A `[class~="w"]` of the site's own is the class `.w`: compared where it holds alike on both sides, and said where the
+      // conversion changes `w` here or what either side passes in is open.
+      for (const entry of [...sides[0]!, ...sides[1]!]) {
+        if (entry.subject !== "" && !entry.subject.startsWith("::")) continue;
+        const differs = (word: string) => classes.old.open || classes.new.open || classes.old.words.includes(word) !== classes.new.words.includes(word);
+        if (classAttributeWords(entry.states.join(" ")).some(differs)) reasons.add(classAttributeReason(selectorOf(entry)));
+      }
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
       // A sheet a Module imports is the Module's where a bundler inlines it; where one scopes it on its own, the Module's
