@@ -2080,7 +2080,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
   // to hold or not: on the site's element, on an element around it the file shows, or, where what's around opens onto
   // what the file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, `+` or
   // `~`), on any element.
-  const attributeRules = [
+  const attributeRules: { selector: string; matched: string; words?: string[]; loose?: boolean }[] = [
     ...input.elementRules.pairs.flatMap((pair) => {
       const matched = matchedOf((pair.old ?? pair.new)!);
       if (testsClassAttribute(pair.selector)) return [{ selector: pair.selector, matched }];
@@ -2096,11 +2096,11 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const shown = holder && holder.closed && holder.intrinsic ? holder : undefined;
       const around = shown ? nearOf(shown) : { near: [], open: true };
       for (const rule of attributeRules) {
-        const words = "words" in rule ? rule.words.filter((word) => flips(view, [word])) : undefined;
+        const words = rule.words?.filter((word) => flips(view, [word]));
         if (words && words.length === 0) continue;
         const parts = partsOf(rule.matched);
         const outward = !parts || /:has\(/i.test(rule.matched) || parts.slice(1).some((part) => part.combinator === "+" || part.combinator === "~");
-        const loose = "loose" in rule && rule.loose === true;
+        const loose = rule.loose === true;
         const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
         const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();
         if (may) report(view.line, words ? classAroundReason(rule.selector, words) : classAttributeReason(rule.selector), view);
