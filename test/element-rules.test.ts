@@ -674,6 +674,16 @@ test("a rule that tests the class attribute is said at each converted site where
   });
   assert.ok(sided.unproved.some((row) => row.line === 3 && /w-\(--side\)"\]` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
   assert.ok(sided.unproved.some((row) => row.line === 3 && /\[class~="font-bold"\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
+  // An escaped parenthesis in a class name doesn't end the `:has()` it stands in.
+  writeFileSync(file("Escaping.module.css"), '.card:has(> .x\\)[class~="font-bold"]:is(.y\\()) {\n  margin: 1rem;\n}\n');
+  const escaping = verify(context, {
+    file: file("Escaped2.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Escaping.module.css";\nexport const a = <div className={cn(s.card, "mt-2")}><p className="font-bold">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Escaping.module.css";\nimport styles from "./Escaped2.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}><p className={styles.c1}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  margin-top: calc(var(--spacing) * 2);\n}\n.c1 {\n  font-weight: var(--font-weight-bold);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(escaping.unproved.some((row) => row.line === 3 && /font-bold"\]:is\(\.y\\\(\)\)` tests the class attribute/.test(row.reason)), JSON.stringify(escaping.unproved));
   // An escape past U+10FFFF is U+FFFD, as a browser reads it, not a crash.
   assert.equal(testsClassAttribute('p[class~="\\110000"]'), false);
   // An escaped word, read as a browser reads it (`\31 0` is `10`), on the element whose classes are known.
