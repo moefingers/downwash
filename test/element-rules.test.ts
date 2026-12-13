@@ -87,7 +87,7 @@ const SHEETS: Record<string, string> = {
     `:where(p):not(:where([class~="not-prose"] *)) { margin-top: 1rem; }`,
     `p[cl\\61ss^="text-"] { word-spacing: 3px; }`,
     `p[*|class$="-sm"] { word-spacing: 4px; }`,
-    `div:has(> [class~="\\31 0"][class^="text-"]) { word-spacing: 5px; }`,
+    `p[class~="\\31 0"][class^="text-"] { word-spacing: 5px; }`,
     `p:is([class^="text-"] ~ *) { text-indent: 4px; }`,
     ``,
   ].join("\n"),
@@ -652,8 +652,8 @@ test("a rule that tests the class attribute is said at each converted site where
     oldModuleCss: "",
   });
   assert.ok(flexed.unproved.some((row) => row.line === 3 && /tests the class attribute/.test(row.reason)), JSON.stringify(flexed.unproved));
-  // An escaped word, read as a browser reads it (`\31 0` is `10`).
-  assert.ok(said(`export const a = <div><p className="10 text-sm">x</p></div>;\n`, "Tenth.tsx", `div:has(> [class~="\\31 0"][class^="text-"])`));
+  // An escaped word, read as a browser reads it (`\31 0` is `10`), on the element whose classes are known.
+  assert.ok(said(`export const a = <p className="10 text-sm">x</p>;\n`, "Tenth.tsx", `p[class~="\\31 0"][class^="text-"]`));
   // A `~` inside `:is()`: an element outside the file.
   assert.ok(said(`export const a = <span className="text-sm">x</span>;\n`, "Followed.tsx", `p:is([class^="text-"] ~ *)`));
   // Control: a rule that can't land there with every class test taken to hold (another tag, nothing around it).
