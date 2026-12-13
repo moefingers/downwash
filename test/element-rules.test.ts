@@ -10,6 +10,7 @@ import ts from "typescript";
 import { specificity } from "../src/css/selector.ts";
 import { emptyTables, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
+import { testsClassAttribute } from "../src/migrate/reach.ts";
 import { translate } from "../src/migrate/translate.ts";
 import { projectUnproved, verify, type VerifyReport } from "../src/migrate/verify.ts";
 import { settleProject, type AcceptRequest, type MigrateConfig } from "../src/migrate/config.ts";
@@ -652,6 +653,18 @@ test("a rule that tests the class attribute is said at each converted site where
     oldModuleCss: "",
   });
   assert.ok(flexed.unproved.some((row) => row.line === 3 && /tests the class attribute/.test(row.reason)), JSON.stringify(flexed.unproved));
+  // A `[class~="w"]` of the site's own that tests another element (in `:has()`): said, whatever the site's own words.
+  writeFileSync(file("Padded.module.css"), '.card:has(> [class~="font-bold"]) {\n  padding: 2rem;\n}\n');
+  const padded = verify(context, {
+    file: file("Padding.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Padded.module.css";\nexport const a = <div className={cn(s.card, "mt-2")}><p className="font-bold">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Padded.module.css";\nimport styles from "./Padding.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}><p className={styles.c1}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  margin-top: calc(var(--spacing) * 2);\n}\n.c1 {\n  font-weight: var(--font-weight-bold);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(padded.unproved.some((row) => row.line === 3 && /:has\(> \[class~="font-bold"\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(padded.unproved));
+  // An escape past U+10FFFF is U+FFFD, as a browser reads it, not a crash.
+  assert.equal(testsClassAttribute('p[class~="\\110000"]'), false);
   // An escaped word, read as a browser reads it (`\31 0` is `10`), on the element whose classes are known.
   assert.ok(said(`export const a = <p className="10 text-sm">x</p>;\n`, "Tenth.tsx", `p[class~="\\31 0"][class^="text-"]`));
   // A `~` inside `:is()`: an element outside the file.

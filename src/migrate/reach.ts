@@ -764,9 +764,13 @@ export interface Classes {
 /** An attribute selector: its name, a namespace before it aside (`*|class`), its operator, and its flag. */
 const ATTRIBUTE_TEST = /\[\s*(?:(?:[\w-]+|\*)?\|(?!=))?([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)\s*([is])?\s*)?\]/gi;
 
-/** A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names. */
+/**
+ * A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names: zero, a surrogate
+ * or a code point past U+10FFFF is U+FFFD.
+ */
 function decoded(selector: string): string {
-  return selector.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex: string | undefined, ch: string | undefined) => (hex ? String.fromCodePoint(parseInt(hex, 16)) : ch!));
+  const point = (code: number) => (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "�" : String.fromCodePoint(code));
+  return selector.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex: string | undefined, ch: string | undefined) => (hex ? point(parseInt(hex, 16)) : ch!));
 }
 
 /**
@@ -2107,7 +2111,11 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         if (words && words.length === 0) continue;
         const parts = partsOf(rule.matched);
         // `+` or `~` anywhere, inside `:is()` or `:not()` too (`p:is([class^="x"] ~ *)`); a `+` in `:nth-child(2n+1)` counts as well.
-        const outward = !parts || /:has\(|[+~](?!=)/i.test(rule.matched.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""'));
+        const outward =
+          !parts ||
+          /:has\(/i.test(rule.matched) ||
+          parts.slice(1).some((part) => part.combinator === "+" || part.combinator === "~") ||
+          /:has\(|[+~](?!=)/i.test(rule.matched.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""'));
         const loose = rule.loose === true;
         const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
         const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();
