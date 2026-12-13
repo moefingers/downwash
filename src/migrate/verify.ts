@@ -1512,25 +1512,19 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
           modules: moduleClassesOf("new", after),
         },
       };
-      // A `[class~="w"]` of the site's own that tests its element (outside any parentheses) is the class `.w`: compared
-      // where it holds alike on both sides, and said where the conversion changes `w` here, what either side passes in
-      // is open, or the element is a component's, whose root may merge its own classes in. One inside parentheses
-      // (`:has(> [class~="w"])`, `:not(… [class~="w"])`) may test another element: said.
+      // A `[class~="w"]` of the site's own that is one of its element's states (an attribute selector of its own) is the
+      // class `.w`: compared where it holds alike on both sides, and said where the conversion changes `w` here, what
+      // either side passes in is open, or the element is a component's, whose root may merge its own classes in. One
+      // inside another state (`:has(> [class~="w"])`, `:not([class~="w"])`) is said.
       const component = place?.element.intrinsic !== true;
       for (const entry of [...sides[0]!, ...sides[1]!]) {
         if (entry.subject !== "" && !entry.subject.startsWith("::")) continue;
-        const states = entry.states.join(" ");
-        let depth = 0;
-        let outside = "";
-        let inside = "";
-        for (const ch of states) {
-          if (ch === "(") depth++;
-          else if (ch === ")") depth--;
-          else if (depth === 0) outside += ch;
-          else inside += ch;
-        }
         const differs = (word: string) => component || classes.old.open || classes.new.open || classes.old.words.includes(word) !== classes.new.words.includes(word);
-        if (classAttributeWords(inside).length > 0 || classAttributeWords(outside).some(differs)) reasons.add(classAttributeReason(selectorOf(entry)));
+        const said = entry.states.some((state) => {
+          const words = classAttributeWords(state);
+          return words.length > 0 && (!state.trimStart().startsWith("[") || words.some(differs));
+        });
+        if (said) reasons.add(classAttributeReason(selectorOf(entry)));
       }
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);

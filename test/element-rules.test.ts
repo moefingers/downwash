@@ -663,6 +663,17 @@ test("a rule that tests the class attribute is said at each converted site where
     oldModuleCss: "",
   });
   assert.ok(padded.unproved.some((row) => row.line === 3 && /:has\(> \[class~="font-bold"\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(padded.unproved));
+  // Parentheses in a quoted value don't move a test in or out: a word with them, and a `)` before the test in `:has()`.
+  writeFileSync(file("Sided.module.css"), '.card[class~="w-(--side)"] {\n  padding: 2rem;\n}\n.card:has(> [title=")"][class~="font-bold"]) {\n  margin: 1rem;\n}\n');
+  const sided = verify(context, {
+    file: file("Siding.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Sided.module.css";\nexport const a = <div className={cn(s.card, "w-(--side)")}><p title=")" className="font-bold">x</p></div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Sided.module.css";\nimport styles from "./Siding.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}><p title=")" className={styles.c1}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  width: var(--side);\n}\n.c1 {\n  font-weight: var(--font-weight-bold);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(sided.unproved.some((row) => row.line === 3 && /w-\(--side\)"\]` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
+  assert.ok(sided.unproved.some((row) => row.line === 3 && /\[class~="font-bold"\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
   // An escape past U+10FFFF is U+FFFD, as a browser reads it, not a crash.
   assert.equal(testsClassAttribute('p[class~="\\110000"]'), false);
   // An escaped word, read as a browser reads it (`\31 0` is `10`), on the element whose classes are known.
