@@ -1302,7 +1302,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const offset = offsets[side].get(path)!;
     const others = othersNaming(sheet.rules, name);
     const unread = unreadIn(sheet);
-    const composed: Entry[] = [];
+    const composed: (Entry & { [RULE]?: string })[] = [];
     let lowest = COMPOSED_ORDER;
     for (const reference of sheet.rules.composes.get(name) ?? []) {
       const from = reference.from ? sheetPath(config, reference.from, sheet.dir) : undefined;
