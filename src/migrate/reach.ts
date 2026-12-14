@@ -327,9 +327,17 @@ interface SiteView {
   line: number;
   /** Null where the site can't be read as verify reads it: verify reports it already. */
   combos: (Combo | null)[] | null;
+  /**
+   * The class attribute per combination on each side, its words and Module classes, read whether or not the rules of
+   * those classes are found: null where the combinations don't pair.
+   */
+  attribute: { old: Words; new: Words }[] | null;
   /** Some combination differs between the sides: the conversion touched it. */
   changed: boolean;
 }
+
+/** What a class attribute holds, as a selector can test it: its words, and its Module classes (Side.modules). */
+export type Words = Pick<Side, "words" | "modules">;
 
 // The proof's own pieces, handed over by verify.
 
@@ -380,9 +388,19 @@ export interface ReachInput {
   classAttributeRules?: { selector: string; matched?: string; words?: string[]; loose?: boolean }[];
 }
 
+/**
+ * On a sheet's rule for a class, as verify reads it: the rule as the proof matches it (its Module's own classes marked),
+ * one text per rule, so a rule said twice at one site, in two words, is one row there.
+ */
+export const RULE = Symbol("rule");
+
+/** A sheet's rule's own text (RULE), where it's one; undefined for a Tailwind utility. */
+export const ruleOf = (entry: Entry): string | undefined => (entry as Entry & { [RULE]?: string })[RULE];
+
 export interface ReachReport {
   differences: Difference[];
-  unproved: { line: number; reason: string; site?: string }[];
+  /** `rule`: the rule a row is about (RULE), where it's one rule's, so verify keeps one row per rule at a site. */
+  unproved: { line: number; reason: string; site?: string; rule?: string }[];
   /** The class sites, by id, whose rules a difference or a row here is about: none of them proves. */
   sites: number[];
 }
@@ -415,12 +433,14 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const line = site.line;
   const oldCombos = combinations(site.tree);
   const newCombos = input.readModules(tree, "new");
-  if (!oldCombos || oldCombos.length !== newCombos.length) return { site, line, combos: null, changed: true };
+  if (!oldCombos || oldCombos.length !== newCombos.length) return { site, line, combos: null, attribute: null, changed: true };
   const oldModules = input.readModules(site.tree, "old");
   const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
   const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
   const known = (word: string) => Boolean(oracle.classCss(word));
+  const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
   let changed = false;
+  const attribute: { old: Words; new: Words }[] = [];
   const combos = oldCombos.map((combo, index): Combo | null => {
     const text = combo.map((leaf) => leaf.text).join(" ");
     const words = (site.merged ? oracle.merge(text) : text).split(/\s+/).filter(Boolean);
@@ -428,6 +448,9 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const after = newCombos[index]!;
     const still = after.plain.filter(known);
     const stayed = merged && still.length > 0 ? oracle.merge(still.join(" ")).split(/\s+/).filter(Boolean) : still;
+    const keptNew = after.plain.filter((word) => !known(word));
+    const held = { old: { words, modules: input.moduleClasses("old", before) }, new: { words: [...stayed, ...keptNew], modules: input.moduleClasses("new", after) } };
+    attribute.push(held);
     const look = (side: "old" | "new", pieces: { binding: string; name: string }[]) => {
       const out = { entries: [] as Entry[], unread: [] as string[] };
       for (const piece of pieces) {
@@ -441,13 +464,20 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const oldModule = look("old", before.classes);
     const newModule = look("new", after.classes);
     if (!oldModule || !newModule) {
-      changed = true;
+      // A class whose rules aren't found leaves its rules unknown, not the site changed: it changed where verify compares
+      // it, its words, its Module classes or the rules found for them differing between the sides.
+      const found = (side: "old" | "new", pieces: { binding: string; name: string }[]) => JSON.stringify(pieces.map((piece) => input.rulesOf(side, piece)?.entries ?? null));
+      const alike =
+        same(words.filter(known), stayed) &&
+        same(held.old.words, held.new.words) &&
+        same(held.old.modules, held.new.modules) &&
+        found("old", before.classes) === found("new", after.classes);
+      if (!alike) changed = true;
       return null;
     }
     // A Module read by a computed key could give the element any class it holds, and a read into a class
     // (`styles.x.y`) anything: its rules can't be told here. verify reports such a read where the site changed.
     if (before.keyed.length > 0 || after.keyed.length > 0 || before.nested.length > 0 || after.nested.length > 0) return null;
-    const keptNew = after.plain.filter((word) => !known(word));
     // The pieces of a name built at run time are no class of their own: the name is kept as what it is.
     const { whole, built } = splitBuilt(combo);
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
@@ -470,11 +500,10 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
       old: sideOf("old", words.filter(known), words, oldModule, opaqueOld, before),
       new: sideOf("new", stayed, [...stayed, ...keptNew], newModule, opaqueNew, after),
     };
-    const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
     if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra)) changed = true;
     return view;
   });
-  return { site, line, combos, changed };
+  return { site, line, combos, attribute, changed };
 }
 
 /** The file's JSX: every element, what each holds, and the class site on it. */
@@ -829,6 +858,39 @@ export function aroundWords(selector: string): string[] {
   };
   complex(globalsUnwrapped(selector));
   return [...out];
+}
+
+/**
+ * The classes a selector tests on the element it styles, as states of its own (`.card:global(.flex)`, `&.active`,
+ * `:not(.x)`), escapes read: in its last compound, and in the last compound of what `:is()`, `:where()`, `:matches()` or
+ * `:not()` holds there. A Module's own class (marked as its sheet's: moduleClass) is none of them, nor is a word
+ * `[class~="w"]` tests (classAttributeWords).
+ */
+export function ownClasses(selector: string): string[] {
+  const out = new Set<string>();
+  const compound = (text: string) => {
+    for (const simple of splitCompound(text) ?? []) {
+      if (simple.startsWith(".")) {
+        const word = simple.slice(1).replace(/\\(.)/g, "$1");
+        if (!MODULE_CLASS.test(word)) out.add(word);
+      }
+      const name = /^:([\w-]+)\(/.exec(simple)?.[1]?.toLowerCase();
+      if (name === "is" || name === "where" || name === "matches" || name === "not") {
+        for (const item of splitList(argumentOf(simple))) {
+          const parts = splitComplex(item);
+          if (parts) compound(parts.at(-1)!.compound);
+        }
+      }
+    }
+  };
+  const parts = splitComplex(globalsUnwrapped(selector));
+  if (parts) compound(parts.at(-1)!.compound);
+  return [...out];
+}
+
+/** Why a rule whose state is a class of the element's own (ownClasses) leaves a converted site unproved. */
+export function classStateReason(selector: string, words: string[]): string {
+  return `\`${selector}\` tests ${words.map((word) => `.${word}`).join(", ")} on the element, which it has on one side of the conversion and may not have on the other: what it gives here isn't compared`;
 }
 
 /** Why a rule that tests the class attribute leaves a converted site unproved (testsClassAttribute). */
@@ -2018,6 +2080,44 @@ function rootWords(input: ReachInput, component: Element): Set<string> | "any" {
   return out;
 }
 
+/** What a component's root may take or drop (rootWords), read once per component. */
+const rootWordsRead = new WeakMap<Element, Set<string> | "any">();
+/** Whether a merge keeps a word written before others, per merge, word and words. */
+const keptRead = new WeakMap<object, Map<string, boolean>>();
+
+/** Whether the project's merge keeps a word written before others, as a root's own before the caller's (`cn("flex", className)`). */
+export function mergeKeeps(oracle: { merge: (classes: string) => string }, word: string, words: string[]): boolean {
+  let cache = keptRead.get(oracle);
+  if (!cache) keptRead.set(oracle, (cache = new Map()));
+  const key = `${word}\u0000${words.join(" ")}`;
+  let found = cache.get(key);
+  if (found === undefined) cache.set(key, (found = oracle.merge([word, ...words].join(" ")).split(/\s+/).includes(word)));
+  return found;
+}
+
+/**
+ * Whether a word is on the element a site's classes land on, on one side and not the other, through what merges them
+ * there: a component's root that merges its own words with the caller's keeps or drops one by what the caller passes
+ * (`flex` beside a caller's `block` before, beside a Module's class after). `on` is the element the site sits on,
+ * `byClassName` whether the site is its className; classes given another way, or on no element the file shows, land
+ * somewhere that may merge any word. `pairs` are the site's words on each side, per combination.
+ */
+export function rootFlips(input: ReachInput, on: Element | undefined, byClassName: boolean, word: string, pairs: { old: Words; new: Words }[]): boolean {
+  if (on?.closed) return false;
+  let root: Set<string> | "any" | undefined = on && byClassName ? rootWordsRead.get(on) : "any";
+  if (root === undefined && on) rootWordsRead.set(on, (root = rootWords(input, on)));
+  if (root !== "any" && root !== undefined && !root.has(word)) return false;
+  const { oracle } = input.context;
+  return pairs.some((pair) => mergeKeeps(oracle, word, pair.old.words) !== mergeKeeps(oracle, word, pair.new.words));
+}
+
+/** Whether a class attribute holds a word: unknown for a Module's class where it reads that Module by a key (`*@m…`). */
+function holdsWord(side: Words, word: string): Tri {
+  if (side.words.includes(word) || side.modules.includes(word)) return true;
+  const own = MODULE_CLASS.exec(word);
+  return own && side.modules.includes(`*@m${own[2]}`) ? "unknown" : false;
+}
+
 /**
  * Rules that reach other elements, each compared there with that element's own, old against new; what they
  * reach that the file can't show, reported. verify calls it once per file.
@@ -2026,17 +2126,21 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
   const { typescript: t, context, oldFile } = input;
   const { oracle } = context;
   const differences: Difference[] = [];
-  const unproved = new Map<string, { line: number; reason: string; site?: string }>();
+  const unproved = new Map<string, { line: number; reason: string; site?: string; rule?: string }>();
   /** The sites a difference or a row here is about. */
   const touched = new Set<number>();
   /** How the comparison reads a longhand no rule sets (verify's unsetReading): the project's base layer, the reset. */
   const reading = unsetReading(context.config);
-  /** A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one. */
-  const report = (line: number, reason: string, view?: SiteView) => {
+  /**
+   * A reason, at a line of the file as it was, about the class site there it concerns (siteKey), where there is one; about
+   * one rule (`rule`, as the proof matches it), where it is: the first reason given for that rule there stands.
+   */
+  const report = (line: number, reason: string, view?: SiteView, rule?: string) => {
     if (view) touched.add(view.site.id);
     const site = view ? siteKey(view.site.node, oldFile, t) : undefined;
-    // One row per line, site and reason: two sites on one line with the same reason are two rows.
-    unproved.set(JSON.stringify([line, site ?? null, reason]), { line, reason, ...(site !== undefined ? { site } : {}) });
+    // One row per line, site and reason, or rule: two sites on one line with the same reason are two rows.
+    const key = JSON.stringify([line, site ?? null, rule === undefined ? reason : { rule }]);
+    if (!unproved.has(key)) unproved.set(key, { line, reason, ...(site !== undefined ? { site } : {}), ...(rule !== undefined ? { rule } : {}) });
   };
 
   const { views, all, kidsOf, elsewhere, parents } = layout;
@@ -2153,36 +2257,24 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     const maybe = [...new Set(sides.flatMap((side) => [...side.words, ...side.modules]))].filter((word) => !words.includes(word) && !modules.includes(word));
     return { words, open: element.spread || sides.some((side) => side.open), hashed: sides.some((side) => side.hashed), modules, maybe };
   };
-  /** What a component's root may take or drop between the sides (rootWords), read once per component. */
-  const rootWordsOf = new Map<Element, Set<string> | "any">();
-  /** Whether a merge keeps a word written before others, as a root's own before the caller's (`cn("flex", className)`). */
-  const kept = new Map<string, boolean>();
-  const keeps = (word: string, words: string[]) => {
-    const key = `${word}\u0000${words.join(" ")}`;
-    let found = kept.get(key);
-    if (found === undefined) kept.set(key, (found = oracle.merge([word, ...words].join(" ")).split(/\s+/).includes(word)));
-    return found;
-  };
   /**
-   * Whether a site's conversion changes whether a word is on the element its classes land on through that element's
-   * root: a component's root that merges its own words with the caller's keeps or drops one by what the caller passes
-   * (`flex` beside a caller's `block` before, beside a Module's class after). A site's classes on a component by another
-   * attribute land somewhere it renders, which may merge any word.
+   * Whether a site's conversion changes whether the element has any of these classes, as its class attribute holds them
+   * whether or not their rules are found: its own words and Module classes (a Module's class one a read by a computed key
+   * may give), or a word its element's root merges in (rootFlips).
    */
-  const rootFlips = (view: SiteView, word: string): boolean => {
-    const holder = holders.get(view);
-    const on = holder ?? elsewhere.find((row) => row.view === view)?.on;
-    if (!on || on.closed) return false;
-    let root: Set<string> | "any" | undefined = holder ? rootWordsOf.get(on) : "any";
-    if (root === undefined) rootWordsOf.set(on, (root = rootWords(input, on)));
-    if (root !== "any" && !root.has(word)) return false;
-    return (view.combos ?? []).some((combo) => combo !== null && keeps(word, combo.old.words) !== keeps(word, combo.new.words));
-  };
-  /** Whether a site's conversion changes whether the element has any of these classes: its own, or its root's (rootFlips). */
   const flips = (view: SiteView, words: string[]) =>
-    !view.combos ||
-    view.combos.some((combo) => !combo || words.some((word) => [combo.old, combo.new].map((side) => side.words.includes(word) || side.modules.includes(word)).reduce((a, b) => a !== b))) ||
-    words.some((word) => rootFlips(view, word));
+    !view.attribute ||
+    view.attribute.some((pair) =>
+      words.some((word) => {
+        const before = holdsWord(pair.old, word);
+        const after = holdsWord(pair.new, word);
+        return before === "unknown" || after === "unknown" || before !== after;
+      }),
+    ) ||
+    words.some((word) => {
+      const holder = holders.get(view);
+      return rootFlips(input, holder ?? elsewhere.find((row) => row.view === view)?.on, holder !== undefined, word, view.attribute ?? []);
+    });
 
   // A rule that tests the class attribute (testsClassAttribute), which a conversion always rewrites, is never compared,
   // nor is one that tests a class on an element around the one it styles (one that names no class, any class it names;
@@ -2219,7 +2311,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         const loose = rule.loose === true;
         const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
         const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();
-        if (may) report(view.line, words ? classAroundReason(rule.selector, words) : classAttributeReason(rule.selector), view);
+        if (may) report(view.line, words ? classAroundReason(rule.selector, words) : classAttributeReason(rule.selector), view, rule.matched);
       }
     }
   }
@@ -2234,8 +2326,9 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       // One whose own selector tests the class attribute is said at its site, where that changed, and at each converted
       // site around the element it starts from.
       if (testsClassAttribute(selector)) {
-        if (view.changed) report(view.line, classAttributeReason(selector), view);
-        if (from) for (const element of nearOf(from).near) if (element.site?.changed) report(element.site.line, classAttributeReason(selector), element.site);
+        const rule = ruleOf(row.old[0] ?? row.new[0]!);
+        if (view.changed) report(view.line, classAttributeReason(selector), view, rule);
+        if (from) for (const element of nearOf(from).near) if (element.site?.changed) report(element.site.line, classAttributeReason(selector), element.site, rule);
       }
       if (!reach) {
         if (view.changed) report(view.line, `reaches through a selector this can't follow, ${describe(selector, row)}`, view);

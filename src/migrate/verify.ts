@@ -33,13 +33,19 @@ import {
   asElementConditions,
   classAttributeReason,
   checkReach,
+  classStateReason,
   compareRanked,
   landOn,
   layoutOf,
   matchedOf,
+  mergeKeeps,
+  ownClasses,
   pairRules,
   plainClasses,
   rankOn,
+  rootFlips,
+  RULE,
+  ruleOf,
   selectorOf,
   testsClassAttribute,
   classAttributeWords,
@@ -301,6 +307,15 @@ function strayLocals(rules: ModuleRules, before: Set<string>): string[] {
   // A nested rule that names another box is read apart from its class, and checked the same.
   for (const rule of rules.otherRules) if (!rule.unread) check(rule.selector, rule.selector);
   return found;
+}
+
+/**
+ * A sheet's rule for a class as the proof matches it, one text per rule (RULE): in a Module (`path`), its own classes
+ * marked as that sheet's (matchedIn); in a global sheet, read through `:global`.
+ */
+function ruleKey(path: string | undefined, name: string, entry: Pick<Entry, "states" | "subject">): string {
+  const written = writeSelector(entry.states, entry.subject).replaceAll("&", `.${escapeClass(name)}`);
+  return path ? matchedIn(path, written) : globalsUnwrapped(written);
 }
 
 /** A Module's `:global(.x)` is the plain `.x` the old selector named (plainClasses). */
@@ -1004,7 +1019,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   const newRead = readSites(t, newFile, { mergeFunctions, joinFunctions });
 
   const differences: Difference[] = [];
-  const unproved: VerifyReport["unproved"] = [];
+  /** Each row, with the sheet's rule it's about where it's one rule's (RULE), so a site keeps one row per rule. */
+  const unproved: (UnprovedRow & { rule?: string })[] = [];
   const ledger = new Map<string, number>();
   let proved = 0;
 
@@ -1298,9 +1314,9 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // Composing a class only adds its name to the element: its rules keep their place in their own sheet, which loads
       // first where it's another (documentOrder), so the rules that name no class around them there rank as on the page.
       const at = from === undefined ? offset : offsets[side].get(from);
-      for (const entry of found) composed.push({ ...entry, order: at === undefined ? offset + lowest++ : at + entry.order });
+      for (const entry of found) composed.push({ ...entry, order: at === undefined ? offset + lowest++ : at + entry.order, [RULE]: ruleKey(from ?? path, reference.name, entry) });
     }
-    const ownEntries = (sheet.rules.byClass.get(name) ?? []).map((entry) => ({ ...entry, order: offset + entry.order }));
+    const ownEntries = (sheet.rules.byClass.get(name) ?? []).map((entry) => ({ ...entry, order: offset + entry.order, [RULE]: ruleKey(path, name, entry) }));
     return { entries: [...composed, ...ownEntries], others, unread };
   };
 
@@ -1339,13 +1355,13 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
    */
   const projectRules =(word: string, side: Side = "new"): { entries: Entry[]; others: Other[]; unknown?: string } => {
     const plain = plainSheets(side).filter(({ rules }) => rules.classes.has(word) || rules.byClass.has(word) || rules.mentioned?.has(word) === true || rules.mentioned?.has(escapeClass(word)) === true);
-    const fromPlain = plain.flatMap(({ rules, offset }) => (rules.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: offset + entry.order })));
+    const fromPlain = plain.flatMap(({ rules, offset }) => (rules.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: offset + entry.order, [RULE]: ruleKey(undefined, word, entry) })));
     const othersPlain = plain.flatMap(({ rules }) => othersNaming(rules, word));
     const kind = classKind(word, project, (each) => Boolean(oracle.classCss(each)), config.markers);
     if (kind === "unknown" && plain.length === 0) {
       return { entries: [], others: [], unknown: `.${word} is kept, and neither the stylesheet nor Tailwind defines it: what it gives the element can't be compared` };
     }
-    const fromGlobal = kind === "project" ? (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order })) : [];
+    const fromGlobal = kind === "project" ? (global?.byClass.get(word) ?? []).map((entry) => ({ ...entry, order: GLOBAL_ORDER + entry.order, [RULE]: ruleKey(undefined, word, entry) })) : [];
     const othersGlobal = kind === "project" && global ? othersNaming(global, word) : [];
     return { entries: [...fromGlobal, ...fromPlain], others: [...othersGlobal, ...othersPlain] };
   };
@@ -1408,6 +1424,9 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const reasons = new Set<string>();
     /** The reasons that state a change rather than something not compared. */
     const changes = new Set<string>();
+    /** The rules of the site's own said here, each once (as the proof matches it), and the sheet's rule each reason is about. */
+    const saidRules = new Set<string>();
+    const ruleOfReason = new Map<string, string>();
     let ok = true;
     // Whether any combination's rules were compared: a site with no Tailwind text counts as proved only then.
     let compared = false;
@@ -1491,13 +1510,24 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
       }
       // The site's rules as the comparison reads them: one written `<ancestor> &` (`.x &[class~="w"]`) is the element's own,
-      // in a state (asElementConditions), and is checked as its own; said as written.
+      // in a state (asElementConditions), and is checked as its own; said as written, a sheet's rule as the proof matches
+      // it too (ruleOf: its Module's own classes marked), one reason per rule at the site, whatever it's said for.
       const written = [...sides[0]!, ...sides[1]!];
-      const asOwn = asElementConditions(written).map((entry, index) => ({ entry, selector: selectorOf(written[index]!) }));
+      const asOwn = asElementConditions(written).map((entry, index) => {
+        const selector = selectorOf(written[index]!);
+        const rule = ruleOf(written[index]!);
+        return { entry, selector, rule, matched: rule ?? globalsUnwrapped(selector) };
+      });
       const onElement = asOwn.filter(({ entry }) => entry.subject === "" || entry.subject.startsWith("::"));
+      const say = (row: (typeof asOwn)[number], reason: string) => {
+        if (saidRules.has(row.matched)) return;
+        saidRules.add(row.matched);
+        reasons.add(reason);
+        if (row.rule !== undefined) ruleOfReason.set(reason, row.rule);
+      };
       // A rule of the site's own that tests the class attribute (`[&[class*=x]]:p-2`), which the conversion rewrites, isn't
       // compared (testsClassAttribute): said. One that reaches another element is said by reach.ts.
-      for (const { entry, selector } of onElement) if (testsClassAttribute(entry.states.join(" "))) reasons.add(classAttributeReason(selector));
+      for (const row of onElement) if (testsClassAttribute(row.entry.states.join(" "))) say(row, classAttributeReason(row.selector));
       compared = true;
       // The classes on each side, for a rule that names no class but names one of them as an alternative (`a:not(.btn)`):
       // more join them where what's passed in, built at run time, or a spread may pass does, and a Module's name where it
@@ -1523,12 +1553,28 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // may merge its own classes in. One inside another state (`:has(> [class~="w"])`, `:not([class~="w"])`) is said.
       const component = place?.element.intrinsic !== true;
       const differs = (word: string) => component || classes.old.open || classes.new.open || classes.old.words.includes(word) !== classes.new.words.includes(word);
-      for (const { entry, selector } of onElement) {
-        const said = entry.states.some((state) => {
+      for (const row of onElement) {
+        const tested = row.entry.states.some((state) => {
           const words = classAttributeWords(state);
           return words.length > 0 && (!state.trimStart().startsWith("[") || words.some(differs));
         });
-        if (said) reasons.add(classAttributeReason(selector));
+        if (tested) say(row, classAttributeReason(row.selector));
+      }
+      // A class of the element's own that a rule's state tests (ownClasses: `.card:global(.flex)`, Tailwind's
+      // `[&.hidden]:block`; never its Module's own, which no conversion adds or drops) is one state both sides read alike.
+      // Said where the element has it on one side alone: the sides' words differ there; a merge the site runs keeps or
+      // drops one that's passed in (what's passed is open) by the words beside it; or the element is a component's, whose
+      // root merges one in (rootFlips). A marker, or a word the site keeps, holds alike and is compared.
+      const merges = (oldSite.merged || newMerged) && (classes.old.open || classes.new.open);
+      const sideWords = [{ old: { words: classes.old.words, modules: [] }, new: { words: classes.new.words, modules: [] } }];
+      const byClassName = oldSite.attribute === "className" || oldSite.attribute === "class";
+      const changesClass = (word: string) =>
+        classes.old.words.includes(word) !== classes.new.words.includes(word) ||
+        (merges && mergeKeeps(oracle, word, classes.old.words) !== mergeKeeps(oracle, word, classes.new.words)) ||
+        (component && rootFlips(reachInput, place?.element, byClassName, word, sideWords));
+      for (const row of onElement) {
+        const changing = ownClasses(row.matched).filter(changesClass);
+        if (changing.length > 0) say(row, classStateReason(row.selector, changing));
       }
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
@@ -1552,7 +1598,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       }
       for (const [id, count] of result.ledger) ledger.set(id, (ledger.get(id) ?? 0) + count);
     });
-    for (const reason of reasons) unproved.push({ line, reason, site, ...(changes.has(reason) ? { kind: "change" as const } : {}) });
+    for (const reason of reasons) {
+      const rule = ruleOfReason.get(reason);
+      unproved.push({ line, reason, site, ...(changes.has(reason) ? { kind: "change" as const } : {}), ...(rule !== undefined ? { rule } : {}) });
+    }
     if (ok && reasons.size === 0 && (hasText || compared)) {
       proved++;
       provedSites.add(oldSite.id);
@@ -1589,33 +1638,31 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   if (oldSites.length !== newSites.length) {
     unproved.push({ line: 0, reason: `${oldSites.length} class sites before, ${newSites.length} after`, kind: "change" });
   }
-  // The rules that name a class and test the class attribute, in every sheet either side loads: a Module's own classes
-  // marked as its sheet's where its rule's class is the one an element reads, the rest loose (reach.ts says them).
-  const classAttributeRules = new Map<string, boolean>();
-  // The rules that name a class and test one on an element other than the one they style (aroundWords: `[class~="flex"]
-  // .title`, `.card:has(> :global(.rounded-lg))`), whose match the conversion changes where it changes that class, by
-  // how the proof matches each: a Module's own classes marked as its sheet's (matchedIn). reach.ts says them.
-  const aroundRules = new Map<string, { selector: string; words: string[] }>();
+  // The rules that name a class and test the class attribute, or test a class on an element other than the one they style
+  // (aroundWords: `[class~="flex"] .title`, `.card:has(> :global(.rounded-lg))`), whose match the conversion changes where
+  // it changes that class, in every sheet either side loads, each by how the proof matches it (a class's rule as ruleKey
+  // has it, its Module's own classes marked; a selector a class's rules can't be pinned to, as written and `loose` in a
+  // Module): reach.ts says them.
+  const classAttributeRules = new Map<string, { selector: string; words?: string[]; loose?: boolean }>();
   const testedIn = (rules: ModuleRules | undefined, path?: string) => {
     if (!rules) return;
-    const around = (selector: string) => {
-      const matched = path ? matchedIn(path, selector) : globalsUnwrapped(selector);
-      if (aroundRules.has(matched)) return;
+    const around = (selector: string, matched: string) => {
+      if (classAttributeRules.has(matched)) return;
       const words = aroundWords(matched);
-      if (words.length > 0) aroundRules.set(matched, { selector, words });
+      if (words.length > 0) classAttributeRules.set(matched, { selector, words });
     };
     for (const [name, entries] of rules.byClass) {
-      const own = path ? moduleClass(path, name) : name;
       for (const entry of entries) {
-        const selector = selectorOf(entry).replaceAll("&", `.${escapeClass(own)}`);
-        if (testsClassAttribute(selector)) classAttributeRules.set(selector, false);
-        else around(writeSelector(entry.states, entry.subject).replaceAll("&", `.${escapeClass(name)}`));
+        const matched = ruleKey(path, name, entry);
+        const selector = writeSelector(entry.states, entry.subject).replaceAll("&", `.${escapeClass(name)}`);
+        if (!testsClassAttribute(matched)) around(selector, matched);
+        else if (!classAttributeRules.has(matched)) classAttributeRules.set(matched, { selector });
       }
     }
     for (const rule of rules.otherRules) {
       if (testsClassAttribute(rule.selector)) {
-        if (!classAttributeRules.has(rule.selector)) classAttributeRules.set(rule.selector, Boolean(path));
-      } else if (!rule.unread) around(rule.selector);
+        if (!classAttributeRules.has(rule.selector)) classAttributeRules.set(rule.selector, { selector: rule.selector, ...(path ? { loose: true } : {}) });
+      } else if (!rule.unread) around(rule.selector, path ? matchedIn(path, rule.selector) : globalsUnwrapped(rule.selector));
     }
   };
   testedIn(global);
@@ -1643,10 +1690,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     isStyleRead,
     moduleClasses: moduleClassesOf,
     elementRules: { pairs, unread: unreadRules },
-    classAttributeRules: [
-      ...[...classAttributeRules].map(([selector, loose]) => ({ selector, ...(loose ? { loose } : {}) })),
-      ...[...aroundRules].map(([matched, { selector, words }]) => ({ selector, matched, words })),
-    ],
+    classAttributeRules: [...classAttributeRules].map(([matched, rule]) => ({ ...rule, matched })),
   };
   const placed = layoutOf(reachInput);
   layout = placed;
@@ -1691,12 +1735,15 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   // Rules that style another element (space-y-*, divide-*, *:, [&_svg]:), compared there with its own: reach.ts.
   const reach = checkReach(reachInput, placed);
   differences.push(...reach.differences);
-  unproved.push(...reach.unproved);
+  // One row per rule at a site: what reach.ts says of a rule the site's own comparison said there is that row already.
+  const ruleAt = (row: { line: number; site?: string; rule?: string }) => JSON.stringify([row.line, row.site ?? null, row.rule]);
+  const ruled = new Set(unproved.flatMap((row) => (row.rule !== undefined ? [ruleAt(row)] : [])));
+  unproved.push(...reach.unproved.filter((row) => row.rule === undefined || !ruled.has(ruleAt(row))));
   // A site counted proved whose rules a finding there is about is taken back: each site counts once in the verdict.
   for (const id of reach.sites) if (provedSites.delete(id)) proved--;
 
   const elsewhere = [...sheets.values(), oldOwnSheet].flatMap((sheet) => sheet?.rules.elsewhere ?? []);
-  const rows = unproved.map((row) => ({ ...row, kind: row.kind ?? ("unread" as const) }));
+  const rows = unproved.map(({ rule: _rule, ...row }) => ({ ...row, kind: row.kind ?? ("unread" as const) }));
   const projectRows = projectUnproved(context);
   return {
     file,

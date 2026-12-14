@@ -814,6 +814,39 @@ test("a component's root that merges its own words with the caller's keeps or dr
   assert.ok(!joined.unproved.some((row) => /tests \.flex/.test(row.reason)), JSON.stringify(joined.unproved));
 });
 
+test("a Module rule's state that is a class it doesn't own is the element's class: said where the conversion adds or drops it", () => {
+  writeFileSync(file("Gaps.module.css"), ".card:global(.flex) {\n  gap: 1rem;\n}\n.card:global(.active) {\n  color: red;\n}\n");
+  const gapped = (before: string, after: string, rule: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `import { cn } from "./cn";\nimport s from "./Gaps.module.css";\nexport const a = <div className={cn(s.card, ${before})}>x</div>;\n`,
+      newSource: `import { cn } from "./cn";\nimport s from "./Gaps.module.css";\nimport styles from "./${name}.module.css";\nexport const a = <div className={cn(s.card, ${after})}>x</div>;\n`,
+      moduleCss: [`.c0 {\n  ${rule};\n}\n`],
+      oldModuleCss: "",
+    });
+  // The site's `flex` converts: `.card:global(.flex)` matches before and not after.
+  const flexed = gapped(`"flex"`, "styles.c0", "display: flex", "Gapping");
+  assert.ok(flexed.unproved.some((row) => row.line === 3 && row.reason.startsWith("`&.flex` tests .flex on the element")), JSON.stringify(flexed.unproved));
+  assert.equal(flexed.proved, 0);
+  // Control: an `active` the site keeps holds alike on both sides.
+  const kept = gapped(`"active", "p-4"`, `"active", styles.c0`, "padding: calc(var(--spacing) * 4)", "Gapping2");
+  assert.ok(!kept.unproved.some((row) => /tests \.(?:active|flex) on the element/.test(row.reason)), JSON.stringify(kept.unproved));
+});
+
+test("a rule said at a site for two reasons, by the site's own comparison and by what reaches it, is one row there", () => {
+  writeFileSync(file("Ancestor.module.css"), '.card {\n  .x &[class^="text-"] {\n    padding: 2rem;\n  }\n}\n');
+  const report = verify(context, {
+    file: file("Ancestry.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Ancestor.module.css";\nexport const a = <div className={cn(s.card, "text-sm")}>x</div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Ancestor.module.css";\nimport styles from "./Ancestry.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}>x</div>;\n`,
+    moduleCss: [".c0 {\n  font-size: var(--text-sm);\n  line-height: var(--tw-leading, var(--text-sm--line-height));\n}\n"],
+    oldModuleCss: "",
+  });
+  const rows = report.unproved.filter((row) => row.line === 3 && /tests the class attribute/.test(row.reason));
+  assert.equal(rows.length, 1, JSON.stringify(report.unproved));
+  assert.match(rows[0]!.reason, /^`\.x &\[class\^="text-"\]` tests the class attribute/);
+});
+
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {
   // A project folder named tailwindcss holds no reset.
   mkdirSync(file("tailwindcss"), { recursive: true });
