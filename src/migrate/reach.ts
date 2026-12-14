@@ -862,9 +862,10 @@ function onTheElementList(simple: string): string[] {
 
 /**
  * The classes a selector tests on an element other than the one it styles, `[class~="w"]` as `w` too, escapes read: in
- * each compound before its last; in its last, inside `:has()`, and before a combinator in what the element must match
- * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
- * is none of them. One that can't be read is all of its words.
+ * each compound before its last; in its last, inside `:has()`, in the `of S` of `:nth-child()` and `:nth-last-child()`
+ * (S picks the siblings it counts), and before a combinator in what the element must match (onTheElementList: `:is()`,
+ * `:not()`). A Module's own class (marked as its sheet's: moduleClass) is none of them. One that can't be read is all of
+ * its words.
  */
 export function aroundWords(selector: string): string[] {
   const out = new Set<string>();
@@ -876,6 +877,7 @@ export function aroundWords(selector: string): string[] {
     if (!simples) return all(text);
     for (const simple of simples) {
       if (/^:has\(/i.test(simple)) all(argumentOf(simple));
+      else if (/^:nth-(?:last-)?child\(/i.test(simple)) for (const item of onTheElementList(simple)) all(item);
       else for (const item of onTheElementList(simple)) complex(item);
     }
   };

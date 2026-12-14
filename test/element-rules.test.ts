@@ -898,11 +898,25 @@ test("a plain sheet's rule for a class is that class's own, not a state of the e
   assert.ok(!report.unproved.some((row) => /tests \.hidden on the element/.test(row.reason)), JSON.stringify(report.unproved));
 });
 
-test("`*|class` is the class attribute, and `:nth-child(… of S)` holds S on the element", () => {
+test("`*|class` is the class attribute, and `:nth-child(… of S)` holds S on the element and tests it on its siblings", () => {
   assert.deepEqual(classAttributeWords('.card[*|class~="flex"]'), ["flex"]);
   assert.deepEqual(classAttributeWords('[|class~="flex"] .x'), ["flex"]);
   assert.deepEqual(ownClasses("&:nth-child(odd of .flex)"), ["flex"]);
-  assert.deepEqual(aroundWords("&:nth-child(odd of .x .flex)"), ["x"]);
+  // S counts the siblings that match it too, so each of its classes is one another element may carry.
+  assert.deepEqual(aroundWords("&:nth-child(odd of .x .flex)").sort(), ["flex", "x"]);
+  assert.deepEqual(aroundWords("&:nth-last-child(2 of :not(.hidden))"), ["hidden"]);
+});
+
+test("`:nth-child(… of S)` counts the siblings S matches: said where the conversion changes a sibling's word", () => {
+  writeFileSync(file("Rows.module.css"), ".row {\n  margin: 0;\n}\n.row:nth-child(odd of :not(:global(.hidden))) {\n  background: red;\n}\n");
+  const report = verify(context, {
+    file: file("Rows1.tsx"),
+    oldSource: `import s from "./Rows.module.css";\nexport const a = (\n  <ul>\n    <li className="hidden">x</li>\n    <li className={s.row}>y</li>\n  </ul>\n);\n`,
+    newSource: `import s from "./Rows.module.css";\nimport styles from "./Rows1.module.css";\nexport const a = (\n  <ul>\n    <li className={styles.c0}>x</li>\n    <li className={s.row}>y</li>\n  </ul>\n);\n`,
+    moduleCss: [".c0 {\n  display: none;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(report.unproved.some((row) => row.line === 4 && /tests \.hidden, which the conversion changes here/.test(row.reason)), JSON.stringify(report.unproved));
 });
 
 test("a site's own `[class~=…] &` tests the ancestor, as `:global(.w) &` does: said where the conversion changes the word there", () => {
