@@ -19,7 +19,7 @@ import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, type Elemen
 import { closingBracket, closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
-import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
+import { builtCouldReach, combinations, leavesOf, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
 import {
   BASELINE_UNPLACED,
   baselinePlaces,
@@ -1981,6 +1981,44 @@ function straightRoot(input: ReachInput, component: Element): RootClasses | unde
 }
 
 /**
+ * The words a component's root may take or drop between the two sides of a site that gives it classes: its own words
+ * where a merging function puts them with the caller's (`cn("flex", className)`), which keeps or drops each by what the
+ * caller passes; none where its root only joins them, or takes the caller's through a spread; any where its root can't
+ * be read, merges in something this can't read (a prop, a variant function's result), or doesn't take the caller's.
+ */
+function rootWords(input: ReachInput, component: Element): Set<string> | "any" {
+  const { typescript: t, context } = input;
+  const { config } = context;
+  const found = definitionOf(t, config, input.oldFile, component.tag);
+  const roots = found && rootsOf(t, found.fn);
+  if (!found || !roots) return "any";
+  const read = readSites(t, found.file, { mergeFunctions: config.mergeFunctions ?? ["cn"], joinFunctions: config.joinFunctions ?? ["clsx", "classnames"] });
+  // A Module's class the root reads is a name the bundler writes, which no merge keeps or drops as a word.
+  const modules = new Set(
+    found.file.statements.flatMap((statement) =>
+      t.isImportDeclaration(statement) && t.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith(".module.css") && statement.importClause?.name
+        ? [statement.importClause.name.text]
+        : [],
+    ),
+  );
+  const readsModule = (text: string) => modules.has(/^([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*|\[\s*["'][^"']+["']\s*\])$/.exec(text)?.[1] ?? "");
+  const out = new Set<string>();
+  for (const root of roots) {
+    const opening = t.isJsxElement(root) ? root.openingElement : root;
+    if (!isIntrinsic(opening.tagName.getText(found.file))) return "any";
+    const sites = read.sites.filter((site) => t.isJsxAttribute(site.node) && site.node.parent.parent === opening && (site.attribute === "className" || site.attribute === "class"));
+    const spread = opening.attributes.properties.some((property) => t.isJsxSpreadAttribute(property));
+    if (!spread && !sites.some((site) => opaqueParts(site.tree).some(isCallerClassName))) return "any";
+    for (const site of sites) {
+      if (!site.merged) continue;
+      if (opaqueParts(site.tree).some((text) => !isCallerClassName(text) && !readsModule(text))) return "any";
+      for (const leaf of leavesOf(site.tree)) for (const token of leaf.tokens) out.add(token);
+    }
+  }
+  return out;
+}
+
+/**
  * Rules that reach other elements, each compared there with that element's own, old against new; what they
  * reach that the file can't show, reported. verify calls it once per file.
  */
@@ -2115,9 +2153,36 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     const maybe = [...new Set(sides.flatMap((side) => [...side.words, ...side.modules]))].filter((word) => !words.includes(word) && !modules.includes(word));
     return { words, open: element.spread || sides.some((side) => side.open), hashed: sides.some((side) => side.hashed), modules, maybe };
   };
-  /** Whether a site's conversion changes whether the element has any of these classes. */
+  /** What a component's root may take or drop between the sides (rootWords), read once per component. */
+  const rootWordsOf = new Map<Element, Set<string> | "any">();
+  /** Whether a merge keeps a word written before others, as a root's own before the caller's (`cn("flex", className)`). */
+  const kept = new Map<string, boolean>();
+  const keeps = (word: string, words: string[]) => {
+    const key = `${word}\u0000${words.join(" ")}`;
+    let found = kept.get(key);
+    if (found === undefined) kept.set(key, (found = oracle.merge([word, ...words].join(" ")).split(/\s+/).includes(word)));
+    return found;
+  };
+  /**
+   * Whether a site's conversion changes whether a word is on the element its classes land on through that element's
+   * root: a component's root that merges its own words with the caller's keeps or drops one by what the caller passes
+   * (`flex` beside a caller's `block` before, beside a Module's class after). A site's classes on a component by another
+   * attribute land somewhere it renders, which may merge any word.
+   */
+  const rootFlips = (view: SiteView, word: string): boolean => {
+    const holder = holders.get(view);
+    const on = holder ?? elsewhere.find((row) => row.view === view)?.on;
+    if (!on || on.closed) return false;
+    let root: Set<string> | "any" | undefined = holder ? rootWordsOf.get(on) : "any";
+    if (root === undefined) rootWordsOf.set(on, (root = rootWords(input, on)));
+    if (root !== "any" && !root.has(word)) return false;
+    return (view.combos ?? []).some((combo) => combo !== null && keeps(word, combo.old.words) !== keeps(word, combo.new.words));
+  };
+  /** Whether a site's conversion changes whether the element has any of these classes: its own, or its root's (rootFlips). */
   const flips = (view: SiteView, words: string[]) =>
-    !view.combos || view.combos.some((combo) => !combo || words.some((word) => [combo.old, combo.new].map((side) => side.words.includes(word) || side.modules.includes(word)).reduce((a, b) => a !== b)));
+    !view.combos ||
+    view.combos.some((combo) => !combo || words.some((word) => [combo.old, combo.new].map((side) => side.words.includes(word) || side.modules.includes(word)).reduce((a, b) => a !== b))) ||
+    words.some((word) => rootFlips(view, word));
 
   // A rule that tests the class attribute (testsClassAttribute), which a conversion always rewrites, is never compared,
   // nor is one that tests a class on an element around the one it styles (one that names no class, any class it names;

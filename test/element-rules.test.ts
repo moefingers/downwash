@@ -791,6 +791,29 @@ test("a rule that names a class and tests one on another element is said where t
   assert.ok(!square.unproved.some((row) => /tests \.rounded-lg/.test(row.reason)), JSON.stringify(square.unproved));
 });
 
+test("a component's root that merges its own words with the caller's keeps or drops one by what the caller passes: a rule testing it is said there", () => {
+  // `cn("flex", className)`: tailwind-merge drops the root's flex beside the caller's `block`, and keeps it beside a
+  // Module's class, so `:global(.flex) > p` styles the p after and not before, though the site's words show no flex.
+  const props = "({ className, children }: { className?: string; children?: unknown })";
+  writeFileSync(file("Stack.tsx"), `import { cn } from "./cn";\nexport const Stack = ${props} => <div className={cn("flex", className)}>{children}</div>;\n`);
+  writeFileSync(file("Joined.tsx"), `import clsx from "clsx";\nexport const Joined = ${props} => <div className={clsx("flex", className)}>{children}</div>;\n`);
+  writeFileSync(file("Stacks.module.css"), ":global(.flex) > p {\n  letter-spacing: 1px;\n}\n");
+  const stacked = (component: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `import { ${component} } from "./${component}";\nimport s from "./Stacks.module.css";\nexport const a = <${component} className="block"><p>x</p></${component}>;\n`,
+      newSource: `import { ${component} } from "./${component}";\nimport s from "./Stacks.module.css";\nimport styles from "./${name}.module.css";\nexport const a = <${component} className={styles.c0}><p>x</p></${component}>;\n`,
+      moduleCss: [".c0 {\n  display: block;\n}\n"],
+      oldModuleCss: "",
+    });
+  const merged = stacked("Stack", "Stacking");
+  assert.ok(merged.unproved.some((row) => row.line === 3 && row.reason.startsWith("`:global(.flex) > p` tests .flex, which the conversion changes here")), JSON.stringify(merged.unproved));
+  assert.equal(merged.proved, 0);
+  // Control: a root that only joins them has flex on both sides.
+  const joined = stacked("Joined", "Joining");
+  assert.ok(!joined.unproved.some((row) => /tests \.flex/.test(row.reason)), JSON.stringify(joined.unproved));
+});
+
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {
   // A project folder named tailwindcss holds no reset.
   mkdirSync(file("tailwindcss"), { recursive: true });
