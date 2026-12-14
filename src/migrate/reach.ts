@@ -2335,12 +2335,14 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         const words = rule.words?.filter((word) => flips(view, [word]));
         if (words && words.length === 0) continue;
         const parts = partsOf(rule.matched);
-        // `+` or `~` anywhere, inside `:is()` or `:not()` too (`p:is([class^="x"] ~ *)`); a `+` in `:nth-child(2n+1)` counts as well.
+        // `+` or `~` anywhere, inside `:is()` or `:not()` too (`p:is([class^="x"] ~ *)`); a `+` in `:nth-child(2n+1)` counts as well,
+        // and so does an `of S` in `:nth-child()` or `:nth-last-child()`, which counts the siblings matching S, in the caller's file
+        // where the element is a component's root.
         const outward =
           !parts ||
           /:has\(/i.test(rule.matched) ||
           parts.slice(1).some((part) => part.combinator === "+" || part.combinator === "~") ||
-          /:has\(|[+~](?!=)/i.test(rule.matched.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""'));
+          /:has\(|:nth-(?:last-)?child\([^)]*\sof\s|[+~](?!=)/i.test(rule.matched.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""'));
         const loose = rule.loose === true;
         const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
         const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();

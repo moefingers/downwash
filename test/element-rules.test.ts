@@ -917,6 +917,16 @@ test("`:nth-child(… of S)` counts the siblings S matches: said where the conve
     oldModuleCss: "",
   });
   assert.ok(report.unproved.some((row) => row.line === 4 && /tests \.hidden, which the conversion changes here/.test(row.reason)), JSON.stringify(report.unproved));
+  // A component's root: its siblings are in the caller's file, as with `~`.
+  writeFileSync(file("RowsG.css"), ".row:nth-child(odd of :not(.hidden)) {\n  background: red;\n}\n");
+  const root = verify(context, {
+    file: file("Rows2.tsx"),
+    oldSource: `import "./RowsG.css";\nexport const Item = () => <li className="hidden">x</li>;\n`,
+    newSource: `import "./RowsG.css";\nimport styles from "./Rows2.module.css";\nexport const Item = () => <li className={styles.c0}>x</li>;\n`,
+    moduleCss: [".c0 {\n  display: none;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(root.unproved.some((row) => /tests \.hidden, which the conversion changes here/.test(row.reason)), JSON.stringify(root.unproved));
 });
 
 test("a site's own `[class~=…] &` tests the ancestor, as `:global(.w) &` does: said where the conversion changes the word there", () => {
