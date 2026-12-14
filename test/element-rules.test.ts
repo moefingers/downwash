@@ -741,6 +741,24 @@ test("an attribute selector is read to its own closing bracket, quotes and escap
   assert.ok(commas.differences.some((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700" && row.condition === "(always)"), JSON.stringify(commas));
 });
 
+test("a site's own `[class~=…]` written under an ancestor (`.x &[class~=…]`) is its own state: said where the conversion changes the word", () => {
+  writeFileSync(file("Nested.module.css"), '.card {\n  .x &[class~="w-(--side)"] {\n    padding: 2rem;\n  }\n}\n');
+  const nested = (classes: string, rule: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `import { cn } from "./cn";\nimport s from "./Nested.module.css";\nexport const a = <div className={cn(s.card, "${classes}")}>x</div>;\n`,
+      newSource: `import { cn } from "./cn";\nimport s from "./Nested.module.css";\nimport styles from "./${name}.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}>x</div>;\n`,
+      moduleCss: [`.c0 {\n  ${rule};\n}\n`],
+      oldModuleCss: "",
+    });
+  const sided = nested("w-(--side)", "width: var(--side)", "Nesting");
+  assert.ok(sided.unproved.some((row) => row.line === 3 && /^`\.x &\[class~="w-\(--side\)"\]` tests the class attribute/.test(row.reason)), JSON.stringify(sided.unproved));
+  assert.equal(sided.proved, 0);
+  // Control: where the conversion leaves the word alone, the state holds alike on both sides, and is compared.
+  const padded = nested("p-4", "padding: calc(var(--spacing) * 4)", "Nesting2");
+  assert.ok(!padded.unproved.some((row) => /w-\(--side\)/.test(row.reason)), JSON.stringify(padded.unproved));
+});
+
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {
   // A project folder named tailwindcss holds no reset.
   mkdirSync(file("tailwindcss"), { recursive: true });

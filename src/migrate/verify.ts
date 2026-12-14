@@ -1488,11 +1488,14 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
         else if (onIt) reasons.add(`${selector} styles the element with .${name}, and can't be pinned to one element to compare`);
         else if (reachesOthers) reasons.add(`${selector} names .${name} on a box beside or around the one it styles, and this site's rules reach other boxes too`);
       }
+      // The site's rules as the comparison reads them: one written `<ancestor> &` (`.x &[class~="w"]`) is the element's own,
+      // in a state (asElementConditions), and is checked as its own; said as written.
+      const written = [...sides[0]!, ...sides[1]!];
+      const asOwn = asElementConditions(written).map((entry, index) => ({ entry, selector: selectorOf(written[index]!) }));
+      const onElement = asOwn.filter(({ entry }) => entry.subject === "" || entry.subject.startsWith("::"));
       // A rule of the site's own that tests the class attribute (`[&[class*=x]]:p-2`), which the conversion rewrites, isn't
       // compared (testsClassAttribute): said. One that reaches another element is said by reach.ts.
-      for (const entry of [...sides[0]!, ...sides[1]!]) {
-        if ((entry.subject === "" || entry.subject.startsWith("::")) && testsClassAttribute(entry.states.join(" "))) reasons.add(classAttributeReason(selectorOf(entry)));
-      }
+      for (const { entry, selector } of onElement) if (testsClassAttribute(entry.states.join(" "))) reasons.add(classAttributeReason(selector));
       compared = true;
       // The classes on each side, for a rule that names no class but names one of them as an alternative (`a:not(.btn)`):
       // more join them where what's passed in, built at run time, or a spread may pass does, and a Module's name where it
@@ -1512,19 +1515,18 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
           modules: moduleClassesOf("new", after),
         },
       };
-      // A `[class~="w"]` of the site's own that is one of its element's states (an attribute selector of its own) is the
-      // class `.w`: compared where it holds alike on both sides, and said where the conversion changes `w` here, what
-      // either side passes in is open, or the element is a component's, whose root may merge its own classes in. One
-      // inside another state (`:has(> [class~="w"])`, `:not([class~="w"])`) is said.
+      // A `[class~="w"]` of the site's own that is one of its element's states (an attribute selector of its own, under an
+      // ancestor too: `.x &[class~="w"]`) is the class `.w`: compared where it holds alike on both sides, and said where
+      // the conversion changes `w` here, what either side passes in is open, or the element is a component's, whose root
+      // may merge its own classes in. One inside another state (`:has(> [class~="w"])`, `:not([class~="w"])`) is said.
       const component = place?.element.intrinsic !== true;
-      for (const entry of [...sides[0]!, ...sides[1]!]) {
-        if (entry.subject !== "" && !entry.subject.startsWith("::")) continue;
-        const differs = (word: string) => component || classes.old.open || classes.new.open || classes.old.words.includes(word) !== classes.new.words.includes(word);
+      const differs = (word: string) => component || classes.old.open || classes.new.open || classes.old.words.includes(word) !== classes.new.words.includes(word);
+      for (const { entry, selector } of onElement) {
         const said = entry.states.some((state) => {
           const words = classAttributeWords(state);
           return words.length > 0 && (!state.trimStart().startsWith("[") || words.some(differs));
         });
-        if (said) reasons.add(classAttributeReason(selectorOf(entry)));
+        if (said) reasons.add(classAttributeReason(selector));
       }
       const { result, reasons: unranked } = compareOnElement(sides[0]!, sides[1]!, { line, classes: text }, land, classes);
       for (const reason of unranked) reasons.add(reason);
