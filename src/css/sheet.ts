@@ -376,6 +376,11 @@ export function moduleClass(file: string | undefined, name: string): string {
   return `${name}@m${file === undefined ? "?" : sheetId(file)}`;
 }
 
+/** A selector of the Module at `file` as the proof matches it (markedLocal): its own classes marked as that sheet's (moduleClass), what's global read through. */
+export function matchedIn(file: string | undefined, selector: string): string {
+  return markedLocal(selector, file === undefined ? "?" : sheetId(file));
+}
+
 /**
  * On a class's entry in a Module, from a sheet the Module `@import`s: a bundler that inlines that sheet gives its rules
  * to the Module's class, one that scopes the sheet on its own gives the Module's class none of them.

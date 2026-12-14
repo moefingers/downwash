@@ -759,6 +759,38 @@ test("a site's own `[class~=…]` written under an ancestor (`.x &[class~=…]`)
   assert.ok(!padded.unproved.some((row) => /w-\(--side\)/.test(row.reason)), JSON.stringify(padded.unproved));
 });
 
+test("a rule that names a class and tests one on another element is said where the conversion changes that one", () => {
+  // An unchanged .title under a div whose `flex` converts: neither rule matches it after.
+  const proof = (head: string, before: string, after: string, rule: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `${head}export const a = ${before};\n`,
+      newSource: `${head}import styles from "./${name}.module.css";\nexport const a = ${after};\n`,
+      moduleCss: [`.c0 {\n  ${rule};\n}\n`],
+      oldModuleCss: "",
+    });
+  // An unchanged .title under a div whose `flex` converts: neither rule matches it after.
+  writeFileSync(file("Titles.module.css"), '.title {\n  margin: 0;\n}\n[class~="flex"] .title {\n  gap: 1rem;\n}\n:global(.flex) .title {\n  row-gap: 1rem;\n}\n');
+  const titled = (classes: string, rule: string, name: string) =>
+    proof(`import s from "./Titles.module.css";\n`, `<div className="${classes}"><h2 className={s.title}>x</h2></div>`, `<div className={styles.c0}><h2 className={s.title}>x</h2></div>`, rule, name);
+  const flexed = titled("flex", "display: flex", "Wrapping");
+  for (const selector of ['[class~="flex"] .title', ":global(.flex) .title"]) {
+    assert.ok(flexed.unproved.some((row) => row.line === 2 && row.reason.startsWith(`\`${selector}\` tests .flex, which the conversion changes here`)), `${selector}: ${JSON.stringify(flexed.unproved)}`);
+  }
+  // Control: where the div's conversion leaves `flex` alone, neither is said.
+  const spaced = titled("mt-2", "margin-top: calc(var(--spacing) * 2)", "Wrapping2");
+  assert.ok(!spaced.unproved.some((row) => /\.title` tests \.flex/.test(row.reason)), JSON.stringify(spaced.unproved));
+  // A class rule's own `:has()` naming a class, said at the child whose conversion changes it.
+  writeFileSync(file("Cards.module.css"), ".card {\n  margin: 0;\n}\n.card:has(> :global(.rounded-lg)) {\n  padding: 2rem;\n}\n");
+  const carded = (classes: string, rule: string, name: string) =>
+    proof(`import s from "./Cards.module.css";\n`, `<div className={s.card}><p className="${classes}">x</p></div>`, `<div className={s.card}><p className={styles.c0}>x</p></div>`, rule, name);
+  const rounded = carded("rounded-lg", "border-radius: var(--radius-lg)", "Rimming");
+  assert.ok(rounded.unproved.some((row) => row.line === 2 && row.reason.startsWith("`.card:has(> :global(.rounded-lg))` tests .rounded-lg, which the conversion changes here")), JSON.stringify(rounded.unproved));
+  // Control: a child whose conversion leaves `rounded-lg` alone.
+  const square = carded("mt-2", "margin-top: calc(var(--spacing) * 2)", "Rimming2");
+  assert.ok(!square.unproved.some((row) => /tests \.rounded-lg/.test(row.reason)), JSON.stringify(square.unproved));
+});
+
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {
   // A project folder named tailwindcss holds no reset.
   mkdirSync(file("tailwindcss"), { recursive: true });

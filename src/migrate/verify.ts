@@ -11,6 +11,7 @@ import {
   isImported,
   kindOf,
   localMentions,
+  matchedIn,
   moduleClass,
   readModule,
   readStylesheet,
@@ -20,7 +21,7 @@ import {
   type TokenTables,
   type UnreadImport,
 } from "../css/sheet.ts";
-import { escapeClass, specificity } from "../css/selector.ts";
+import { escapeClass, specificity, writeSelector } from "../css/selector.ts";
 import { comparable, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
 import { longhandChanges } from "../css/longhands.ts";
 import { baseline, baselineReading, combine, COMBINED_CONDITIONS, onBaseline, ownProperties, resolveCompositions, settle } from "./compose.ts";
@@ -28,6 +29,7 @@ import { entriesFor, type Oracle } from "./oracle.ts";
 import { combinations, readPath, readPathOf, readSites, splitBuilt, unwrap, type ClassTree, type ReadPath, type Site } from "./sites.ts";
 import { classKind, cssImports, DEFAULT_DARK_STATE, matchesProp, moduleAt, projectClasses, rootOptions, sheetPath, siteKey, type MigrateConfig } from "./config.ts";
 import {
+  aroundWords,
   asElementConditions,
   classAttributeReason,
   checkReach,
@@ -1590,16 +1592,31 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   // The rules that name a class and test the class attribute, in every sheet either side loads: a Module's own classes
   // marked as its sheet's where its rule's class is the one an element reads, the rest loose (reach.ts says them).
   const classAttributeRules = new Map<string, boolean>();
+  // The rules that name a class and test one on an element other than the one they style (aroundWords: `[class~="flex"]
+  // .title`, `.card:has(> :global(.rounded-lg))`), whose match the conversion changes where it changes that class, by
+  // how the proof matches each: a Module's own classes marked as its sheet's (matchedIn). reach.ts says them.
+  const aroundRules = new Map<string, { selector: string; words: string[] }>();
   const testedIn = (rules: ModuleRules | undefined, path?: string) => {
     if (!rules) return;
+    const around = (selector: string) => {
+      const matched = path ? matchedIn(path, selector) : globalsUnwrapped(selector);
+      if (aroundRules.has(matched)) return;
+      const words = aroundWords(matched);
+      if (words.length > 0) aroundRules.set(matched, { selector, words });
+    };
     for (const [name, entries] of rules.byClass) {
       const own = path ? moduleClass(path, name) : name;
       for (const entry of entries) {
         const selector = selectorOf(entry).replaceAll("&", `.${escapeClass(own)}`);
         if (testsClassAttribute(selector)) classAttributeRules.set(selector, false);
+        else around(writeSelector(entry.states, entry.subject).replaceAll("&", `.${escapeClass(name)}`));
       }
     }
-    for (const rule of rules.otherRules) if (testsClassAttribute(rule.selector) && !classAttributeRules.has(rule.selector)) classAttributeRules.set(rule.selector, Boolean(path));
+    for (const rule of rules.otherRules) {
+      if (testsClassAttribute(rule.selector)) {
+        if (!classAttributeRules.has(rule.selector)) classAttributeRules.set(rule.selector, Boolean(path));
+      } else if (!rule.unread) around(rule.selector);
+    }
   };
   testedIn(global);
   for (const side of ["old", "new"] as const) {
@@ -1626,7 +1643,10 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     isStyleRead,
     moduleClasses: moduleClassesOf,
     elementRules: { pairs, unread: unreadRules },
-    classAttributeRules: [...classAttributeRules].map(([selector, loose]) => ({ selector, ...(loose ? { loose } : {}) })),
+    classAttributeRules: [
+      ...[...classAttributeRules].map(([selector, loose]) => ({ selector, ...(loose ? { loose } : {}) })),
+      ...[...aroundRules].map(([matched, { selector, words }]) => ({ selector, matched, words })),
+    ],
   };
   const placed = layoutOf(reachInput);
   layout = placed;

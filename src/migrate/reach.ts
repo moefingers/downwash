@@ -372,10 +372,12 @@ export interface ReachInput {
   /** The rules that name no class the sides' documents load, paired (pairRules), and those with an at-rule this reader doesn't read. */
   elementRules: { pairs: RulePair[]; unread: PlacedRule[] };
   /**
-   * The rules that name a class and test the class attribute (testsClassAttribute), in any sheet the sides load, each as
-   * one selector: `loose` where its classes can't be matched to the ones an element reads (a Module's, unmarked).
+   * The rules that name a class and test the class attribute (testsClassAttribute), or test a class on an element other
+   * than the one they style (`words`: aroundWords), in any sheet the sides load, each as one selector, as written:
+   * `matched`, where it differs, as the proof matches it (a Module's own classes marked as its sheet's); `loose` where its
+   * classes can't be matched to the ones an element reads (a Module's, unmarked).
    */
-  classAttributeRules?: { selector: string; loose?: boolean }[];
+  classAttributeRules?: { selector: string; matched?: string; words?: string[]; loose?: boolean }[];
 }
 
 export interface ReachReport {
@@ -796,6 +798,36 @@ export function classAttributeWords(selector: string): string[] {
   for (const match of selector.matchAll(CLASS_WORD_TEST)) {
     if (decoded(match[1]!).toLowerCase() === "class") out.add(decoded(match[2] ?? match[3] ?? match[4]!));
   }
+  return [...out];
+}
+
+/**
+ * The classes a selector tests on an element other than the one it styles, `[class~="w"]` as `w` too, escapes read: in
+ * each compound before its last; in its last, inside `:has()`, and before a combinator inside `:is()`, `:where()`,
+ * `:matches()` or `:not()`. A Module's own class (marked as its sheet's: moduleClass) is none of them. One that can't be
+ * read is all of its words.
+ */
+export function aroundWords(selector: string): string[] {
+  const out = new Set<string>();
+  const all = (text: string) => {
+    for (const word of classWords(text)) if (!MODULE_CLASS.test(word)) out.add(word);
+  };
+  const compound = (text: string) => {
+    const simples = splitCompound(text);
+    if (!simples) return all(text);
+    for (const simple of simples) {
+      const name = /^:([\w-]+)\(/.exec(simple)?.[1]?.toLowerCase();
+      if (name === "has") all(argumentOf(simple));
+      else if (name === "is" || name === "where" || name === "matches" || name === "not") for (const item of splitList(argumentOf(simple))) complex(item);
+    }
+  };
+  const complex = (text: string) => {
+    const parts = splitComplex(text);
+    if (!parts) return all(text);
+    for (const part of parts.slice(0, -1)) all(part.compound);
+    compound(parts.at(-1)!.compound);
+  };
+  complex(globalsUnwrapped(selector));
   return [...out];
 }
 
@@ -2088,11 +2120,12 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     !view.combos || view.combos.some((combo) => !combo || words.some((word) => [combo.old, combo.new].map((side) => side.words.includes(word) || side.modules.includes(word)).reduce((a, b) => a !== b)));
 
   // A rule that tests the class attribute (testsClassAttribute), which a conversion always rewrites, is never compared,
-  // nor is one that names no class and tests a class on an element around the one it styles, where the conversion
-  // changes that class. Each is said at every converted site where it may land, every test of the class attribute taken
-  // to hold or not: on the site's element, on an element around it the file shows, or, where what's around opens onto
-  // what the file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, `+` or
-  // `~`), on any element.
+  // nor is one that tests a class on an element around the one it styles (one that names no class, any class it names;
+  // one that names one, aroundWords: `[class~="flex"] .title`, `.card:has(> .rounded-lg)`), where the conversion changes
+  // that class. Each is said at every converted site where it may land, every test of the class attribute taken to hold
+  // or not: on the site's element, on an element around it the file shows, or, where what's around opens onto what the
+  // file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, `+` or `~`), on
+  // any element.
   const attributeRules: { selector: string; matched: string; words?: string[]; loose?: boolean }[] = [
     ...input.elementRules.pairs.flatMap((pair) => {
       const matched = matchedOf((pair.old ?? pair.new)!);
@@ -2100,7 +2133,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const words = classWords(matched);
       return words.length > 0 ? [{ selector: pair.selector, matched, words }] : [];
     }),
-    ...(input.classAttributeRules ?? []).map((rule) => ({ selector: rule.selector, matched: rule.selector, loose: rule.loose })),
+    ...(input.classAttributeRules ?? []).map((rule) => ({ selector: rule.selector, matched: rule.matched ?? rule.selector, ...(rule.words ? { words: rule.words } : {}), loose: rule.loose })),
   ];
   if (attributeRules.length > 0) {
     for (const view of views) {
