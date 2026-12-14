@@ -16,7 +16,10 @@ export function closingParen(text: string, open: number): number {
   return -1;
 }
 
-/** Split on a separator outside any parentheses or quotes. A space separator takes any run of whitespace. */
+/**
+ * Split on a separator outside any parentheses or quotes, an escaped character (`.a\,b`, `.x\(`) never one of them. A
+ * space separator takes any run of whitespace.
+ */
 export function splitTopLevel(text: string, separator: "," | " " | "/"): string[] {
   const out: string[] = [];
   let depth = 0;
@@ -28,6 +31,10 @@ export function splitTopLevel(text: string, separator: "," | " " | "/"): string[
       current += ch;
       if (ch === "\\") current += text[++i] ?? "";
       else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch + (text[++i] ?? "");
       continue;
     }
     if (ch === '"' || ch === "'") quote = ch;

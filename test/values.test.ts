@@ -10,6 +10,14 @@ test("splits at the top level only", () => {
   assert.deepEqual(splitTopLevel("0 calc(1px + 2px) 3px", " "), ["0", "calc(1px + 2px)", "3px"]);
 });
 
+test("an escaped comma or parenthesis is part of a name: never a separator, never a nesting", () => {
+  assert.deepEqual(splitTopLevel(".x\\,#y", ","), [".x\\,#y"]);
+  assert.deepEqual(splitTopLevel(".x\\(, #y", ","), [".x\\(", "#y"]);
+  // A class named `x,` beside an id weighs as both; one named `x(` hides no selector after it.
+  assert.equal(specificity(".x\\,#y"), specificity(".x#y"));
+  assert.equal(specificity(".x\\(, #y"), specificity("#y"));
+});
+
 test("mapVars substitutes, reads replacements again, and keeps what it's told to", () => {
   const table: Record<string, string> = { "--a": "var(--b)", "--b": "1px" };
   const lookup = (name: string, fallback: string | undefined) => table[name] ?? fallback ?? null;
