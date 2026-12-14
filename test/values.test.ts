@@ -10,6 +10,14 @@ test("splits at the top level only", () => {
   assert.deepEqual(splitTopLevel("0 calc(1px + 2px) 3px", " "), ["0", "calc(1px + 2px)", "3px"]);
 });
 
+test("an escaped comma or parenthesis is part of a name: never a separator, never a nesting", () => {
+  assert.deepEqual(splitTopLevel(".x\\,#y", ","), [".x\\,#y"]);
+  assert.deepEqual(splitTopLevel(".x\\(, #y", ","), [".x\\(", "#y"]);
+  // A class named `x,` beside an id weighs as both; one named `x(` hides no selector after it.
+  assert.equal(specificity(".x\\,#y"), specificity(".x#y"));
+  assert.equal(specificity(".x\\(, #y"), specificity("#y"));
+});
+
 test("mapVars substitutes, reads replacements again, and keeps what it's told to", () => {
   const table: Record<string, string> = { "--a": "var(--b)", "--b": "1px" };
   const lookup = (name: string, fallback: string | undefined) => table[name] ?? fallback ?? null;
@@ -17,6 +25,8 @@ test("mapVars substitutes, reads replacements again, and keeps what it's told to
   assert.equal(mapVars("var(--none, 3px)", lookup), "3px");
   assert.equal(mapVars("var(--none)", lookup), "var(--none)");
   assert.equal(mapVars("var(--none, ) x", lookup).trim(), "x");
+  // An escaped comma is part of the name: the fallback starts at the first comma after it.
+  assert.equal(mapVars("var(--a\\,b, red)", (_name, fallback) => fallback ?? null), "red");
 });
 
 test("calc reduces as far as its terms allow", () => {
@@ -95,6 +105,10 @@ test("selectors split into the element's states and the box they land on", () =>
   assert.deepEqual(readSelector("& svg"), { states: [], subject: " svg" });
   assert.deepEqual(readSelector(":is(& > *)"), { states: [], subject: " > *" });
   assert.deepEqual(readSelector(":where(& > :not(:last-child))"), { states: [], subject: ":where(& > :not(:last-child))" });
+  // An attribute selector ends at its own closing bracket, not at one inside its quoted value.
+  assert.deepEqual(readSelector('&[class~="w-[10px]"]'), { states: ['[class~="w-[10px]"]'], subject: "" });
+  assert.deepEqual(readSelector("&[data-x=a\\]b]:hover"), { states: ["[data-x=a\\]b]", ":hover"], subject: "" });
+  assert.equal(specificity('[title="]"] #x'), specificity("[title] #x"));
 });
 
 test("specificity counts as the browser does", () => {

@@ -1,7 +1,7 @@
 // A selector read against the class it styles: `&` for that class, what state it's in, and which
 // box the declarations land on.
 
-import { closingParen, splitTopLevel } from "./values.ts";
+import { closingBracket, closingParen, splitTopLevel } from "./values.ts";
 
 /** Where a rule applies and to what. */
 export interface Target {
@@ -15,7 +15,7 @@ export interface Target {
 
 const COMBINATOR = /^\s*[>+~]\s*|^\s+/;
 
-/** One simple selector from the start of `text`: a class, an attribute, a pseudo, a tag or `*`. */
+/** One simple selector from the start of `text`: a class, an attribute (to its closing bracket, quotes read), a pseudo, a tag or `*`. */
 function readSimple(text: string): string | null {
   const first = text[0];
   if (first === ":") {
@@ -29,7 +29,7 @@ function readSimple(text: string): string | null {
     return pseudo[0];
   }
   if (first === "[") {
-    const close = text.indexOf("]");
+    const close = closingBracket(text, 0);
     return close < 0 ? null : text.slice(0, close + 1);
   }
   if (first === "." || first === "#") {

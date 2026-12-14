@@ -1,0 +1,35 @@
+# The comment guard for this repository (https://github.com/moefingers/claude-code-self-tools/tree/main/tools/comment-guard).
+# Copied from tools/comment-guard/caller.yml as .github/workflows/comment-guard.yml.
+#
+# It calls the guard at one commit of claude-code-self-tools: the line below names that commit's full 40-character
+# SHA, never a branch or a tag, so nothing changes here until this line does. The job gets these four permissions
+# and no secret (the README beside the template says why each is there).
+#
+# Run by hand (workflow_dispatch), it is a dry run: the guard judges the text given, writes what it finds to the
+# job summary, and acts on nothing. Only people with write access to this repository can start it.
+name: Comment guard
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  discussion:
+    types: [created, edited]
+  discussion_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      text:
+        description: Text to judge, as a comment would hold it. A dry run; it acts on nothing.
+        required: true
+        type: string
+
+jobs:
+  guard:
+    permissions:
+      issues: write
+      discussions: write
+      pull-requests: write
+      contents: read
+    uses: moefingers/claude-code-self-tools/.github/workflows/comment-guard.yml@e5ab921f620fdd96c74e47a0f7b33100f625f01a
