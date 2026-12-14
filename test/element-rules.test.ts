@@ -8,9 +8,9 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import ts from "typescript";
 import { specificity } from "../src/css/selector.ts";
-import { emptyTables, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
+import { emptyTables, localClasses, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
-import { testsClassAttribute } from "../src/migrate/reach.ts";
+import { classAttributeWords, selectorOf, testsClassAttribute } from "../src/migrate/reach.ts";
 import { translate } from "../src/migrate/translate.ts";
 import { projectUnproved, verify, type VerifyReport } from "../src/migrate/verify.ts";
 import { settleProject, type AcceptRequest, type MigrateConfig } from "../src/migrate/config.ts";
@@ -705,6 +705,40 @@ test("a rule on the class attribute that may land on a component's root counts t
   assert.deepEqual(reaches(`import { Go } from "./links";\nexport const a = <nav className="[&>a]:font-bold"><Go /></nav>;\n`, "Bolded.tsx"), []);
   // It sets what underline sets: it may outrank it there.
   assert.ok(reaches(`import { Go } from "./links";\nexport const a = <nav className="[&>a]:underline"><Go /></nav>;\n`, "Lined.tsx").length > 0);
+});
+
+test("an attribute selector is read to its own closing bracket, quotes and escapes respected", () => {
+  // `[class~="w-[10px]"]` is one state of .card, the class `.w-[10px]`: said where the conversion changes that word.
+  writeFileSync(file("Bracketed.module.css"), '.card[class~="w-[10px]"] {\n  padding: 2rem;\n}\n');
+  const bracketed = verify(context, {
+    file: file("Bracketing.tsx"),
+    oldSource: `import { cn } from "./cn";\nimport s from "./Bracketed.module.css";\nexport const a = <div className={cn(s.card, "w-[10px]")}>x</div>;\n`,
+    newSource: `import { cn } from "./cn";\nimport s from "./Bracketed.module.css";\nimport styles from "./Bracketing.module.css";\nexport const a = <div className={cn(s.card, styles.c0)}>x</div>;\n`,
+    moduleCss: [".c0 {\n  width: 10px;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(bracketed.unproved.some((row) => row.line === 3 && /^`&\[class~="w-\[10px\]"\]` tests the class attribute/.test(row.reason)), JSON.stringify(bracketed.unproved));
+  assert.equal(bracketed.proved, 0);
+  // A word with an escaped bracket, written bare, is read whole, and so is what a sheet names that way.
+  assert.deepEqual(classAttributeWords(".card[class~=w-\\[10px\\]]"), ["w-[10px]"]);
+  assert.ok(readModule("[class~=w-\\[10px\\]] p {\n  margin: 0;\n}\n").mentioned!.has("w-\\[10px\\]"));
+  // A quoted `]` doesn't end the brackets: what follows it in the value is no class to mark as the Module's.
+  const [quoted] = readModule('[data-x="a].b"] p {\n  margin: 0;\n}\n', { file: file("Quoted.module.css"), root }).elementRules!;
+  assert.equal(quoted!.matched, undefined);
+  // Nor does an escaped one, in a bare value.
+  assert.deepEqual(localClasses("[data-x=a\\].b] .c"), ["c"]);
+  // An escaped parenthesis in a global class's name is part of it.
+  assert.equal(selectorOf({ states: [":global(.w-\\(--side\\))"], subject: "" }), "&.w-\\(--side\\)");
+  // An escaped comma in a class name splits no list: `:not(.a\,b)` holds for a p without that class, always.
+  writeFileSync(file("Commas.css"), ":where(p):not(.a\\,b) {\n  font-weight: 900;\n}\n");
+  const commas = verify(context, {
+    file: file("Comma.tsx"),
+    oldSource: `import "./Commas.css";\nexport const a = <p className="font-bold">x</p>;\n`,
+    newSource: `import "./Commas.css";\nimport styles from "./Comma.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`,
+    moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(commas.differences.some((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700" && row.condition === "(always)"), JSON.stringify(commas));
 });
 
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {

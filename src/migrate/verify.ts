@@ -36,6 +36,7 @@ import {
   layoutOf,
   matchedOf,
   pairRules,
+  plainClasses,
   rankOn,
   selectorOf,
   testsClassAttribute,
@@ -284,7 +285,7 @@ function oldValues(entries: Entry[], when: Condition, context: VerifyContext, th
 function strayLocals(rules: ModuleRules, before: Set<string>): string[] {
   const found: string[] = [];
   const check = (selector: string, label: string) => {
-    const bare = withoutGlobals(selector.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "")).replace(/\[[^\]]*\]/g, "");
+    const bare = withoutGlobals(selector.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "")).replace(/\[(?:\\.|[^\]\\])*\]/g, "");
     for (const match of bare.matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) {
       if (!rules.classes.has(match[1]!) && !before.has(match[1]!)) found.push(`${label}: .${match[1]} is local and the Module defines no .${match[1]}, so it matches nothing`);
     }
@@ -300,10 +301,9 @@ function strayLocals(rules: ModuleRules, before: Set<string>): string[] {
   return found;
 }
 
-/** A Module's `:global(.x)` is the plain `.x` the old selector named. */
+/** A Module's `:global(.x)` is the plain `.x` the old selector named (plainClasses). */
 function plainGlobals(entries: Entry[]): Entry[] {
-  const plain = (text: string) => text.replace(/:global\((\.[^()]+)\)/g, "$1");
-  return entries.map((entry) => ({ ...entry, subject: plain(entry.subject), states: entry.states.map(plain) }));
+  return entries.map((entry) => ({ ...entry, subject: plainClasses(entry.subject), states: entry.states.map(plainClasses) }));
 }
 
 const TIME = /^-?[\d.]+m?s$/;

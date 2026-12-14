@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import postcss, { type AtRule, type ChildNode, type Root, type Rule } from "postcss";
 import valueParser from "postcss-value-parser";
 import { readSelector, writeSelector } from "./selector.ts";
-import { closingParen, splitTopLevel } from "./values.ts";
+import { closingBracket, closingParen, splitTopLevel } from "./values.ts";
 import type { Decl, Entry } from "./cascade.ts";
 
 /** An `@import` a reader didn't follow, and why: the sheet it's in, and the path as written. */
@@ -332,6 +332,10 @@ const RESET_FILE = /[\\/]node_modules[\\/]tailwindcss[\\/](?:index|preflight)\.c
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
 const CLASS = /\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g;
 const QUOTED = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
+/** An attribute selector's brackets, once its quoted values are out: an escaped `]` in a bare value (`a\]b`) stays in. */
+const BRACKETED = /\[(?:\\.|[^\]\\])*\]/g;
+/** A `[class~="…"]`, its word quoted or bare, escapes kept (`w-\[10px\]`). */
+const CLASS_WORD = /\[\s*class\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*(?:[is]\s*)?\]/g;
 
 /** At-rules whose rules hold for the element whenever their condition does: read as that condition. */
 const CONDITIONS = new Set(["media", "supports", "container", "starting-style"]);
@@ -410,7 +414,7 @@ function markedLocal(selector: string, id: string, global = false): string {
       continue;
     }
     if (rest.startsWith("[")) {
-      const close = selector.indexOf("]", i);
+      const close = closingBracket(selector, i);
       const stop = close < 0 ? selector.length : close + 1;
       out += selector.slice(i, stop);
       i = stop;
@@ -516,7 +520,7 @@ export function globalsUnwrapped(selector: string): string {
 
 /** The classes a selector names outside `:global(…)`, leaving quoted values and attribute brackets aside. */
 export function localClasses(selector: string): string[] {
-  const bare = withoutGlobals(selector.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "")).replace(/\[[^\]]*\]/g, "");
+  const bare = withoutGlobals(selector.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "")).replace(BRACKETED, "");
   return [...bare.matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)].map((match) => match[1]!);
 }
 
@@ -874,9 +878,9 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
 
   /** What a selector names: its classes, wherever they sit, a word `[class~="…"]` selects, and the attributes it selects on. */
   const mention = (text: string) => {
-    for (const match of text.matchAll(/\[\s*class\s*~=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))\s*(?:[is]\s*)?\]/g)) mentioned.add((match[1] ?? match[2] ?? match[3])!);
+    for (const match of text.matchAll(CLASS_WORD)) mentioned.add((match[1] ?? match[2] ?? match[3])!);
     const bare = text.replace(QUOTED, "");
-    for (const match of bare.replace(/\[[^\]]*\]/g, "").matchAll(CLASS)) mentioned.add(match[1]!);
+    for (const match of bare.replace(BRACKETED, "").matchAll(CLASS)) mentioned.add(match[1]!);
     for (const match of bare.matchAll(/\[\s*(?:[\w-]*\|)?(-?[_a-zA-Z][\w-]*)/g)) {
       const list = attributes.get(match[1]!) ?? [];
       if (!list.includes(text)) list.push(text);

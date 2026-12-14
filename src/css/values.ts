@@ -16,6 +16,20 @@ export function closingParen(text: string, open: number): number {
   return -1;
 }
 
+/** Index of the `]` that closes the bracket at `open` (an attribute selector's), quotes and escapes (`"w-[10px]"`, `\]`) respected. */
+export function closingBracket(text: string, open: number): number {
+  let quote = "";
+  for (let i = open + 1; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") i++;
+    else if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "]") return i;
+  }
+  return -1;
+}
+
 /**
  * Split on a separator outside any parentheses or quotes, an escaped character (`.a\,b`, `.x\(`) never one of them. A
  * space separator takes any run of whitespace.
@@ -85,11 +99,13 @@ export function mapVars(
   return out;
 }
 
+/** The first comma outside parentheses, an escaped one (`--a\,b`) part of the name before it. */
 function topLevelComma(text: string): number {
   let depth = 0;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
-    if (ch === "(") depth++;
+    if (ch === "\\") i++;
+    else if (ch === "(") depth++;
     else if (ch === ")") depth--;
     else if (ch === "," && depth === 0) return i;
   }

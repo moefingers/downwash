@@ -16,7 +16,7 @@ import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type
 import { canonical, expand, longhandsOf } from "../css/longhands.ts";
 import { specificity, writeSelector } from "../css/selector.ts";
 import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, type ElementRule, type ModuleRules } from "../css/sheet.ts";
-import { closingParen, comparable, mapVars, tidy } from "../css/values.ts";
+import { closingBracket, closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import { builtCouldReach, combinations, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
@@ -101,19 +101,8 @@ function splitCompound(compound: string): string[] | null {
     const first = rest[0]!;
     if (first === "&" || first === "*") simple = first;
     else if (first === "[") {
-      let quote = "";
-      for (let i = 1; i < rest.length; i++) {
-        const ch = rest[i]!;
-        if (quote) {
-          if (ch === "\\") i++;
-          else if (ch === quote) quote = "";
-        } else if (ch === "\\") i++;
-        else if (ch === '"' || ch === "'") quote = ch;
-        else if (ch === "]") {
-          simple = rest.slice(0, i + 1);
-          break;
-        }
-      }
+      const close = closingBracket(rest, 0);
+      if (close >= 0) simple = rest.slice(0, close + 1);
     } else if (first === ":") {
       const name = /^::?-?[\w-]+/.exec(rest);
       if (name) {
@@ -197,12 +186,12 @@ function joinParts(parts: Part[]): string {
 
 const isPseudoElement = (simple: string) => simple.startsWith("::");
 
-/** `:global(.x)` is the `.x` the old selector named. */
-const plain = (text: string) => text.replace(/:global\((\.[^()]+)\)/g, "$1");
+/** `:global(.x)` is the `.x` the old selector named, an escaped parenthesis in its name (`.w-\(--x\)`) part of it. */
+export const plainClasses = (text: string) => text.replace(/:global\((\.(?:\\.|[^()\\])+)\)/g, "$1");
 
 /** A rule's selector in `&` form, `:global(…)` unwrapped. */
 export function selectorOf(entry: Pick<Entry, "states" | "subject">): string {
-  return plain(writeSelector(entry.states, entry.subject));
+  return plainClasses(writeSelector(entry.states, entry.subject));
 }
 
 /**
@@ -762,7 +751,10 @@ export interface Classes {
 }
 
 /** An attribute selector: its name, a namespace before it aside (`*|class`), its operator, and its flag. */
-const ATTRIBUTE_TEST = /\[\s*(?:(?:[\w-]+|\*)?\|(?!=))?([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s\]]+)\s*([is])?\s*)?\]/gi;
+const ATTRIBUTE_TEST = /\[\s*(?:(?:[\w-]+|\*)?\|(?!=))?([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\\.|[^\s\]\\])+)\s*([is])?\s*)?\]/gi;
+
+/** A `[class~="w"]` with no flag, as written: its name (escaped or not), and its word, quoted or bare (`w-\[10px\]`). */
+const CLASS_WORD_TEST = /\[\s*((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*\]/g;
 
 /**
  * A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names: zero, a surrogate
@@ -790,15 +782,20 @@ export function testsClassAttribute(selector: string): boolean {
 function classWords(selector: string): string[] {
   const out = new Set<string>();
   const bare = selector.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
-  for (const match of bare.replace(/\[[^\]]*\]/g, "").matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) out.add(match[1]!.replace(/\\(.)/g, "$1"));
+  for (const match of bare.replace(/\[(?:\\.|[^\]\\])*\]/g, "").matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) out.add(match[1]!.replace(/\\(.)/g, "$1"));
   for (const word of classAttributeWords(selector)) out.add(word);
   return [...out];
 }
 
-/** The words a selector's `[class~="w"]` tests name (none with a flag, which testsClassAttribute takes), escapes read. */
+/**
+ * The words a selector's `[class~="w"]` tests name (none with a flag, which testsClassAttribute takes), escapes read once
+ * the test is found, so an escaped bracket or quote in a word (`w-\[10px\]`) stays in it.
+ */
 export function classAttributeWords(selector: string): string[] {
   const out = new Set<string>();
-  for (const match of decoded(selector).matchAll(/\[\s*class\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]]+))\s*\]/gi)) out.add(match[1] ?? match[2] ?? match[3]!);
+  for (const match of selector.matchAll(CLASS_WORD_TEST)) {
+    if (decoded(match[1]!).toLowerCase() === "class") out.add(decoded(match[2] ?? match[3] ?? match[4]!));
+  }
   return [...out];
 }
 
@@ -832,7 +829,7 @@ function not(value: Tri): Tri {
   return value === "unknown" ? "unknown" : !value;
 }
 
-const ATTRIBUTE = /^\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]]+))\s*([is])?\s*)?\]$/;
+const ATTRIBUTE = /^\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*([is])?\s*)?\]$/;
 
 function attributeMatches(op: string | undefined, actual: string, wanted: string, insensitive: boolean): boolean {
   const a = insensitive ? actual.toLowerCase() : actual;
@@ -995,6 +992,11 @@ function splitList(list: string): string[] {
       current += ch;
       if (ch === "\\") current += list[++i] ?? "";
       else if (ch === quote) quote = "";
+      continue;
+    }
+    // An escaped comma or bracket (`.a\,b`, `.x\(`) is part of a name.
+    if (ch === "\\") {
+      current += ch + (list[++i] ?? "");
       continue;
     }
     if (ch === '"' || ch === "'") quote = ch;
