@@ -8,9 +8,9 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import ts from "typescript";
 import { specificity } from "../src/css/selector.ts";
-import { emptyTables, localClasses, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
+import { emptyTables, localClasses, matchedIn, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
-import { classAttributeWords, selectorOf, testsClassAttribute } from "../src/migrate/reach.ts";
+import { aroundWords, classAttributeWords, ownClasses, selectorOf, testsClassAttribute } from "../src/migrate/reach.ts";
 import { translate } from "../src/migrate/translate.ts";
 import { projectUnproved, verify, type VerifyReport } from "../src/migrate/verify.ts";
 import { settleProject, type AcceptRequest, type MigrateConfig } from "../src/migrate/config.ts";
@@ -845,6 +845,96 @@ test("a rule said at a site for two reasons, by the site's own comparison and by
   const rows = report.unproved.filter((row) => row.line === 3 && /tests the class attribute/.test(row.reason));
   assert.equal(rows.length, 1, JSON.stringify(report.unproved));
   assert.match(rows[0]!.reason, /^`\.x &\[class\^="text-"\]` tests the class attribute/);
+});
+
+test("a site that merges what's passed in with its own words keeps or drops a passed word by them: a rule testing it is said there", () => {
+  writeFileSync(file("Forwards.module.css"), ":global(.flex) > p {\n  letter-spacing: 1px;\n}\n");
+  const head = `import { cn } from "./cn";\nimport clsx from "clsx";\nimport s from "./Forwards.module.css";\n`;
+  const props = "({ className }: { className?: string })";
+  const passing = (join: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `${head}export const A = ${props} => <div className={${join}(className, "block")}><p>x</p></div>;\n`,
+      newSource: `${head}import styles from "./${name}.module.css";\nexport const A = ${props} => <div className={${join}(className, styles.c0)}><p>x</p></div>;\n`,
+      moduleCss: [".c0 {\n  display: block;\n}\n"],
+      oldModuleCss: "",
+    });
+  // `cn(className, "block")` drops a passed `flex` before, and keeps it beside the Module's class after.
+  const merged = passing("cn", "Forwarding");
+  assert.ok(merged.unproved.some((row) => row.line === 4 && row.reason.startsWith("`:global(.flex) > p` tests .flex, which the conversion changes here")), JSON.stringify(merged.unproved));
+  // Control: a join keeps what's passed on both sides.
+  const joined = passing("clsx", "Forwarding2");
+  assert.ok(!joined.unproved.some((row) => /tests \.flex/.test(row.reason)), JSON.stringify(joined.unproved));
+});
+
+test("an escaped bracket in a class name is the name's: the classes after it are still read", () => {
+  // `.w-\[10px\]` holds an escaped bracket; `.rounded-lg` after it is still a class the rule tests on the p.
+  writeFileSync(file("Escapes.css"), "div:has(> .w-\\[10px\\] .rounded-lg[data-a]) {\n  padding: 1rem;\n}\n");
+  const report = verify(context, {
+    file: file("Escaping2.tsx"),
+    oldSource: `import "./Escapes.css";\nexport const a = <div><p className="rounded-lg">x</p></div>;\n`,
+    newSource: `import "./Escapes.css";\nimport styles from "./Escaping2.module.css";\nexport const a = <div><p className={styles.c0}>x</p></div>;\n`,
+    moduleCss: [".c0 {\n  border-radius: var(--radius-lg);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(
+    report.unproved.some((row) => row.line === 2 && row.reason.startsWith("`div:has(> .w-\\[10px\\] .rounded-lg[data-a])` tests .rounded-lg, which the conversion changes here")),
+    JSON.stringify(report.unproved),
+  );
+  assert.deepEqual(localClasses(".w-\\[10px\\] .lead[data-a]"), ["w-\\[10px\\]", "lead"]);
+  // An escaped bracket in an id doesn't open an attribute selector: the Module's class after it is marked.
+  assert.match(matchedIn(file("Ids.module.css"), "#a\\[1\\] .card"), / \.card\\@m\d+$/);
+});
+
+test("a plain sheet's rule for a class is that class's own, not a state of the element it tests", () => {
+  writeFileSync(file("Hiding.css"), ".hidden {\n  color: red;\n}\n");
+  const report = verify(context, {
+    file: file("Hidden.tsx"),
+    oldSource: `import "./Hiding.css";\nexport const a = <p className="hidden">x</p>;\n`,
+    newSource: `import "./Hiding.css";\nimport styles from "./Hidden.module.css";\nexport const a = <p className={styles.c0}>x</p>;\n`,
+    moduleCss: [".c0 {\n  display: none;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(!report.unproved.some((row) => /tests \.hidden on the element/.test(row.reason)), JSON.stringify(report.unproved));
+});
+
+test("`*|class` is the class attribute, and `:nth-child(… of S)` holds S on the element", () => {
+  assert.deepEqual(classAttributeWords('.card[*|class~="flex"]'), ["flex"]);
+  assert.deepEqual(classAttributeWords('[|class~="flex"] .x'), ["flex"]);
+  assert.deepEqual(ownClasses("&:nth-child(odd of .flex)"), ["flex"]);
+  assert.deepEqual(aroundWords("&:nth-child(odd of .x .flex)"), ["x"]);
+});
+
+test("a site's own `[class~=…] &` tests the ancestor, as `:global(.w) &` does: said where the conversion changes the word there", () => {
+  writeFileSync(file("Under.module.css"), '.card {\n  margin: 0;\n  [class~="flex"] & {\n    gap: 1rem;\n  }\n}\n');
+  const under = (before: string, after: string, rule: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `import { cn } from "./cn";\nimport s from "./Under.module.css";\nexport const a = ${before};\n`,
+      newSource: `import { cn } from "./cn";\nimport s from "./Under.module.css";\nimport styles from "./${name}.module.css";\nexport const a = ${after};\n`,
+      moduleCss: [`.c0 {\n  ${rule};\n}\n`],
+      oldModuleCss: "",
+    });
+  // The card's site converts, the ancestor's word doesn't: compared, as `:global(.flex) &` is.
+  const padded = under(`<div className={cn(s.card, "p-4")}>x</div>`, `<div className={cn(s.card, styles.c0)}>x</div>`, "padding: calc(var(--spacing) * 4)", "Under1");
+  assert.ok(!padded.unproved.some((row) => /\[class~="flex"\] (?:&|\.card)` tests/.test(row.reason)), JSON.stringify(padded.unproved));
+  // The ancestor's `flex` converts: said there.
+  const flexed = under(`<div className="flex"><p className={s.card}>x</p></div>`, `<div className={styles.c0}><p className={s.card}>x</p></div>`, "display: flex", "Under2");
+  assert.ok(flexed.unproved.some((row) => row.line === 3 && row.reason.startsWith('`[class~="flex"] .card` tests .flex, which the conversion changes here')), JSON.stringify(flexed.unproved));
+});
+
+test("a site whose Module class has no rule of its own isn't counted as changed", () => {
+  // `.list` has only a nested rule; `ul:not([class])` is said at the converted li near the ul, never at the ul.
+  writeFileSync(file("Bare.module.css"), ".list {\n  & .item {\n    color: red;\n  }\n}\nul:not([class]) {\n  margin: 0;\n}\n");
+  const report = verify(context, {
+    file: file("Barely.tsx"),
+    oldSource: `import s from "./Bare.module.css";\nexport const a = <ul className={s.list}><li className="p-4">x</li></ul>;\n`,
+    newSource: `import s from "./Bare.module.css";\nimport styles from "./Barely.module.css";\nexport const a = <ul className={s.list}><li className={styles.c0}>x</li></ul>;\n`,
+    moduleCss: [".c0 {\n  padding: calc(var(--spacing) * 4);\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(report.unproved.some((row) => row.site?.startsWith("<li>") === true && /^`ul:not\(\[class\]\)` tests the class attribute/.test(row.reason)), JSON.stringify(report.unproved));
+  assert.ok(!report.unproved.some((row) => row.site === "<ul> className={s.list}"), JSON.stringify(report.unproved));
 });
 
 test("Tailwind's reset is the tailwindcss package's own file, and a class named `@md:…` is a class, not a Module's mark", () => {

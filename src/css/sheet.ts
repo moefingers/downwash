@@ -331,11 +331,23 @@ const RESET_FILE = /[\\/]node_modules[\\/]tailwindcss[\\/](?:index|preflight)\.c
 
 const SINGLE = /^\.(-?[_a-zA-Z][\w-]*)(.*)$/s;
 const CLASS = /\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g;
-const QUOTED = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
-/** An attribute selector's brackets, once its quoted values are out: an escaped `]` in a bare value (`a\]b`) stays in. */
-const BRACKETED = /\[(?:\\.|[^\]\\])*\]/g;
-/** A `[class~="…"]`, its word quoted or bare, escapes kept (`w-\[10px\]`). */
-const CLASS_WORD = /\[\s*class\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*(?:[is]\s*)?\]/g;
+/** A quoted value, or an escaped character, which is a name's and no quote's (`.a\"b`). */
+const QUOTED = /\\.|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g;
+/** A quoted value, an attribute selector (its quoted values in it), or an escaped character, which is a name's (`.w-\[10px\]`). */
+const VALUES = /\\.|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\[(?:\\.|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\]\\'"])*\]/g;
+/** A `[class~="…"]` (`[*|class~=…]` and `[|class~=…]` too, as HTML's class attribute has no namespace), its word quoted or bare, escapes kept (`w-\[10px\]`). */
+const CLASS_WORD = /\[\s*(?:\*?\|(?!=))?class\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*(?:[is]\s*)?\]/g;
+
+/** What a pattern finds taken out of a text, an escaped character it finds kept. */
+const outside = (text: string, pattern: RegExp) => text.replace(pattern, (match) => (match.startsWith("\\") ? match : ""));
+
+/**
+ * A selector with its quoted values and attribute selectors taken out, as what names a class reads it: an escaped
+ * character is part of a name, kept, so `.w-\[10px\] .lead` keeps both classes.
+ */
+export function valuesOut(selector: string): string {
+  return outside(selector, VALUES);
+}
 
 /** At-rules whose rules hold for the element whenever their condition does: read as that condition. */
 const CONDITIONS = new Set(["media", "supports", "container", "starting-style"]);
@@ -416,6 +428,12 @@ function markedLocal(selector: string, id: string, global = false): string {
     if (bare) {
       inGlobal = bare[1]!.toLowerCase() === "global";
       i += bare[0].length;
+      continue;
+    }
+    // An escaped character is a name's (`#a\[1\]`), never the start of an attribute selector.
+    if (rest.startsWith("\\")) {
+      out += selector.slice(i, i + 2);
+      i += 2;
       continue;
     }
     if (rest.startsWith("[")) {
@@ -525,7 +543,7 @@ export function globalsUnwrapped(selector: string): string {
 
 /** The classes a selector names outside `:global(…)`, leaving quoted values and attribute brackets aside. */
 export function localClasses(selector: string): string[] {
-  const bare = withoutGlobals(selector.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, "")).replace(BRACKETED, "");
+  const bare = withoutGlobals(valuesOut(selector));
   return [...bare.matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)].map((match) => match[1]!);
 }
 
@@ -884,8 +902,8 @@ function readSheet(text: string, file: string | undefined, options: SheetOptions
   /** What a selector names: its classes, wherever they sit, a word `[class~="…"]` selects, and the attributes it selects on. */
   const mention = (text: string) => {
     for (const match of text.matchAll(CLASS_WORD)) mentioned.add((match[1] ?? match[2] ?? match[3])!);
-    const bare = text.replace(QUOTED, "");
-    for (const match of bare.replace(BRACKETED, "").matchAll(CLASS)) mentioned.add(match[1]!);
+    const bare = outside(text, QUOTED);
+    for (const match of valuesOut(text).matchAll(CLASS)) mentioned.add(match[1]!);
     for (const match of bare.matchAll(/\[\s*(?:[\w-]*\|)?(-?[_a-zA-Z][\w-]*)/g)) {
       const list = attributes.get(match[1]!) ?? [];
       if (!list.includes(text)) list.push(text);

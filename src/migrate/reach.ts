@@ -15,7 +15,7 @@ import type ts from "typescript";
 import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type Condition, type Decl, type Entry, type LayerOrder } from "../css/cascade.ts";
 import { canonical, expand, longhandsOf } from "../css/longhands.ts";
 import { specificity, writeSelector } from "../css/selector.ts";
-import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, type ElementRule, type ModuleRules } from "../css/sheet.ts";
+import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, valuesOut, type ElementRule, type ModuleRules } from "../css/sheet.ts";
 import { closingBracket, closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
@@ -328,10 +328,13 @@ interface SiteView {
   /** Null where the site can't be read as verify reads it: verify reports it already. */
   combos: (Combo | null)[] | null;
   /**
-   * The class attribute per combination on each side, its words and Module classes, read whether or not the rules of
-   * those classes are found: null where the combinations don't pair.
+   * The class attribute per combination on each side, its words and Module classes, and whether more join them that the
+   * file can't see (a prop, a name built at run time), read whether or not the rules of those classes are found: null
+   * where the combinations don't pair.
    */
-  attribute: { old: Words; new: Words }[] | null;
+  attribute: { old: Words & { open: boolean }; new: Words & { open: boolean } }[] | null;
+  /** A merging function joins the site's classes, on either side (`cn(className, "block")`). */
+  merged: boolean;
   /** Some combination differs between the sides: the conversion touched it. */
   changed: boolean;
 }
@@ -389,13 +392,23 @@ export interface ReachInput {
 }
 
 /**
- * On a sheet's rule for a class, as verify reads it: the rule as the proof matches it (its Module's own classes marked),
- * one text per rule, so a rule said twice at one site, in two words, is one row there.
+ * On a sheet's rule for a class, as verify reads it: the rule as the proof matches it, its Module's own classes marked,
+ * written with its class (`key`, one text per rule, so a rule said twice at one site, in two words, is one row there),
+ * and with `&` for its class (`form`, what it asks of the element beside that class).
  */
 export const RULE = Symbol("rule");
 
-/** A sheet's rule's own text (RULE), where it's one; undefined for a Tailwind utility. */
-export const ruleOf = (entry: Entry): string | undefined => (entry as Entry & { [RULE]?: string })[RULE];
+/** A sheet's rule's texts (RULE). */
+export interface RuleText {
+  key: string;
+  form: string;
+}
+
+/** A rule for a class that may carry its texts (RULE). */
+export type Ruled = Entry & { [RULE]?: RuleText };
+
+/** A sheet's rule's texts (RULE), where it's one; undefined for a Tailwind utility. */
+export const ruleOf = (entry: Entry): RuleText | undefined => (entry as Ruled)[RULE];
 
 export interface ReachReport {
   differences: Difference[];
@@ -433,14 +446,14 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const line = site.line;
   const oldCombos = combinations(site.tree);
   const newCombos = input.readModules(tree, "new");
-  if (!oldCombos || oldCombos.length !== newCombos.length) return { site, line, combos: null, attribute: null, changed: true };
+  if (!oldCombos || oldCombos.length !== newCombos.length) return { site, line, combos: null, attribute: null, merged: site.merged || merged, changed: true };
   const oldModules = input.readModules(site.tree, "old");
   const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
   const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
   const known = (word: string) => Boolean(oracle.classCss(word));
   const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
   let changed = false;
-  const attribute: { old: Words; new: Words }[] = [];
+  const attribute: NonNullable<SiteView["attribute"]> = [];
   const combos = oldCombos.map((combo, index): Combo | null => {
     const text = combo.map((leaf) => leaf.text).join(" ");
     const words = (site.merged ? oracle.merge(text) : text).split(/\s+/).filter(Boolean);
@@ -449,7 +462,12 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const still = after.plain.filter(known);
     const stayed = merged && still.length > 0 ? oracle.merge(still.join(" ")).split(/\s+/).filter(Boolean) : still;
     const keptNew = after.plain.filter((word) => !known(word));
-    const held = { old: { words, modules: input.moduleClasses("old", before) }, new: { words: [...stayed, ...keptNew], modules: input.moduleClasses("new", after) } };
+    // The pieces of a name built at run time are no class of their own: the name is kept as what it is.
+    const { whole, built } = splitBuilt(combo);
+    const held = {
+      old: { words, modules: input.moduleClasses("old", before), open: opaqueOld || built.length > 0 },
+      new: { words: [...stayed, ...keptNew], modules: input.moduleClasses("new", after), open: opaqueNew || built.length > 0 },
+    };
     attribute.push(held);
     const look = (side: "old" | "new", pieces: { binding: string; name: string }[]) => {
       const out = { entries: [] as Entry[], unread: [] as string[] };
@@ -478,8 +496,6 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     // A Module read by a computed key could give the element any class it holds, and a read into a class
     // (`styles.x.y`) anything: its rules can't be told here. verify reports such a read where the site changed.
     if (before.keyed.length > 0 || after.keyed.length > 0 || before.nested.length > 0 || after.nested.length > 0) return null;
-    // The pieces of a name built at run time are no class of their own: the name is kept as what it is.
-    const { whole, built } = splitBuilt(combo);
     const pieces = new Set(combo.flatMap((leaf) => leaf.tokens).filter((token) => !whole.includes(token)));
     // Each word's rules from the project's stylesheet, Tailwind's name or not, as verify reads them.
     const sideOf = (side: "old" | "new", tokens: string[], all: string[], module: { entries: Entry[]; unread: string[] }, open: boolean, reads: typeof before): Side => {
@@ -503,7 +519,7 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     if (!same(view.old.tokens, view.new.tokens) || JSON.stringify(view.old.extra) !== JSON.stringify(view.new.extra)) changed = true;
     return view;
   });
-  return { site, line, combos, attribute, changed };
+  return { site, line, combos, attribute, merged: site.merged || merged, changed };
 }
 
 /** The file's JSX: every element, what each holds, and the class site on it. */
@@ -784,8 +800,11 @@ export interface Classes {
 /** An attribute selector: its name, a namespace before it aside (`*|class`), its operator, and its flag. */
 const ATTRIBUTE_TEST = /\[\s*(?:(?:[\w-]+|\*)?\|(?!=))?([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\\.|[^\s\]\\])+)\s*([is])?\s*)?\]/gi;
 
-/** A `[class~="w"]` with no flag, as written: its name (escaped or not), and its word, quoted or bare (`w-\[10px\]`). */
-const CLASS_WORD_TEST = /\[\s*((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*\]/g;
+/**
+ * A `[class~="w"]` with no flag, as written: its name (escaped or not; `*|class` and `|class` are HTML's class attribute,
+ * which has no namespace), and its word, quoted or bare (`w-\[10px\]`).
+ */
+const CLASS_WORD_TEST = /\[\s*(?:\*?\|(?!=))?((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*\]/g;
 
 /**
  * A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names: zero, a surrogate
@@ -812,8 +831,7 @@ export function testsClassAttribute(selector: string): boolean {
 /** Every class a selector names, `[class~="w"]` as `w` too, with its escapes read: in a Module, marked as its sheet's. */
 function classWords(selector: string): string[] {
   const out = new Set<string>();
-  const bare = selector.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
-  for (const match of bare.replace(/\[(?:\\.|[^\]\\])*\]/g, "").matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) out.add(match[1]!.replace(/\\(.)/g, "$1"));
+  for (const match of valuesOut(selector).matchAll(/\.(-?(?:[_a-zA-Z]|\\.)(?:[\w-]|\\.)*)/g)) out.add(match[1]!.replace(/\\(.)/g, "$1"));
   for (const word of classAttributeWords(selector)) out.add(word);
   return [...out];
 }
@@ -831,10 +849,22 @@ export function classAttributeWords(selector: string): string[] {
 }
 
 /**
+ * The selectors a pseudo-class holds that the element it's on must match, or not: `:is()`, `:where()`, `:matches()` and
+ * `:not()`'s list, and the `of S` of `:nth-child()` and `:nth-last-child()`. None for any other.
+ */
+function onTheElementList(simple: string): string[] {
+  const name = /^:([\w-]+)\(/.exec(simple)?.[1]?.toLowerCase();
+  if (name === "is" || name === "where" || name === "matches" || name === "not") return splitList(argumentOf(simple));
+  if (name !== "nth-child" && name !== "nth-last-child") return [];
+  const of = /\sof\s+([^]+)$/i.exec(argumentOf(simple));
+  return of ? splitList(of[1]!) : [];
+}
+
+/**
  * The classes a selector tests on an element other than the one it styles, `[class~="w"]` as `w` too, escapes read: in
- * each compound before its last; in its last, inside `:has()`, and before a combinator inside `:is()`, `:where()`,
- * `:matches()` or `:not()`. A Module's own class (marked as its sheet's: moduleClass) is none of them. One that can't be
- * read is all of its words.
+ * each compound before its last; in its last, inside `:has()`, and before a combinator in what the element must match
+ * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
+ * is none of them. One that can't be read is all of its words.
  */
 export function aroundWords(selector: string): string[] {
   const out = new Set<string>();
@@ -845,9 +875,8 @@ export function aroundWords(selector: string): string[] {
     const simples = splitCompound(text);
     if (!simples) return all(text);
     for (const simple of simples) {
-      const name = /^:([\w-]+)\(/.exec(simple)?.[1]?.toLowerCase();
-      if (name === "has") all(argumentOf(simple));
-      else if (name === "is" || name === "where" || name === "matches" || name === "not") for (const item of splitList(argumentOf(simple))) complex(item);
+      if (/^:has\(/i.test(simple)) all(argumentOf(simple));
+      else for (const item of onTheElementList(simple)) complex(item);
     }
   };
   const complex = (text: string) => {
@@ -862,9 +891,9 @@ export function aroundWords(selector: string): string[] {
 
 /**
  * The classes a selector tests on the element it styles, as states of its own (`.card:global(.flex)`, `&.active`,
- * `:not(.x)`), escapes read: in its last compound, and in the last compound of what `:is()`, `:where()`, `:matches()` or
- * `:not()` holds there. A Module's own class (marked as its sheet's: moduleClass) is none of them, nor is a word
- * `[class~="w"]` tests (classAttributeWords).
+ * `:not(.x)`), escapes read: in its last compound, and in the last compound of what the element must match there
+ * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
+ * is none of them, nor is the `&` a rule is written against, nor a word `[class~="w"]` tests (classAttributeWords).
  */
 export function ownClasses(selector: string): string[] {
   const out = new Set<string>();
@@ -874,12 +903,9 @@ export function ownClasses(selector: string): string[] {
         const word = simple.slice(1).replace(/\\(.)/g, "$1");
         if (!MODULE_CLASS.test(word)) out.add(word);
       }
-      const name = /^:([\w-]+)\(/.exec(simple)?.[1]?.toLowerCase();
-      if (name === "is" || name === "where" || name === "matches" || name === "not") {
-        for (const item of splitList(argumentOf(simple))) {
-          const parts = splitComplex(item);
-          if (parts) compound(parts.at(-1)!.compound);
-        }
+      for (const item of onTheElementList(simple)) {
+        const parts = splitComplex(item);
+        if (parts) compound(parts.at(-1)!.compound);
       }
     }
   };
@@ -923,7 +949,8 @@ function not(value: Tri): Tri {
   return value === "unknown" ? "unknown" : !value;
 }
 
-const ATTRIBUTE = /^\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*([is])?\s*)?\]$/;
+/** An attribute selector as one simple selector: `*|` or `|` before its name is the namespace HTML's attributes have none of. */
+const ATTRIBUTE = /^\[\s*(?:\*?\|(?!=))?([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*([is])?\s*)?\]$/;
 
 function attributeMatches(op: string | undefined, actual: string, wanted: string, insensitive: boolean): boolean {
   const a = insensitive ? actual.toLowerCase() : actual;
@@ -2260,21 +2287,25 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
   /**
    * Whether a site's conversion changes whether the element has any of these classes, as its class attribute holds them
    * whether or not their rules are found: its own words and Module classes (a Module's class one a read by a computed key
-   * may give), or a word its element's root merges in (rootFlips).
+   * may give); one passed in (a prop, a spread) that the site's merging function keeps beside one side's words and drops
+   * beside the other's (`cn(className, "block")` drops a passed `flex`, and keeps it beside a Module's class); or a word
+   * its element's root merges in (rootFlips).
    */
-  const flips = (view: SiteView, words: string[]) =>
-    !view.attribute ||
-    view.attribute.some((pair) =>
-      words.some((word) => {
-        const before = holdsWord(pair.old, word);
-        const after = holdsWord(pair.new, word);
-        return before === "unknown" || after === "unknown" || before !== after;
-      }),
-    ) ||
-    words.some((word) => {
-      const holder = holders.get(view);
-      return rootFlips(input, holder ?? elsewhere.find((row) => row.view === view)?.on, holder !== undefined, word, view.attribute ?? []);
-    });
+  const flips = (view: SiteView, words: string[]) => {
+    if (!view.attribute) return true;
+    const holder = holders.get(view);
+    const spread = holder?.spread === true;
+    return (
+      view.attribute.some((pair) =>
+        words.some((word) => {
+          const before = holdsWord(pair.old, word);
+          const after = holdsWord(pair.new, word);
+          if (before === "unknown" || after === "unknown" || before !== after) return true;
+          return view.merged && (pair.old.open || pair.new.open || spread) && mergeKeeps(oracle, word, pair.old.words) !== mergeKeeps(oracle, word, pair.new.words);
+        }),
+      ) || words.some((word) => rootFlips(input, holder ?? elsewhere.find((row) => row.view === view)?.on, holder !== undefined, word, view.attribute!))
+    );
+  };
 
   // A rule that tests the class attribute (testsClassAttribute), which a conversion always rewrites, is never compared,
   // nor is one that tests a class on an element around the one it styles (one that names no class, any class it names;
@@ -2326,7 +2357,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       // One whose own selector tests the class attribute is said at its site, where that changed, and at each converted
       // site around the element it starts from.
       if (testsClassAttribute(selector)) {
-        const rule = ruleOf(row.old[0] ?? row.new[0]!);
+        const rule = ruleOf(row.old[0] ?? row.new[0]!)?.key;
         if (view.changed) report(view.line, classAttributeReason(selector), view, rule);
         if (from) for (const element of nearOf(from).near) if (element.site?.changed) report(element.site.line, classAttributeReason(selector), element.site, rule);
       }
