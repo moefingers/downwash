@@ -39,9 +39,9 @@ import {
   landOn,
   layoutOf,
   matchedOf,
-  mergeKeeps,
   ownClasses,
   pairRules,
+  passedFlips,
   plainClasses,
   rankOn,
   rootFlips,
@@ -1577,10 +1577,12 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       // root merges one in (rootFlips). A marker, or a word the site keeps, holds alike and is compared.
       const merges = (oldSite.merged || newMerged) && (classes.old.open || classes.new.open);
       const sideWords = [{ old: { words: classes.old.words, modules: [] }, new: { words: classes.new.words, modules: [] } }];
+      // What's passed in is merged where it stands in the call (passedFlips), as the site's view reads it.
+      const merging = layout?.views.find((view) => view.site === oldSite)?.attribute?.[index] ?? sideWords[0]!;
       const byClassName = oldSite.attribute === "className" || oldSite.attribute === "class";
       const changesClass = (word: string) =>
         classes.old.words.includes(word) !== classes.new.words.includes(word) ||
-        (merges && mergeKeeps(oracle, word, classes.old.words) !== mergeKeeps(oracle, word, classes.new.words)) ||
+        (merges && passedFlips(oracle, word, merging, spread)) ||
         (component && rootFlips(reachInput, place?.element, byClassName, word, sideWords));
       for (const row of onElement) {
         const changing = ownClasses(row.form).filter(changesClass);

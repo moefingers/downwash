@@ -77,6 +77,51 @@ export function writeSelector(states: string[], subject: string): string {
   return `&${states.join("")}${subject}`;
 }
 
+/**
+ * A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names: zero, a surrogate
+ * or a code point past U+10FFFF is U+FFFD.
+ */
+export function decoded(selector: string): string {
+  const point = (code: number) => (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "�" : String.fromCodePoint(code));
+  return selector.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex: string | undefined, ch: string | undefined) => (hex ? point(parseInt(hex, 16)) : ch!));
+}
+
+/** A name as written, its escapes kept: a word of An+B, or `of`. */
+const WORD = /(?:\\[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\r\f])?|\\[^\n\r\f0-9a-fA-F]|[\w-]|[^\x00-\x7f])+/y;
+
+/**
+ * The S of an `:nth-child()` or `:nth-last-child()` argument (`An+B of S`), as written; undefined where it has none. `of` is
+ * the first word after An+B and a space or a comment, read as a browser reads a name: escaped (`\6f f`) or in capitals
+ * (`OF`) it's still `of`. S may follow it with no space (`odd of.x`): the grammar needs none where the tokens don't run
+ * together.
+ */
+export function nthOf(argument: string): string | undefined {
+  let apart = false;
+  for (let i = 0; i < argument.length; ) {
+    if (argument.startsWith("/*", i)) {
+      const end = argument.indexOf("*/", i + 2);
+      if (end < 0) return undefined;
+      i = end + 2;
+      apart = true;
+      continue;
+    }
+    WORD.lastIndex = i;
+    const word = WORD.exec(argument);
+    if (word) {
+      i = WORD.lastIndex;
+      if (apart && decoded(word[0]).toLowerCase() === "of") return argument.slice(i).trim() || undefined;
+      apart = false;
+      continue;
+    }
+    // Past An+B's own characters, there's no `of` to find.
+    if (/\s/.test(argument[i]!)) apart = true;
+    else if (argument[i] === "+") apart = false;
+    else return undefined;
+    i++;
+  }
+  return undefined;
+}
+
 /** Selector specificity as one comparable number: ids, classes, types, with `&` as one class. */
 export function specificity(selector: string): number {
   return best(selector.replaceAll("&", ".x"));
@@ -108,8 +153,8 @@ function single(selector: string): number {
       if (name === "where") continue;
       if (name === "is" || name === "not" || name === "has" || name === "matches") total += best(args);
       else if (name === "nth-child" || name === "nth-last-child") {
-        const of = /\bof\s+(.+)$/.exec(args);
-        total += 1_000 + (of ? best(of[1]!) : 0);
+        const of = nthOf(args);
+        total += 1_000 + (of !== undefined ? best(of) : 0);
       } else if (name === "before" || name === "after" || name === "first-line" || name === "first-letter") total += 1;
       else total += 1_000;
     } else total += 1;

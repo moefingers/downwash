@@ -14,12 +14,12 @@ import { dirname, resolve } from "node:path";
 import type ts from "typescript";
 import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type Condition, type Decl, type Entry, type LayerOrder } from "../css/cascade.ts";
 import { canonical, expand, longhandsOf } from "../css/longhands.ts";
-import { specificity, writeSelector } from "../css/selector.ts";
+import { decoded, escapeClass, nthOf, specificity, writeSelector } from "../css/selector.ts";
 import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, valuesOut, type ElementRule, type ModuleRules } from "../css/sheet.ts";
 import { closingBracket, closingParen, comparable, mapVars, tidy } from "../css/values.ts";
 import { COMBINED_CONDITIONS, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
-import { builtCouldReach, combinations, leavesOf, readSites, splitBuilt, type BuiltName, type ClassTree, type Site } from "./sites.ts";
+import { builtCouldReach, combinations, leavesOf, readSites, sequences, splitBuilt, type BuiltName, type ClassTree, type Leaf, type Opaque, type Site } from "./sites.ts";
 import {
   BASELINE_UNPLACED,
   baselinePlaces,
@@ -235,7 +235,7 @@ interface Reach {
 }
 
 /** How a rule reaches another element; "own" when it styles the element itself; null if it can't be read. */
-function readReach(entry: Entry): Reach | "own" | null {
+function readReach(entry: Pick<Entry, "states" | "subject">): Reach | "own" | null {
   if (entry.subject === "" || entry.subject.startsWith("::")) return "own";
   const selector = selectorOf(entry);
   const read = splitComplex(selector);
@@ -332,7 +332,7 @@ interface SiteView {
    * file can't see (a prop, a name built at run time), read whether or not the rules of those classes are found: null
    * where the combinations don't pair.
    */
-  attribute: { old: Words & { open: boolean }; new: Words & { open: boolean } }[] | null;
+  attribute: { old: Merging & { open: boolean }; new: Merging & { open: boolean } }[] | null;
   /** A merging function joins the site's classes, on either side (`cn(className, "block")`). */
   merged: boolean;
   /** Some combination differs between the sides: the conversion touched it. */
@@ -341,6 +341,18 @@ interface SiteView {
 
 /** What a class attribute holds, as a selector can test it: its words, and its Module classes (Side.modules). */
 export type Words = Pick<Side, "words" | "modules">;
+
+/** A piece passed into a class site that the file can't see (a prop), with the words written before it and after it there. */
+export interface Passed {
+  before: string[];
+  after: string[];
+}
+
+/**
+ * A class attribute's words as a merging function joins them: each piece passed in, where it stands (passedIn), where
+ * that's read, and whether a name built at run time joins them too.
+ */
+export type Merging = Words & { passed?: Passed[]; built?: boolean };
 
 // The proof's own pieces, handed over by verify.
 
@@ -440,6 +452,19 @@ function opaquePieces(tree: ClassTree): { text: string; at?: number }[] {
   }
 }
 
+/**
+ * Per combination, as combinations() lists them, each piece of a tree passed in that the file can't see, a Module read
+ * aside, with the words written before it and after it: what a merging function reads a word passed there beside.
+ */
+function passedIn(tree: ClassTree, isRead: (piece: Opaque) => boolean): Passed[][] | null {
+  const words = (items: (Leaf | Opaque)[]) => items.flatMap((item) => ("kind" in item ? [] : item.tokens));
+  return (
+    sequences(tree)?.map((items) =>
+      items.flatMap((item, index) => ("kind" in item && !isRead(item) ? [{ before: words(items.slice(0, index)), after: words(items.slice(index + 1)) }] : [])),
+    ) ?? null
+  );
+}
+
 function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView {
   const { oracle } = input.context;
   const { site, tree, merged } = pair;
@@ -450,6 +475,8 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
   const oldModules = input.readModules(site.tree, "old");
   const opaqueOld = opaquePieces(site.tree).some((piece) => !input.isStyleRead(piece.text, "old", piece.at));
   const opaqueNew = opaquePieces(tree).some((piece) => !input.isStyleRead(piece.text, "new", piece.at));
+  const passedOld = passedIn(site.tree, (piece) => input.isStyleRead(piece.text, "old", piece.at));
+  const passedNew = passedIn(tree, (piece) => input.isStyleRead(piece.text, "new", piece.at));
   const known = (word: string) => Boolean(oracle.classCss(word));
   const same = (a: string[], b: string[]) => [...a].sort().join(" ") === [...b].sort().join(" ");
   let changed = false;
@@ -464,9 +491,10 @@ function viewOf(input: ReachInput, pair: ReachInput["pairs"][number]): SiteView 
     const keptNew = after.plain.filter((word) => !known(word));
     // The pieces of a name built at run time are no class of their own: the name is kept as what it is.
     const { whole, built } = splitBuilt(combo);
+    const passed = (list: Passed[][] | null, at: number) => (list?.[at] ? { passed: list[at]! } : {});
     const held = {
-      old: { words, modules: input.moduleClasses("old", before), open: opaqueOld || built.length > 0 },
-      new: { words: [...stayed, ...keptNew], modules: input.moduleClasses("new", after), open: opaqueNew || built.length > 0 },
+      old: { words, modules: input.moduleClasses("old", before), open: opaqueOld || built.length > 0, built: built.length > 0, ...passed(passedOld, index) },
+      new: { words: [...stayed, ...keptNew], modules: input.moduleClasses("new", after), open: opaqueNew || built.length > 0, built: built.length > 0, ...passed(passedNew, index) },
     };
     attribute.push(held);
     const look = (side: "old" | "new", pieces: { binding: string; name: string }[]) => {
@@ -807,15 +835,6 @@ const ATTRIBUTE_TEST = /\[\s*(?:(?:[\w-]+|\*)?\|(?!=))?([\w-]+)\s*(?:([~|^$*]?=)
 const CLASS_WORD_TEST = /\[\s*(?:\*?\|(?!=))?((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-])+)\s*~=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^\s\]\\])+))\s*\]/g;
 
 /**
- * A selector's text with its CSS escapes decoded (`cl\61ss` is `class`), as a browser reads its names: zero, a surrogate
- * or a code point past U+10FFFF is U+FFFD.
- */
-function decoded(selector: string): string {
-  const point = (code: number) => (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "�" : String.fromCodePoint(code));
-  return selector.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex: string | undefined, ch: string | undefined) => (hex ? point(parseInt(hex, 16)) : ch!));
-}
-
-/**
  * Whether a selector tests the class attribute itself (`[class^="text-"]`, `[class]`, `:not([class])`, escaped or with a
  * namespace too: `[cl\61ss]`, `[*|class]`), anywhere in it. `[class~="w"]` is the class `.w`, not such a test. A
  * conversion always rewrites that attribute, so such a test is never read: the rule is said wherever it may land near
@@ -850,27 +869,50 @@ export function classAttributeWords(selector: string): string[] {
 
 /**
  * The selectors a pseudo-class holds that the element it's on must match, or not: `:is()`, `:where()`, `:matches()` and
- * `:not()`'s list, and the `of S` of `:nth-child()` and `:nth-last-child()`. None for any other.
+ * `:not()`'s list, and the `of S` of `:nth-child()` and `:nth-last-child()`, `of` read as a browser reads it (nthOf). None
+ * for any other.
  */
 function onTheElementList(simple: string): string[] {
   const name = /^:([\w-]+)\(/.exec(simple)?.[1]?.toLowerCase();
   if (name === "is" || name === "where" || name === "matches" || name === "not") return splitList(argumentOf(simple));
   if (name !== "nth-child" && name !== "nth-last-child") return [];
-  const of = /\sof\s+([^]+)$/i.exec(argumentOf(simple));
-  return of ? splitList(of[1]!) : [];
+  const of = nthOf(argumentOf(simple));
+  return of === undefined ? [] : splitList(of);
+}
+
+/**
+ * Whether a selector has an `of S` in an `:nth-child()` or an `:nth-last-child()` anywhere in it, `of` read as a browser
+ * reads it (nthOf): S picks the siblings it counts. Read with its quoted text blanked, where `:nth-child(` may be a value.
+ */
+function countsSiblings(selector: string): boolean {
+  for (const match of selector.matchAll(/:nth-(?:last-)?child\(/gi)) {
+    const open = match.index + match[0].length - 1;
+    const close = closingParen(selector, open);
+    if (close < 0 || nthOf(selector.slice(open + 1, close)) !== undefined) return true;
+  }
+  return false;
 }
 
 /**
  * The classes a selector tests on an element other than the one it styles, `[class~="w"]` as `w` too, escapes read: in
- * each compound before its last; in its last, inside `:has()`, in the `of S` of `:nth-child()` and `:nth-last-child()`
- * (S picks the siblings it counts), and before a combinator in what the element must match (onTheElementList: `:is()`,
- * `:not()`). A Module's own class (marked as its sheet's: moduleClass) is none of them. One that can't be read is all of
- * its words.
+ * what aroundTexts gives. A Module's own class (marked as its sheet's: moduleClass) is none of them.
  */
 export function aroundWords(selector: string): string[] {
   const out = new Set<string>();
+  for (const text of aroundTexts(selector)) for (const word of classWords(text)) if (!MODULE_CLASS.test(word)) out.add(word);
+  return [...out];
+}
+
+/**
+ * What a selector tests on an element other than the one it styles: each compound before its last; in its last, what's
+ * inside `:has()`, the `of S` of `:nth-child()` and `:nth-last-child()` (S picks the siblings it counts), and what stands
+ * before a combinator in what the element must match (onTheElementList: `:is()`, `:not()`). One that can't be read is all
+ * of it.
+ */
+function aroundTexts(selector: string): string[] {
+  const out: string[] = [];
   const all = (text: string) => {
-    for (const word of classWords(text)) if (!MODULE_CLASS.test(word)) out.add(word);
+    out.push(text);
   };
   const compound = (text: string) => {
     const simples = splitCompound(text);
@@ -888,13 +930,13 @@ export function aroundWords(selector: string): string[] {
     compound(parts.at(-1)!.compound);
   };
   complex(globalsUnwrapped(selector));
-  return [...out];
+  return out;
 }
 
 /**
  * The classes a selector tests on the element it styles, as states of its own (`.card:global(.flex)`, `&.active`,
  * `:not(.x)`), escapes read: in its last compound, and in the last compound of what the element must match there
- * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
+ * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`, `:nth-last-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
  * is none of them, nor is the `&` a rule is written against, nor a word `[class~="w"]` tests (classAttributeWords).
  */
 export function ownClasses(selector: string): string[] {
@@ -2111,17 +2153,35 @@ function rootWords(input: ReachInput, component: Element): Set<string> | "any" {
 
 /** What a component's root may take or drop (rootWords), read once per component. */
 const rootWordsRead = new WeakMap<Element, Set<string> | "any">();
-/** Whether a merge keeps a word written before others, per merge, word and words. */
+/** Whether a merge keeps a word written among others, per merge, words before, word and words after. */
 const keptRead = new WeakMap<object, Map<string, boolean>>();
 
-/** Whether the project's merge keeps a word written before others, as a root's own before the caller's (`cn("flex", className)`). */
-export function mergeKeeps(oracle: { merge: (classes: string) => string }, word: string, words: string[]): boolean {
+/**
+ * Whether the project's merge keeps a word written between others: after `before` and ahead of `after`, as a root's own
+ * ahead of the caller's (`cn("flex", className)`), or a word passed in where its piece stands (`cn("block", className)`).
+ */
+export function mergeKeeps(oracle: { merge: (classes: string) => string }, word: string, before: string[], after: string[]): boolean {
   let cache = keptRead.get(oracle);
   if (!cache) keptRead.set(oracle, (cache = new Map()));
-  const key = `${word}\u0000${words.join(" ")}`;
+  const key = `${before.join(" ")}\u0000${word}\u0000${after.join(" ")}`;
   let found = cache.get(key);
-  if (found === undefined) cache.set(key, (found = oracle.merge([word, ...words].join(" ")).split(/\s+/).includes(word)));
+  if (found === undefined) cache.set(key, (found = oracle.merge([...before, word, ...after].join(" ")).split(/\s+/).includes(word)));
   return found;
+}
+
+/**
+ * Whether a site's merging function keeps a word passed in beside one side's words and drops it beside the other's: read
+ * where the piece that passes it stands in the call (`cn("block", className)` keeps a passed `flex`, after `block`, on
+ * both sides; `cn(className, "block")` drops it, and keeps it beside a Module's class), and, where it may come another
+ * way (a name built at run time, a spread) or the pieces don't pair, ahead of every word.
+ */
+export function passedFlips(oracle: { merge: (classes: string) => string }, word: string, pair: { old: Merging; new: Merging }, spread: boolean): boolean {
+  const before = pair.old.passed;
+  const after = pair.new.passed;
+  const placed = before !== undefined && after !== undefined && before.length === after.length;
+  if (placed && before.some((piece, index) => mergeKeeps(oracle, word, piece.before, piece.after) !== mergeKeeps(oracle, word, after[index]!.before, after[index]!.after))) return true;
+  const otherwise = !placed || spread || pair.old.built === true || pair.new.built === true;
+  return otherwise && mergeKeeps(oracle, word, [], pair.old.words) !== mergeKeeps(oracle, word, [], pair.new.words);
 }
 
 /**
@@ -2137,7 +2197,7 @@ export function rootFlips(input: ReachInput, on: Element | undefined, byClassNam
   if (root === undefined && on) rootWordsRead.set(on, (root = rootWords(input, on)));
   if (root !== "any" && root !== undefined && !root.has(word)) return false;
   const { oracle } = input.context;
-  return pairs.some((pair) => mergeKeeps(oracle, word, pair.old.words) !== mergeKeeps(oracle, word, pair.new.words));
+  return pairs.some((pair) => mergeKeeps(oracle, word, [], pair.old.words) !== mergeKeeps(oracle, word, [], pair.new.words));
 }
 
 /** Whether a class attribute holds a word: unknown for a Module's class where it reads that Module by a key (`*@m…`). */
@@ -2290,8 +2350,8 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
    * Whether a site's conversion changes whether the element has any of these classes, as its class attribute holds them
    * whether or not their rules are found: its own words and Module classes (a Module's class one a read by a computed key
    * may give); one passed in (a prop, a spread) that the site's merging function keeps beside one side's words and drops
-   * beside the other's (`cn(className, "block")` drops a passed `flex`, and keeps it beside a Module's class); or a word
-   * its element's root merges in (rootFlips).
+   * beside the other's, where it stands in the call (passedFlips: `cn(className, "block")` drops a passed `flex`, and
+   * keeps it beside a Module's class); or a word its element's root merges in (rootFlips).
    */
   const flips = (view: SiteView, words: string[]) => {
     if (!view.attribute) return true;
@@ -2303,7 +2363,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
           const before = holdsWord(pair.old, word);
           const after = holdsWord(pair.new, word);
           if (before === "unknown" || after === "unknown" || before !== after) return true;
-          return view.merged && (pair.old.open || pair.new.open || spread) && mergeKeeps(oracle, word, pair.old.words) !== mergeKeeps(oracle, word, pair.new.words);
+          return view.merged && (pair.old.open || pair.new.open || spread) && passedFlips(oracle, word, pair, spread);
         }),
       ) || words.some((word) => rootFlips(input, holder ?? elsewhere.find((row) => row.view === view)?.on, holder !== undefined, word, view.attribute!))
     );
@@ -2314,9 +2374,9 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
   // one that names one, aroundWords: `[class~="flex"] .title`, `.card:has(> .rounded-lg)`), where the conversion changes
   // that class. Each is said at every converted site where it may land, every test of the class attribute taken to hold
   // or not: on the site's element, on an element around it the file shows, or, where what's around opens onto what the
-  // file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, `+` or `~`), on
-  // any element.
-  const attributeRules: { selector: string; matched: string; words?: string[]; loose?: boolean }[] = [
+  // file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, a `+` or a `~`, or
+  // an `of S` in `:nth-child()` or `:nth-last-child()`, anywhere in it), on any element.
+  const attributeRules: { selector: string; matched: string; words?: string[]; loose?: boolean; token?: string }[] = [
     ...input.elementRules.pairs.flatMap((pair) => {
       const matched = matchedOf((pair.old ?? pair.new)!);
       if (testsClassAttribute(pair.selector)) return [{ selector: pair.selector, matched }];
@@ -2325,6 +2385,29 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     }),
     ...(input.classAttributeRules ?? []).map((rule) => ({ selector: rule.selector, matched: rule.matched ?? rule.selector, ...(rule.words ? { words: rule.words } : {}), loose: rule.loose })),
   ];
+  // So is a utility a site keeps (a class string the conversion holds keeps all of its own, on both sides) whose rule for
+  // its element tests a class, or the class attribute, on another element (`[.flex_&]:text-red-500`,
+  // `[[class~=flex]_&]:text-red-500`, `[&:has(>.flex)]:p-2`): written with the utility's class for `&`. One the conversion
+  // moves is said as the rule it writes in the Module (classAttributeRules). One that tests the class attribute isn't said
+  // again at a site that keeps it, whose own comparison says it (verify.ts).
+  const kept = new Set<string>();
+  for (const pair of input.pairs) for (const leaf of leavesOf(pair.tree)) for (const token of leaf.tokens) kept.add(token);
+  const utilityRules = new Map<string, (typeof attributeRules)[number]>();
+  for (const token of kept) {
+    for (const entry of oracle.classCss(token)?.entries ?? []) {
+      if (readReach(entry) !== "own") continue;
+      const written = selectorOf(entry);
+      const matched = written.replaceAll("&", `.${token.replace(/[^\w-]/g, (ch) => `\\${ch}`)}`);
+      if (utilityRules.has(matched)) continue;
+      const selector = written.replaceAll("&", `.${escapeClass(token)}`);
+      if (aroundTexts(matched).some(testsClassAttribute)) utilityRules.set(matched, { selector, matched, token });
+      else {
+        const words = aroundWords(matched);
+        if (words.length > 0) utilityRules.set(matched, { selector, matched, words });
+      }
+    }
+  }
+  attributeRules.push(...utilityRules.values());
   if (attributeRules.length > 0) {
     for (const view of views) {
       if (!view.changed) continue;
@@ -2332,17 +2415,20 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const shown = holder && holder.closed && holder.intrinsic ? holder : undefined;
       const around = shown ? nearOf(shown) : { near: [], open: true };
       for (const rule of attributeRules) {
+        if (rule.token !== undefined && view.combos?.some((combo) => combo?.new.tokens.includes(rule.token!))) continue;
         const words = rule.words?.filter((word) => flips(view, [word]));
         if (words && words.length === 0) continue;
         const parts = partsOf(rule.matched);
-        // `+` or `~` anywhere, inside `:is()` or `:not()` too (`p:is([class^="x"] ~ *)`); a `+` in `:nth-child(2n+1)` counts as well,
-        // and so does an `of S` in `:nth-child()` or `:nth-last-child()`, which counts the siblings matching S, in the caller's file
-        // where the element is a component's root.
+        // `+` or `~` anywhere, inside `:is()` or `:not()` too (`p:is([class^="x"] ~ *)`), never an escaped one, which is part
+        // of a name; a `+` in `:nth-child(2n+1)` counts as well, and so does an `of S` in `:nth-child()` or
+        // `:nth-last-child()`, which counts the siblings matching S, in the caller's file where the element is a component's root.
+        const quoted = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
         const outward =
           !parts ||
           /:has\(/i.test(rule.matched) ||
           parts.slice(1).some((part) => part.combinator === "+" || part.combinator === "~") ||
-          /:has\(|:nth-(?:last-)?child\([^)]*\sof\s|[+~](?!=)/i.test(rule.matched.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""'));
+          countsSiblings(rule.matched.replace(quoted, '""')) ||
+          /[+~](?!=)/.test(rule.matched.replace(/\\(?:[0-9a-fA-F]{1,6}\s?|[^])/g, "_").replace(quoted, '""'));
         const loose = rule.loose === true;
         const lands = (element?: Element) => landOn(rule.matched, element ? { element, exact: true } : undefined, element && !loose ? eitherSide(element) : undefined, parents) !== false;
         const may = shown ? lands(shown) || around.near.some((element) => lands(element)) || ((around.open || outward) && lands()) : lands();
