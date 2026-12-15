@@ -625,18 +625,30 @@ function containsCall(t: typeof ts, node: ts.Node, names: string[], sourceFile: 
 
 /** Every combination of leaves that can be on the element at once, up to `cap`; null past it. */
 export function combinations(tree: ClassTree, cap = 256): Leaf[][] | null {
-  const go = (node: ClassTree): Leaf[][] | null => {
+  return combine<Leaf>(tree, cap, (node) => (node.kind === "literal" ? [node.leaf] : []));
+}
+
+/** A piece of a class site this file can't see (ClassTree's `opaque`). */
+export type Opaque = Extract<ClassTree, { kind: "opaque" }>;
+
+/** The combinations, as combinations() lists them, with each piece this file can't see where it stands among the leaves. */
+export function sequences(tree: ClassTree, cap = 256): (Leaf | Opaque)[][] | null {
+  return combine<Leaf | Opaque>(tree, cap, (node) => [node.kind === "literal" ? node.leaf : node]);
+}
+
+/** Each combination as the items `piece` makes of its literals and its opaque pieces, in order; null past `cap`. */
+function combine<T>(tree: ClassTree, cap: number, piece: (node: Extract<ClassTree, { kind: "literal" | "opaque" }>) => T[]): T[][] | null {
+  const go = (node: ClassTree): T[][] | null => {
     switch (node.kind) {
       case "literal":
-        return [[node.leaf]];
       case "opaque":
-        return [[]];
+        return [piece(node)];
       case "maybe": {
         const inner = go(node.item);
         return inner && [[], ...inner];
       }
       case "either": {
-        const out: Leaf[][] = [];
+        const out: T[][] = [];
         for (const item of node.items) {
           const inner = go(item);
           if (!inner) return null;
@@ -645,11 +657,11 @@ export function combinations(tree: ClassTree, cap = 256): Leaf[][] | null {
         return out.length > cap ? null : out;
       }
       case "all": {
-        let out: Leaf[][] = [[]];
+        let out: T[][] = [[]];
         for (const item of node.items) {
           const inner = go(item);
           if (!inner) return null;
-          const next: Leaf[][] = [];
+          const next: T[][] = [];
           for (const left of out) for (const right of inner) next.push([...left, ...right]);
           if (next.length > cap) return null;
           out = next;
