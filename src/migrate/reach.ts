@@ -936,7 +936,7 @@ function aroundTexts(selector: string): string[] {
 /**
  * The classes a selector tests on the element it styles, as states of its own (`.card:global(.flex)`, `&.active`,
  * `:not(.x)`), escapes read: in its last compound, and in the last compound of what the element must match there
- * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
+ * (onTheElementList: `:is()`, `:not()`, `:nth-child(… of S)`, `:nth-last-child(… of S)`). A Module's own class (marked as its sheet's: moduleClass)
  * is none of them, nor is the `&` a rule is written against, nor a word `[class~="w"]` tests (classAttributeWords).
  */
 export function ownClasses(selector: string): string[] {
