@@ -1013,9 +1013,13 @@ test("a site's own `[class~=…] &` tests the ancestor, as `:global(.w) &` does:
 });
 
 test("a held class string's variant that tests a class on another element is said where the conversion changes that class", () => {
-  // `animate-spin` brings its own keyframes, so the p's string is held with its variant; the div's classes convert.
+  // The config holds the p's string, its variant with it; the div's classes convert.
+  const holding: typeof context = {
+    ...context,
+    config: { ...context.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("text-red-500") ? "held here" : undefined) },
+  };
   const held = (outer: string, variant: string, name: string) =>
-    convert(`export const a = <div className="${outer}"><p className="animate-spin ${variant}">x</p></div>;\n`, name).check();
+    convert(`export const a = <div className="${outer}"><p className="${variant}">x</p></div>;\n`, name, holding).check();
   const said = (report: VerifyReport, reason: string) =>
     report.unproved.some((row) => row.line === 1 && row.reason.includes("text-red-500") && row.reason.includes(`\` ${reason}`));
   // The div's `flex` converts: `.flex &` and `[class~=flex] &` match the p before and not after.
