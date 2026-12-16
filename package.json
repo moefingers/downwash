@@ -18,6 +18,7 @@
     "./levers.css": "./css/levers.css",
     "./motion.css": "./css/motion.css",
     "./tokens.css": "./css/tokens.css",
+    "./colour.css": "./css/colour.css",
     "./package.json": "./package.json"
   },
   "files": [
