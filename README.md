@@ -68,8 +68,84 @@ block-size: calc(2.5rem * var(--pad-scale));
 | `downwash/motion.css` | Spin, ping, pulse and bounce, as tokens, so a CSS Module doesn't rename their keyframes |
 | `downwash/tokens.css` | All three of those |
 | `downwash/reset.css` | A floor to build on, adapted from Tailwind's Preflight |
+| `downwash/colour.css` | Colour roles derived from one colour, the brand, with levers of their own. Opt-in: `tokens.css` doesn't import it |
 
-The stylesheets are all unlayered, so you choose the layer. Colour stays yours.
+The stylesheets are all unlayered, so you choose the layer. `tokens.css` holds no colour: yours stays as it is unless you import `colour.css`.
+
+## Colour
+
+```css
+@import "downwash/colour.css" layer(tokens);
+```
+
+A stylesheet reads roles, never numbers:
+
+```css
+.button {
+  background-color: var(--brand);
+  color: var(--on-brand);
+}
+```
+
+Set nothing and the site is finished in ink and greys, light and dark. When the brand arrives it's one line, and no component changes:
+
+```css
+:root {
+  --brand: #0b5fff;
+}
+```
+
+### What a site sets
+
+The seeds: `--brand`, `--success`, `--warning`, `--danger` and `--info`. Each takes any colour, a `light-dark()` pair included (`--brand: light-dark(#0b5fff, #6ea8ff)`). A fill is its seed exactly as given; every other role in its family is derived from it. `--brand` starts as ink, near-black in light and near-white in dark; the statuses start as a green, a yellow, a red and a blue.
+
+### What it reads
+
+| Role | Paints |
+| --- | --- |
+| `--surface`, `--surface-raised`, `--surface-sunken` | The page; cards, menus and dialogs; wells and zebra rows |
+| `--fg`, `--fg-muted` | Text and icons; secondary text |
+| `--line`, `--line-strong` | Dividers; a control's boundary |
+| `--focus` | The focus ring |
+| `--brand`, `--success`, `--warning`, `--danger`, `--info` | A fill: the seed as given |
+| `--on-X` | Text on fill `X` |
+| `--fg-X` | The family's text, on any surface |
+| `--X-muted` | A tinted fill that holds `--fg`, `--fg-muted` and `--fg-X` |
+
+Every role holds both schemes in `light-dark()`, switched by `color-scheme`. The file sets `:root { color-scheme: light dark }`, which follows the reader's system. A subtree takes the other scheme with `color-scheme: dark` and needs no `data-scope`, and a theme class of your own is one line: `.dark { color-scheme: dark; }`.
+
+### Its levers
+
+| Lever | Scales |
+| --- | --- |
+| `--app-chroma`, `--scope-chroma` | The chroma of every derived role. A fill is its seed as given, so a region that greys its buttons sets its seeds |
+| `--app-contrast`, `--scope-contrast` | Each role's lightness distance from the surface |
+| `--reader-contrast` | The same, as a factor of its own: 1.15 under `prefers-contrast: more`, so an app's lever can't erase it |
+| `--neutral-tint` | How much of the brand's chroma the greys carry, up to a cap. 0, the default, is plain grey |
+
+They multiply as the size levers do, into `--chroma-scale` and `--contrast-scale`, and a colour off the roles keeps them through those: `oklch(0.7 calc(0.15 * var(--chroma-scale)) 80)`. A seed or a lever set below `:root` needs `data-scope`, as a size lever does: `[data-tenant="harbour"] { --brand: #0d9488; }` on an element that carries it. `downwash check scopes` refuses a `--scope-*` lever set without it; it doesn't read seeds.
+
+### The contrast it promises
+
+By WCAG 2.x, for any opaque seed inside sRGB, at a contrast scale of 1 or more and a chroma scale of 1 or less:
+
+| Pair | Ratio |
+| --- | --- |
+| `--fg`, `--fg-muted` and every `--fg-X`, on every surface and every `--X-muted` | 4.5:1 |
+| `--on-X` on `X` (white or black, whichever gives the higher ratio) | 4.5:1 |
+| `--line-strong` and `--focus` on every surface | 3:1 |
+
+`--line` is decoration, and a fill against a surface isn't promised: a brand taken as given can vanish against the surface in one scheme, which a seed per scheme cures.
+
+The package's own test, `test/colour.test.ts`, shows it. It reads `colour.css` and evaluates the file's own expressions over seeds across hue, chroma and lightness (every third hue, lightness in steps of 0.05 and chroma up to 0.37, and the sRGB cube in steps of 15), in light and dark, with each lever at its default and its ends, and holds every pair to its mark, read as an sRGB screen paints it and as the exact colour. Roles that read different seeds, such as a status's text on a surface the brand tints, are measured at the worst the two can meet. It also bisects to each on-colour's flip, so no seed lands on a grey between white and black.
+
+`check contrast` and `verify` don't read the derived colours yet: neither evaluates `light-dark()` or a relative colour, and both skip what's declared under `@supports`.
+
+### Browsers
+
+The derived roles need relative colour as the current spec has it, and `light-dark()`: Chrome 123, Firefox 128 and Safari 18. A browser with `light-dark()` but not that (Firefox 120 to 127, Safari 17.5 and 17.6) shows the plain theme: the same unbranded greys, ink and statuses as literals, with the package's seeds in place of the site's. Below `light-dark()` a role is invalid where it's read, and the page falls to the browser's own colours.
+
+Under `forced-colors: active` the roles map to system colours (`Canvas`, `CanvasText`, `LinkText`, `Highlight`, `HighlightText`, `GrayText`, `ButtonBorder`), so anything that reads a role lands on the reader's palette. The browser drops `box-shadow` there, so a focus ring has to be an `outline`.
 
 ## Checks
 

@@ -25,7 +25,8 @@
     --danger   --on-danger   --fg-danger   --danger-muted
     --info     --on-info     --fg-info     --info-muted
 
-  What each promises by WCAG 2.x, for any seed, at a contrast scale of 1 or more:
+  What each promises by WCAG 2.x, for any opaque seed inside sRGB, at a contrast scale of 1 or more
+  and a chroma scale of 1 or less:
     fg, fg-muted and every fg-X on every surface and every X-muted    4.5:1
     on-X on X                                                         4.5:1 (4.58:1 or more)
     line-strong and focus on every surface                            3:1
