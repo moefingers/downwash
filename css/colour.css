@@ -164,9 +164,11 @@
     it holds keeps its ratio whatever the seed's own lightness.
   - on-X is white or black, whichever gives the higher ratio: white below luminance 0.17913, where
     both give 4.58:1, black above it. The luminance is read on the seed as an sRGB screen paints it,
-    each channel clipped. No OKLCH lightness threshold can promise 4.5:1 for every colour: #008c00
-    sits at L 0.555 and needs black, #5b5bff at L 0.573 and needs white. on-X needs no light-dark()
-    of its own: it follows its seed, which may be a pair.
+    each channel clipped. The factor that turns the distance from 0.17913 into white or black is
+    1e17, so no luminance a browser holds, in single or double precision, lands on a grey between
+    them. No OKLCH lightness threshold can promise 4.5:1 for every colour: #008c00 sits at L 0.555
+    and needs black, #5b5bff at L 0.573 and needs white. on-X needs no light-dark() of its own: it
+    follows its seed, which may be a pair.
 */
 @supports (color: oklch(from light-dark(red, blue) l c calc(h + 1))) {
   :root,
@@ -238,8 +240,8 @@
     /* Brand. */
     --on-brand: color(
       from color(from var(--brand) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
-        calc(0.95046 * clamp(0, (0.17913 - y) * 100000, 1)) clamp(0, (0.17913 - y) * 100000, 1)
-        calc(1.08906 * clamp(0, (0.17913 - y) * 100000, 1))
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
     );
     --fg-brand: light-dark(
       oklch(
@@ -259,8 +261,8 @@
     /* Success, derived as the brand is. */
     --on-success: color(
       from color(from var(--success) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
-        calc(0.95046 * clamp(0, (0.17913 - y) * 100000, 1)) clamp(0, (0.17913 - y) * 100000, 1)
-        calc(1.08906 * clamp(0, (0.17913 - y) * 100000, 1))
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
     );
     --fg-success: light-dark(
       oklch(
@@ -280,8 +282,8 @@
     /* Warning. A yellow fill is light, so its on-colour is black; its text is amber-brown in light. */
     --on-warning: color(
       from color(from var(--warning) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
-        calc(0.95046 * clamp(0, (0.17913 - y) * 100000, 1)) clamp(0, (0.17913 - y) * 100000, 1)
-        calc(1.08906 * clamp(0, (0.17913 - y) * 100000, 1))
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
     );
     --fg-warning: light-dark(
       oklch(
@@ -301,8 +303,8 @@
     /* Danger. */
     --on-danger: color(
       from color(from var(--danger) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
-        calc(0.95046 * clamp(0, (0.17913 - y) * 100000, 1)) clamp(0, (0.17913 - y) * 100000, 1)
-        calc(1.08906 * clamp(0, (0.17913 - y) * 100000, 1))
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
     );
     --fg-danger: light-dark(
       oklch(
@@ -322,8 +324,8 @@
     /* Info. */
     --on-info: color(
       from color(from var(--info) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
-        calc(0.95046 * clamp(0, (0.17913 - y) * 100000, 1)) clamp(0, (0.17913 - y) * 100000, 1)
-        calc(1.08906 * clamp(0, (0.17913 - y) * 100000, 1))
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
     );
     --fg-info: light-dark(
       oklch(
