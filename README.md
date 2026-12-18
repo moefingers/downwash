@@ -97,7 +97,7 @@ Set nothing and the site is finished in ink and greys, light and dark. When the 
 
 ### What a site sets
 
-The seeds: `--brand`, `--success`, `--warning`, `--danger` and `--info`. Each takes any colour, a `light-dark()` pair included (`--brand: light-dark(#0b5fff, #6ea8ff)`). A fill is its seed exactly as given; every other role in its family is derived from it. `--brand` starts as ink, near-black in light and near-white in dark; the statuses start as a green, a yellow, a red and a blue.
+The seeds: `--brand`, `--success`, `--warning`, `--danger` and `--info`. Each takes any colour, a `light-dark()` pair included (`--brand: light-dark(#0b5fff, #6ea8ff)`). A fill is its seed exactly as given, alpha included; every other role in its family is derived from it, opaque. `--brand` starts as ink, near-black in light and near-white in dark; the statuses start as a green, a yellow, a red and a blue.
 
 ### What it reads
 
@@ -112,7 +112,7 @@ The seeds: `--brand`, `--success`, `--warning`, `--danger` and `--info`. Each ta
 | `--fg-X` | The family's text, on any surface |
 | `--X-muted` | A tinted fill that holds `--fg`, `--fg-muted` and `--fg-X` |
 
-Every role holds both schemes in `light-dark()`, switched by `color-scheme`. The file sets `:root { color-scheme: light dark }`, which follows the reader's system. A subtree takes the other scheme with `color-scheme: dark` and needs no `data-scope`, and a theme class of your own is one line: `.dark { color-scheme: dark; }`.
+Every derived role but `--on-X` holds both schemes in `light-dark()`, switched by `color-scheme`; `--on-X` follows its fill, and a fill is its seed, one colour in both schemes unless the seed is a pair. The file sets `:root { color-scheme: light dark }`, which follows the reader's system. A subtree takes the other scheme with `color-scheme: dark` and needs no `data-scope`, and a theme class of your own is one line: `.dark { color-scheme: dark; }`.
 
 ### Its levers
 
@@ -137,15 +137,15 @@ By WCAG 2.x, for any opaque seed inside sRGB, at a contrast scale of 1 or more a
 
 `--line` is decoration, and a fill against a surface isn't promised: a brand taken as given can vanish against the surface in one scheme, which a seed per scheme cures.
 
-The package's own test, `test/colour.test.ts`, shows it. It reads `colour.css` and evaluates the file's own expressions over seeds across hue, chroma and lightness (every third hue, lightness in steps of 0.05 and chroma up to 0.37, and the sRGB cube in steps of 15), in light and dark, with each lever at its default and its ends, and holds every pair to its mark, read as an sRGB screen paints it and as the exact colour. Roles that read different seeds, such as a status's text on a surface the brand tints, are measured at the worst the two can meet. It also bisects to each on-colour's flip, so no seed lands on a grey between white and black.
+The package's own test, `test/colour.test.ts`, shows it. It reads `colour.css` and evaluates the file's own expressions over seeds across hue, chroma and lightness (every third hue, lightness in steps of 0.05 and chroma up to 0.37, and the sRGB cube in steps of 15), in light and dark, with each lever at its default and its ends, and holds every pair to its mark, read as an sRGB screen paints it and as the exact colour. Roles that read different seeds, such as a status's text on a surface the brand tints, are measured at the worst the two can meet. What keeps every on-colour off the greys between white and black is the flip's factor, 1e17, as `colour.css` argues beside the on-colours: no luminance a browser holds, in single or double precision, other than the threshold itself, is close enough to it to scale to a value between 0 and 1. The test's bisection to each flip along the greys checks the expression; it doesn't reach every seed.
 
 `check contrast` and `verify` don't read the derived colours yet: neither evaluates `light-dark()` or a relative colour, and both skip what's declared under `@supports`.
 
 ### Browsers
 
-The derived roles need relative colour as the current spec has it, and `light-dark()`: Chrome 123, Firefox 128 and Safari 18. A browser with `light-dark()` but not that (Firefox 120 to 127, Safari 17.5 and 17.6) shows the plain theme: the same unbranded greys, ink and statuses as literals, with the package's seeds in place of the site's. Below `light-dark()` a role is invalid where it's read, and the page falls to the browser's own colours.
+The derived roles need relative colour as the current spec has it, and `light-dark()`: Chrome 123, Firefox 128 and Safari 18. A browser with `light-dark()` but not that (Firefox 120 to 127, Safari 17.5 and 17.6) shows the plain theme: the same unbranded greys, ink and statuses as literals, with the package's seeds in place of the site's. Below `light-dark()` a role written with it is invalid where it's read, and the page falls to the browser's own colours there; the status fills and their on-colours are plain colours and keep theirs.
 
-Under `forced-colors: active` the roles map to system colours (`Canvas`, `CanvasText`, `LinkText`, `Highlight`, `HighlightText`, `GrayText`, `ButtonBorder`), so anything that reads a role lands on the reader's palette. The browser drops `box-shadow` there, so a focus ring has to be an `outline`.
+Under `forced-colors: active` every seed and role maps to a system colour (`Canvas`, `CanvasText`, `LinkText`, `Highlight`, `HighlightText`, `GrayText`, `ButtonBorder`), so anything that reads a role lands on the reader's palette, and each on-colour is the text colour paired with its fill's. The seeds are `!important` there, so a site's own give way. The browser drops `box-shadow` there, so a focus ring has to be an `outline`.
 
 ## Checks
 

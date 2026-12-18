@@ -1,7 +1,10 @@
 // css/colour.css promises, by WCAG 2.x, that its roles keep their contrast for any opaque seed inside sRGB, at a contrast
-// scale of 1 or more and a chroma scale of 1 or less. These tests read the file and evaluate its own expressions
-// (light-dark(), relative colour, calc(), min(), max(), clamp(), var()), so every lightness, margin, cap and threshold they
-// use is the file's: a change there that breaks the promise fails here, and so does an expression they can't read.
+// scale of 1 or more and a chroma scale of 1 or less; that every derived role is opaque; that a browser that can't derive
+// keeps the package's seeds over a site's own; and that forced colours map every seed and role to the reader's palette.
+// These tests read the file as CSS does, `!important` and each block's condition and order included, and evaluate its own
+// expressions (light-dark(), relative colour, calc(), min(), max(), clamp(), var()), so every lightness, margin, cap and
+// threshold they use is the file's: a change there that breaks a promise fails here, and so does an expression they
+// can't read.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -112,7 +115,9 @@ type Seeds = Readonly<Record<string, Seed>>;
 
 const seedOf = (linear: Vec3): Seed => ({ linear, oklch: TO.oklch(linear), srgb: TO.srgb(linear), "xyz-d65": TO["xyz-d65"](linear) });
 
-// Reading a value: a function holds comma-separated groups of space-separated components; math is calc()'s grammar.
+// Reading a value: a function holds comma-separated groups of space-separated components. As in CSS, + - * / and ( ) are
+// math only inside calc(), min(), max() and clamp(); outside them a slash parts a colour's channels from its alpha, and
+// anything else is refused.
 
 type Node =
   | { kind: "number"; value: number }
@@ -150,6 +155,9 @@ function tokenize(text: string): Token[] {
   return out;
 }
 
+/** The math functions: inside them, and only there, + - * / and ( ) are calc()'s grammar. */
+const MATH = new Set(["calc", "min", "max", "clamp"]);
+
 function parse(text: string): Node[] {
   const tokens = tokenize(text);
   let i = 0;
@@ -159,21 +167,37 @@ function parse(text: string): Node[] {
     if (!token) throw new Error(`${JSON.stringify(text)} ends early`);
     return token;
   };
-  const primary = (): Node => {
-    const token = next();
+  const call = (name: string): Call => {
+    const args: Node[][] = [[]];
+    while (peek() !== ")") {
+      if (peek() === ",") {
+        next();
+        args.push([]);
+      } else args.at(-1)!.push(MATH.has(name) ? sum() : component());
+    }
+    next();
+    return { kind: "call", name, args };
+  };
+  /** A number, a hex colour, a word or a function, inside math or out. */
+  const operand = (token: Token): Node | undefined => {
     if (token.type === "number") return { kind: "number", value: Number(token.text) };
     if (token.type === "hash" || token.type === "word") return { kind: "word", text: token.text };
-    if (token.type === "function") {
-      const args: Node[][] = [[]];
-      while (peek() !== ")") {
-        if (peek() === ",") {
-          next();
-          args.push([]);
-        } else args.at(-1)!.push(sum());
-      }
-      next();
-      return { kind: "call", name: token.text.toLowerCase(), args };
-    }
+    if (token.type === "function") return call(token.text.toLowerCase());
+    return undefined;
+  };
+  /** A component outside math: an operand, or the slash before a colour's alpha, kept as a word. */
+  const component = (): Node => {
+    const token = next();
+    const node = operand(token);
+    if (node) return node;
+    if (token.text === "/") return { kind: "word", text: "/" };
+    if (/^[-+*(]$/.test(token.text)) throw new Error(`${token.text} outside calc(), min(), max() and clamp() in ${JSON.stringify(text)}`);
+    throw new Error(`an unexpected ${token.text} in ${JSON.stringify(text)}`);
+  };
+  const primary = (): Node => {
+    const token = next();
+    const node = operand(token);
+    if (node) return node;
     if (token.text === "(") {
       const inner = sum();
       if (next().text !== ")") throw new Error(`an unclosed ( in ${JSON.stringify(text)}`);
@@ -192,7 +216,7 @@ function parse(text: string): Node[] {
     return left;
   };
   const nodes: Node[] = [];
-  while (i < tokens.length) nodes.push(sum());
+  while (i < tokens.length) nodes.push(component());
   return nodes;
 }
 
@@ -279,24 +303,10 @@ function compileColour(node: Node, at: Context): Paint {
     if (text === undefined) throw new Error(`${name} isn't declared`);
     return compileColour(parseOne(text), at);
   }
-  if ((node.name === "oklch" || node.name === "color") && node.args.length === 1) {
-    let parts = node.args[0]!;
-    let origin: Node | undefined;
-    const first = parts[0];
-    if (first?.kind === "word" && first.text === "from") {
-      origin = parts[1];
-      if (!origin) throw new Error(`${node.name}(from) names no colour`);
-      parts = parts.slice(2);
-    }
-    let space: Space = "oklch";
-    if (node.name === "color") {
-      const named = parts[0];
-      if (named?.kind !== "word" || !Object.hasOwn(CHANNELS, named.text)) throw new Error("color() in a space this test doesn't read");
-      space = named.text as Space;
-      parts = parts.slice(1);
-    }
-    if (parts.length !== 3) throw new Error(`${node.name}() takes three channels, not ${parts.length}`);
-    const [p, q, r] = parts.map((part) => compileNumber(part, origin ? CHANNELS[space] : [], at.numbers)) as [Channel, Channel, Channel];
+  if (node.name === "oklch" || node.name === "color") {
+    // An alpha isn't painted: contrast is measured on opaque colours.
+    const { origin, space, channels: written } = colourParts(node);
+    const [p, q, r] = written.map((part) => compileNumber(part, origin ? CHANNELS[space] : [], at.numbers)) as [Channel, Channel, Channel];
     const out = FROM[space];
     if (!origin) {
       const value = out([p([0, 0, 0]), q([0, 0, 0]), r([0, 0, 0])]);
@@ -311,6 +321,35 @@ function compileColour(node: Node, at: Context): Paint {
   throw new Error(`${node.name}() isn't read as a colour`);
 }
 
+/** A colour function's parts: oklch([from <origin>] l c h [/ alpha]) or color([from <origin>] <space> 1 2 3 [/ alpha]). */
+function colourParts(node: Call): { origin: Node | undefined; space: Space; channels: [Node, Node, Node]; alpha: Node | undefined } {
+  if ((node.name !== "oklch" && node.name !== "color") || node.args.length !== 1) throw new Error(`${node.name}() isn't read as a colour`);
+  let parts = node.args[0]!;
+  let origin: Node | undefined;
+  const first = parts[0];
+  if (first?.kind === "word" && first.text === "from") {
+    origin = parts[1];
+    if (!origin) throw new Error(`${node.name}(from) names no colour`);
+    parts = parts.slice(2);
+  }
+  let space: Space = "oklch";
+  if (node.name === "color") {
+    const named = parts[0];
+    if (named?.kind !== "word" || !Object.hasOwn(CHANNELS, named.text)) throw new Error("color() in a space this test doesn't read");
+    space = named.text as Space;
+    parts = parts.slice(1);
+  }
+  let alpha: Node | undefined;
+  const slash = parts.findIndex((part) => part.kind === "word" && part.text === "/");
+  if (slash >= 0) {
+    alpha = only(parts.slice(slash + 1), `${node.name}()'s alpha`);
+    parts = parts.slice(0, slash);
+  }
+  const [p, q, r] = parts;
+  if (parts.length !== 3 || !p || !q || !r) throw new Error(`${node.name}() takes three channels, not ${parts.length}`);
+  return { origin, space, channels: [p, q, r], alpha };
+}
+
 /** A relative colour's origin, in the space it's read in. */
 function compileOrigin(node: Node, space: Space, at: Context): (seeds: Seeds) => Vec3 {
   if (node.kind === "call" && node.name === "var") {
@@ -322,19 +361,58 @@ function compileOrigin(node: Node, space: Space, at: Context): (seeds: Seeds) =>
   return (seeds) => to(paint(seeds));
 }
 
+/**
+ * A colour's alpha when every seed's is `seed`. A relative colour keeps its origin's unless it gives its own after a
+ * slash; an alpha that reads the origin's channels isn't read.
+ */
+function alphaOf(node: Node, at: Context, seed: number): number {
+  if (node.kind === "word" && node.text.startsWith("#")) {
+    hexToLinear(node.text); // refuses a hex that isn't opaque
+    return 1;
+  }
+  if (node.kind !== "call") throw new Error(`can't read ${JSON.stringify(node)} as a colour`);
+  if (node.name === "light-dark" && node.args.length === 2) {
+    return alphaOf(only(node.args[at.scheme === "light" ? 0 : 1], "light-dark()"), at, seed);
+  }
+  if (node.name === "var") {
+    const { name } = varName(node);
+    if (at.seeds.has(name)) return seed;
+    const text = at.colours.get(name);
+    if (text === undefined) throw new Error(`${name} isn't declared`);
+    return alphaOf(parseOne(text), at, seed);
+  }
+  const { origin, alpha } = colourParts(node);
+  if (alpha) return clip(compileNumber(alpha, [], at.numbers)([0, 0, 0]));
+  return origin ? alphaOf(origin, at, seed) : 1;
+}
+
 // The file.
 
+/** One rule's custom properties, as written. */
+interface Block {
+  values: Map<string, string>;
+  /** Those declared `!important`: postcss keeps that apart from the value. */
+  important: Set<string>;
+  /** The line the rule starts on: of two rules that tie on selector, the later wins. */
+  line: number;
+}
+
 interface Sheet {
+  /**
+   * Every rule the tests read: the plain theme, the products of the levers, the derived roles, the seeds a browser that
+   * can't derive keeps (pinned), forced colours, and what prefers-contrast: more sets.
+   */
+  blocks: Record<"plain" | "products" | "derived" | "pinned" | "forced" | "more", Block>;
   /** The plain theme: the seeds' defaults and every role as a literal. */
   plain: Map<string, string>;
   /** What every scope resolves outside any condition: the products of the levers. */
   products: Map<string, string>;
   /** The derived roles, in the block where relative colour computes. */
   derived: Map<string, string>;
-  /** The seeds a browser that can't derive keeps. */
-  pinned: Map<string, string>;
   /** What prefers-contrast: more sets. */
   more: Map<string, string>;
+  /** The two @supports conditions: where the roles are derived, and where they can't be. */
+  conditions: { derive: string; fallback: string };
   /** Each registered lever's initial value. */
   levers: Map<string, number>;
   /** What the plain theme declares and the derived block doesn't: the seeds, each a family's fill. */
@@ -348,13 +426,17 @@ function readSheet(): Sheet {
     assert.equal(found.length, 1, `one @${name} block`);
     return found[0]!;
   };
-  const rule = (container: { nodes: ChildNode[] | undefined }, ...selectors: string[]): Map<string, string> => {
+  const rule = (container: { nodes: ChildNode[] | undefined }, ...selectors: string[]): Block => {
     const found = (container.nodes ?? []).filter(
       (node): node is Rule => node.type === "rule" && node.selectors.map((s) => s.trim()).join(",") === selectors.join(","),
     );
     assert.equal(found.length, 1, `one ${selectors.join(", ")} rule`);
-    const out = new Map<string, string>();
-    for (const child of found[0]!.nodes) if (child.type === "decl" && child.prop.startsWith("--")) out.set(child.prop, child.value);
+    const out: Block = { values: new Map(), important: new Set(), line: found[0]!.source?.start?.line ?? Number.NaN };
+    for (const child of found[0]!.nodes) {
+      if (child.type !== "decl" || !child.prop.startsWith("--")) continue;
+      out.values.set(child.prop, child.value);
+      if (child.important) out.important.add(child.prop);
+    }
     return out;
   };
   const levers = new Map<string, number>();
@@ -365,16 +447,25 @@ function readSheet(): Sheet {
     assert.ok(Number.isFinite(initial), `${at.params} has a number for its initial value`);
     levers.set(at.params.trim(), initial);
   });
-  const plain = rule(sheet, ":root");
-  const derived = rule(block("supports", (text) => !/^\s*not\b/i.test(text)), ":root", "[data-scope]");
-  return {
-    plain,
+  const derive = block("supports", (text) => !/^\s*not\b/i.test(text));
+  const fallback = block("supports", (text) => /^\s*not\b/i.test(text));
+  const blocks = {
+    plain: rule(sheet, ":root"),
     products: rule(sheet, ":root", "[data-scope]"),
-    derived,
-    pinned: rule(block("supports", (text) => /^\s*not\b/i.test(text)), ":root", "[data-scope]"),
+    derived: rule(derive, ":root", "[data-scope]"),
+    pinned: rule(fallback, ":root", "[data-scope]"),
+    forced: rule(block("media", (text) => /forced-colors:\s*active/.test(text)), ":root", "[data-scope]"),
     more: rule(block("media", (text) => /prefers-contrast:\s*more/.test(text)), ":root"),
+  };
+  return {
+    blocks,
+    plain: blocks.plain.values,
+    products: blocks.products.values,
+    derived: blocks.derived.values,
+    more: blocks.more.values,
+    conditions: { derive: derive.params, fallback: fallback.params },
     levers,
-    seeds: [...plain.keys()].filter((name) => !derived.has(name)),
+    seeds: [...blocks.plain.values.keys()].filter((name) => !blocks.derived.values.has(name)),
   };
 }
 
@@ -630,7 +721,7 @@ test("an on-colour is white or black, never a grey between: bisecting to each fl
   }
 });
 
-test("the plain theme is what the roles derive from the default seeds, and a browser that can't derive keeps those seeds", () => {
+test("the plain theme is what the roles derive from the default seeds, and exactly where the roles can't be derived, a browser keeps those seeds", () => {
   const read = readSheet();
   const roles = [...read.plain.keys()].filter((name) => !read.seeds.includes(name));
   assert.deepEqual([...roles].sort(), [...read.derived.keys()].sort(), "the plain theme holds every derived role");
@@ -642,12 +733,76 @@ test("the plain theme is what the roles derive from the default seeds, and a bro
     for (const name of roles) {
       const plain = compileColour(parseOne(read.plain.get(name)!), literal)({});
       const derived = compileColour(parseOne(read.derived.get(name)!), derive)(defaults);
+      // In linear light. The test's own round trip through OKLab leaves a grey seed a chroma near 4e-8, which the slide
+      // (c / 0.08) carries to at most about 4e-7 here; a step of 0.001 in a literal's lightness moves the darkest, 0.14,
+      // by 6e-5. 1e-6 sits between.
       assert.ok(
-        plain.every((channel, i) => Math.abs(channel - derived[i]!) < 1e-3),
+        plain.every((channel, i) => Math.abs(channel - derived[i]!) < 1e-6),
         `${scheme} ${name}: the plain theme's ${asOklch(plain)}, derived ${asOklch(derived)}`,
       );
     }
   }
   const tidy = (text: string | undefined) => text?.replace(/\s+/g, " ").trim();
-  for (const name of read.seeds) assert.equal(tidy(read.pinned.get(name)), tidy(read.plain.get(name)), `${name} where roles can't be derived`);
+  const pinned = read.blocks.pinned.values;
+  for (const name of read.seeds) assert.equal(tidy(pinned.get(name)), tidy(read.plain.get(name)), `${name} where roles can't be derived`);
+  assert.equal(read.conditions.fallback, `not ${read.conditions.derive}`, "the seeds are pinned exactly where the roles aren't derived");
+});
+
+test("`!important` stands on the seeds where the package's must beat a site's own, and nowhere else", () => {
+  const read = readSheet();
+  // Where roles can't be derived, a site's seed would meet on-colours and text chosen for the package's; under forced
+  // colours, an on-colour paired with a system colour.
+  const pinning = new Set(["pinned", "forced"]);
+  for (const [name, block] of Object.entries(read.blocks)) {
+    assert.deepEqual([...block.important].sort(), pinning.has(name) ? [...read.seeds].sort() : [], `!important in the ${name} block`);
+  }
+});
+
+/** CSS Color 4's system colours, and the text colour paired with each background among them. */
+const SYSTEM_COLOURS = [
+  "AccentColor", "AccentColorText", "ActiveText", "ButtonBorder", "ButtonFace", "ButtonText", "Canvas", "CanvasText", "Field",
+  "FieldText", "GrayText", "Highlight", "HighlightText", "LinkText", "Mark", "MarkText", "SelectedItem", "SelectedItemText",
+  "VisitedText",
+];
+const SYSTEM_TEXT: Readonly<Record<string, string>> = {
+  AccentColor: "AccentColorText",
+  ButtonFace: "ButtonText",
+  Canvas: "CanvasText",
+  Field: "FieldText",
+  Highlight: "HighlightText",
+  Mark: "MarkText",
+  SelectedItem: "SelectedItemText",
+};
+
+test("under forced colours every seed and role is a system colour, each on-colour its fill's own text, in a block that wins a tie with each block above it", () => {
+  const read = readSheet();
+  const { forced } = read.blocks;
+  const system = (value: string | undefined) => SYSTEM_COLOURS.find((name) => name.toLowerCase() === value?.trim().toLowerCase());
+  assert.deepEqual([...forced.values.keys()].sort(), [...read.seeds, ...read.derived.keys()].sort(), "forced colours set every seed and role");
+  for (const [name, value] of forced.values) assert.ok(system(value), `${name}: ${value} is a system colour`);
+  for (const pair of promisedPairs(read).filter((p) => p.text.startsWith("--on-"))) {
+    const fill = system(forced.values.get(pair.on));
+    assert.equal(system(forced.values.get(pair.text)), fill && SYSTEM_TEXT[fill], `${pair.text} on ${pair.on} is ${fill}'s own text colour`);
+  }
+  for (const above of ["plain", "derived", "pinned"] as const) {
+    assert.ok(forced.line > read.blocks[above].line, `forced colours come after the ${above} block, so they win a tie with it`);
+  }
+});
+
+test("a value is read as CSS reads it: math only inside calc(), min(), max() and clamp(), and a slash before an alpha", () => {
+  for (const text of ["oklch(from var(--brand) 0.985 - 0.1 c h)", "oklch(from var(--brand) l c * 2 h)", "oklch(from var(--brand) (l) c h)"]) {
+    assert.throws(() => parse(text), /outside calc\(\), min\(\), max\(\) and clamp\(\)/, text);
+  }
+  const colour = parseOne("oklch(from var(--brand) calc(0.985 - 0.1) min(c * 2, 0.4) h / 1)");
+  if (colour.kind !== "call") throw new Error("oklch() reads as a function");
+  assert.deepEqual(colourParts(colour).alpha, { kind: "number", value: 1 });
+});
+
+test("every derived role is opaque, from a translucent seed too", () => {
+  const read = readSheet();
+  const numbers = numbersFor(read, {});
+  for (const scheme of SCHEMES) {
+    const at: Context = { scheme, numbers, seeds: new Set(read.seeds), colours: read.derived };
+    for (const [name, text] of read.derived) assert.equal(alphaOf(parseOne(text), at, 0.5), 1, `${scheme} ${name} from seeds at alpha 0.5`);
+  }
 });
