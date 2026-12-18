@@ -112,7 +112,9 @@ type Seeds = Readonly<Record<string, Seed>>;
 
 const seedOf = (linear: Vec3): Seed => ({ linear, oklch: TO.oklch(linear), srgb: TO.srgb(linear), "xyz-d65": TO["xyz-d65"](linear) });
 
-// Reading a value: a function holds comma-separated groups of space-separated components; math is calc()'s grammar.
+// Reading a value: a function holds comma-separated groups of space-separated components. As in CSS, + - * / and ( ) are
+// math only inside calc(), min(), max() and clamp(); outside them a slash parts a colour's channels from its alpha, and
+// anything else is refused.
 
 type Node =
   | { kind: "number"; value: number }
@@ -150,6 +152,9 @@ function tokenize(text: string): Token[] {
   return out;
 }
 
+/** The math functions: inside them, and only there, + - * / and ( ) are calc()'s grammar. */
+const MATH = new Set(["calc", "min", "max", "clamp"]);
+
 function parse(text: string): Node[] {
   const tokens = tokenize(text);
   let i = 0;
@@ -159,21 +164,37 @@ function parse(text: string): Node[] {
     if (!token) throw new Error(`${JSON.stringify(text)} ends early`);
     return token;
   };
-  const primary = (): Node => {
-    const token = next();
+  const call = (name: string): Call => {
+    const args: Node[][] = [[]];
+    while (peek() !== ")") {
+      if (peek() === ",") {
+        next();
+        args.push([]);
+      } else args.at(-1)!.push(MATH.has(name) ? sum() : component());
+    }
+    next();
+    return { kind: "call", name, args };
+  };
+  /** A number, a hex colour, a word or a function, inside math or out. */
+  const operand = (token: Token): Node | undefined => {
     if (token.type === "number") return { kind: "number", value: Number(token.text) };
     if (token.type === "hash" || token.type === "word") return { kind: "word", text: token.text };
-    if (token.type === "function") {
-      const args: Node[][] = [[]];
-      while (peek() !== ")") {
-        if (peek() === ",") {
-          next();
-          args.push([]);
-        } else args.at(-1)!.push(sum());
-      }
-      next();
-      return { kind: "call", name: token.text.toLowerCase(), args };
-    }
+    if (token.type === "function") return call(token.text.toLowerCase());
+    return undefined;
+  };
+  /** A component outside math: an operand, or the slash before a colour's alpha, kept as a word. */
+  const component = (): Node => {
+    const token = next();
+    const node = operand(token);
+    if (node) return node;
+    if (token.text === "/") return { kind: "word", text: "/" };
+    if (/^[-+*(]$/.test(token.text)) throw new Error(`${token.text} outside calc(), min(), max() and clamp() in ${JSON.stringify(text)}`);
+    throw new Error(`an unexpected ${token.text} in ${JSON.stringify(text)}`);
+  };
+  const primary = (): Node => {
+    const token = next();
+    const node = operand(token);
+    if (node) return node;
     if (token.text === "(") {
       const inner = sum();
       if (next().text !== ")") throw new Error(`an unclosed ( in ${JSON.stringify(text)}`);
@@ -192,7 +213,7 @@ function parse(text: string): Node[] {
     return left;
   };
   const nodes: Node[] = [];
-  while (i < tokens.length) nodes.push(sum());
+  while (i < tokens.length) nodes.push(component());
   return nodes;
 }
 
@@ -279,24 +300,10 @@ function compileColour(node: Node, at: Context): Paint {
     if (text === undefined) throw new Error(`${name} isn't declared`);
     return compileColour(parseOne(text), at);
   }
-  if ((node.name === "oklch" || node.name === "color") && node.args.length === 1) {
-    let parts = node.args[0]!;
-    let origin: Node | undefined;
-    const first = parts[0];
-    if (first?.kind === "word" && first.text === "from") {
-      origin = parts[1];
-      if (!origin) throw new Error(`${node.name}(from) names no colour`);
-      parts = parts.slice(2);
-    }
-    let space: Space = "oklch";
-    if (node.name === "color") {
-      const named = parts[0];
-      if (named?.kind !== "word" || !Object.hasOwn(CHANNELS, named.text)) throw new Error("color() in a space this test doesn't read");
-      space = named.text as Space;
-      parts = parts.slice(1);
-    }
-    if (parts.length !== 3) throw new Error(`${node.name}() takes three channels, not ${parts.length}`);
-    const [p, q, r] = parts.map((part) => compileNumber(part, origin ? CHANNELS[space] : [], at.numbers)) as [Channel, Channel, Channel];
+  if (node.name === "oklch" || node.name === "color") {
+    // An alpha isn't painted: contrast is measured on opaque colours.
+    const { origin, space, channels: written } = colourParts(node);
+    const [p, q, r] = written.map((part) => compileNumber(part, origin ? CHANNELS[space] : [], at.numbers)) as [Channel, Channel, Channel];
     const out = FROM[space];
     if (!origin) {
       const value = out([p([0, 0, 0]), q([0, 0, 0]), r([0, 0, 0])]);
@@ -309,6 +316,35 @@ function compileColour(node: Node, at: Context): Paint {
     };
   }
   throw new Error(`${node.name}() isn't read as a colour`);
+}
+
+/** A colour function's parts: oklch([from <origin>] l c h [/ alpha]) or color([from <origin>] <space> 1 2 3 [/ alpha]). */
+function colourParts(node: Call): { origin: Node | undefined; space: Space; channels: [Node, Node, Node]; alpha: Node | undefined } {
+  if ((node.name !== "oklch" && node.name !== "color") || node.args.length !== 1) throw new Error(`${node.name}() isn't read as a colour`);
+  let parts = node.args[0]!;
+  let origin: Node | undefined;
+  const first = parts[0];
+  if (first?.kind === "word" && first.text === "from") {
+    origin = parts[1];
+    if (!origin) throw new Error(`${node.name}(from) names no colour`);
+    parts = parts.slice(2);
+  }
+  let space: Space = "oklch";
+  if (node.name === "color") {
+    const named = parts[0];
+    if (named?.kind !== "word" || !Object.hasOwn(CHANNELS, named.text)) throw new Error("color() in a space this test doesn't read");
+    space = named.text as Space;
+    parts = parts.slice(1);
+  }
+  let alpha: Node | undefined;
+  const slash = parts.findIndex((part) => part.kind === "word" && part.text === "/");
+  if (slash >= 0) {
+    alpha = only(parts.slice(slash + 1), `${node.name}()'s alpha`);
+    parts = parts.slice(0, slash);
+  }
+  const [p, q, r] = parts;
+  if (parts.length !== 3 || !p || !q || !r) throw new Error(`${node.name}() takes three channels, not ${parts.length}`);
+  return { origin, space, channels: [p, q, r], alpha };
 }
 
 /** A relative colour's origin, in the space it's read in. */
@@ -650,4 +686,13 @@ test("the plain theme is what the roles derive from the default seeds, and a bro
   }
   const tidy = (text: string | undefined) => text?.replace(/\s+/g, " ").trim();
   for (const name of read.seeds) assert.equal(tidy(read.pinned.get(name)), tidy(read.plain.get(name)), `${name} where roles can't be derived`);
+});
+
+test("a value is read as CSS reads it: math only inside calc(), min(), max() and clamp(), and a slash before an alpha", () => {
+  for (const text of ["oklch(from var(--brand) 0.985 - 0.1 c h)", "oklch(from var(--brand) l c * 2 h)", "oklch(from var(--brand) (l) c h)"]) {
+    assert.throws(() => parse(text), /outside calc\(\), min\(\), max\(\) and clamp\(\)/, text);
+  }
+  const colour = parseOne("oklch(from var(--brand) calc(0.985 - 0.1) min(c * 2, 0.4) h / 1)");
+  if (colour.kind !== "call") throw new Error("oklch() reads as a function");
+  assert.deepEqual(colourParts(colour).alpha, { kind: "number", value: 1 });
 });
