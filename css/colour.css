@@ -349,7 +349,8 @@
 
 /* Where the roles can't be derived, the seeds stay the package's: a site's brand would otherwise
    meet on-colours and text chosen for ink, and fail. `!important` is the one way a declaration in
-   this file's layer beats a site's own seed, and it applies only in a browser that can't derive. */
+   this file's layer beats a site's own seed, and this block applies only in a browser that can't
+   derive. */
 @supports not (color: oklch(from light-dark(red, blue) l c calc(h + 1))) {
   :root,
   [data-scope] {
@@ -371,7 +372,9 @@
 /* Forced colours. The browser already forces color, background-color, border-color, outline-color,
    fill and stroke to the reader's palette and drops box-shadow; mapping the roles to system colours
    carries that palette into anything else that reads them. A focus ring has to be an outline here,
-   since a shadow ring disappears. */
+   since a shadow ring disappears. The seeds are `!important`, as the fallback's are, so a site's own
+   give way and each fill meets the on-colour paired with it; coming later in the file, they beat the
+   fallback's too. */
 @media (forced-colors: active) {
   :root,
   [data-scope] {
@@ -384,24 +387,24 @@
     --line-strong: ButtonBorder;
     --focus: Highlight;
 
-    --brand: Highlight;
+    --brand: Highlight !important;
     --on-brand: HighlightText;
     --fg-brand: LinkText;
     --brand-muted: Canvas;
 
-    --success: Canvas;
+    --success: Canvas !important;
     --on-success: CanvasText;
     --fg-success: CanvasText;
     --success-muted: Canvas;
-    --warning: Canvas;
+    --warning: Canvas !important;
     --on-warning: CanvasText;
     --fg-warning: CanvasText;
     --warning-muted: Canvas;
-    --danger: Canvas;
+    --danger: Canvas !important;
     --on-danger: CanvasText;
     --fg-danger: CanvasText;
     --danger-muted: Canvas;
-    --info: Canvas;
+    --info: Canvas !important;
     --on-info: CanvasText;
     --fg-info: CanvasText;
     --info-muted: Canvas;

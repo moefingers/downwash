@@ -390,14 +390,16 @@ interface Block {
   values: Map<string, string>;
   /** Those declared `!important`: postcss keeps that apart from the value. */
   important: Set<string>;
+  /** The line the rule starts on: of two rules that tie on selector, the later wins. */
+  line: number;
 }
 
 interface Sheet {
   /**
    * Every rule the tests read: the plain theme, the products of the levers, the derived roles, the seeds a browser that
-   * can't derive keeps (pinned), and what prefers-contrast: more sets.
+   * can't derive keeps (pinned), forced colours, and what prefers-contrast: more sets.
    */
-  blocks: Record<"plain" | "products" | "derived" | "pinned" | "more", Block>;
+  blocks: Record<"plain" | "products" | "derived" | "pinned" | "forced" | "more", Block>;
   /** The plain theme: the seeds' defaults and every role as a literal. */
   plain: Map<string, string>;
   /** What every scope resolves outside any condition: the products of the levers. */
@@ -426,7 +428,7 @@ function readSheet(): Sheet {
       (node): node is Rule => node.type === "rule" && node.selectors.map((s) => s.trim()).join(",") === selectors.join(","),
     );
     assert.equal(found.length, 1, `one ${selectors.join(", ")} rule`);
-    const out: Block = { values: new Map(), important: new Set() };
+    const out: Block = { values: new Map(), important: new Set(), line: found[0]!.source?.start?.line ?? Number.NaN };
     for (const child of found[0]!.nodes) {
       if (child.type !== "decl" || !child.prop.startsWith("--")) continue;
       out.values.set(child.prop, child.value);
@@ -449,6 +451,7 @@ function readSheet(): Sheet {
     products: rule(sheet, ":root", "[data-scope]"),
     derived: rule(derive, ":root", "[data-scope]"),
     pinned: rule(fallback, ":root", "[data-scope]"),
+    forced: rule(block("media", (text) => /forced-colors:\s*active/.test(text)), ":root", "[data-scope]"),
     more: rule(block("media", (text) => /prefers-contrast:\s*more/.test(text)), ":root"),
   };
   return {
@@ -741,10 +744,42 @@ test("the plain theme is what the roles derive from the default seeds, and exact
 
 test("`!important` stands on the seeds where the package's must beat a site's own, and nowhere else", () => {
   const read = readSheet();
-  // Where roles can't be derived, a site's seed would meet on-colours and text chosen for the package's.
-  const pinning = new Set(["pinned"]);
+  // Where roles can't be derived, a site's seed would meet on-colours and text chosen for the package's; under forced
+  // colours, an on-colour paired with a system colour.
+  const pinning = new Set(["pinned", "forced"]);
   for (const [name, block] of Object.entries(read.blocks)) {
     assert.deepEqual([...block.important].sort(), pinning.has(name) ? [...read.seeds].sort() : [], `!important in the ${name} block`);
+  }
+});
+
+/** CSS Color 4's system colours, and the text colour paired with each background among them. */
+const SYSTEM_COLOURS = [
+  "AccentColor", "AccentColorText", "ActiveText", "ButtonBorder", "ButtonFace", "ButtonText", "Canvas", "CanvasText", "Field",
+  "FieldText", "GrayText", "Highlight", "HighlightText", "LinkText", "Mark", "MarkText", "SelectedItem", "SelectedItemText",
+  "VisitedText",
+];
+const SYSTEM_TEXT: Readonly<Record<string, string>> = {
+  AccentColor: "AccentColorText",
+  ButtonFace: "ButtonText",
+  Canvas: "CanvasText",
+  Field: "FieldText",
+  Highlight: "HighlightText",
+  Mark: "MarkText",
+  SelectedItem: "SelectedItemText",
+};
+
+test("under forced colours every seed and role is a system colour, each on-colour its fill's own text, in a block that wins a tie with each block above it", () => {
+  const read = readSheet();
+  const { forced } = read.blocks;
+  const system = (value: string | undefined) => SYSTEM_COLOURS.find((name) => name.toLowerCase() === value?.trim().toLowerCase());
+  assert.deepEqual([...forced.values.keys()].sort(), [...read.seeds, ...read.derived.keys()].sort(), "forced colours set every seed and role");
+  for (const [name, value] of forced.values) assert.ok(system(value), `${name}: ${value} is a system colour`);
+  for (const pair of promisedPairs(read).filter((p) => p.text.startsWith("--on-"))) {
+    const fill = system(forced.values.get(pair.on));
+    assert.equal(system(forced.values.get(pair.text)), fill && SYSTEM_TEXT[fill], `${pair.text} on ${pair.on} is ${fill}'s own text colour`);
+  }
+  for (const above of ["plain", "derived", "pinned"] as const) {
+    assert.ok(forced.line > read.blocks[above].line, `forced colours come after the ${above} block, so they win a tie with it`);
   }
 });
 
