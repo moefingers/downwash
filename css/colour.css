@@ -1,0 +1,407 @@
+/*
+  Downwash colour: roles derived from one colour, the brand. Opt-in, outside tokens.css:
+    @import "downwash/colour.css" layer(tokens);
+
+    :root { --brand: #0b5fff; }                    brands the whole site
+    [data-tenant="harbour"] { --brand: #0d9488; }  a brand of its own, on an element with data-scope
+
+  A stylesheet reads roles, never the ladder's numbers:
+
+    .button { background-color: var(--brand); color: var(--on-brand); }
+    .link { color: var(--fg-brand); }
+    .notice { background-color: var(--warning-muted); color: var(--fg); }
+
+  The first word of a role says what it paints: surface (a background that holds content), fg (text
+  and icons), line (borders, dividers, rings). A fill is named by its family. on-X is the text on
+  fill X, fg-X is the family's colour for text on any surface, and X-muted is a tinted fill that
+  holds fg, fg-muted and fg-X.
+
+    --surface  --surface-raised  --surface-sunken
+    --fg  --fg-muted
+    --line  --line-strong  --focus
+    --brand    --on-brand    --fg-brand    --brand-muted
+    --success  --on-success  --fg-success  --success-muted
+    --warning  --on-warning  --fg-warning  --warning-muted
+    --danger   --on-danger   --fg-danger   --danger-muted
+    --info     --on-info     --fg-info     --info-muted
+
+  What each promises by WCAG 2.x, for any opaque seed inside sRGB, at a contrast scale of 1 or more
+  and a chroma scale of 1 or less:
+    fg, fg-muted and every fg-X on every surface and every X-muted    4.5:1
+    on-X on X                                                         4.5:1 (4.58:1 or more)
+    line-strong and focus on every surface                            3:1
+  Not promised: --line, which is decoration, and a fill against a surface. A brand taken as given
+  can vanish against the surface in one scheme; a seed per scheme cures it:
+    :root { --brand: light-dark(#0b5fff, #6ea8ff); }
+
+  The seeds are --brand, --success, --warning, --danger and --info. Each takes any <color>, a
+  light-dark() pair included. A fill is its seed exactly as given; every other role in the family is
+  derived from it. --brand starts as ink, near-black in light and near-white in dark, so a site that
+  sets nothing is finished in greys. The defaults live on :root alone: a default on [data-scope]
+  would reset a brand at every scope.
+
+  Light and dark: every role holds both values in light-dark(), switched by color-scheme. A subtree
+  takes the other scheme with `color-scheme: dark` and needs no data-scope, because a role is an
+  unregistered custom property: its light-dark() is chosen on the element that paints it. This file
+  owns no theme attribute; a site's own is one line:
+    .dark { color-scheme: dark; }
+
+  The levers have the shape of the size levers, final = token × app × scope:
+    --app-chroma, --scope-chroma        scale the chroma of every derived role
+    --app-contrast, --scope-contrast    scale each role's lightness distance from the surface
+    --reader-contrast                   set from prefers-contrast: more, so an app's lever can't erase it
+    --neutral-tint                      how much of the brand's chroma the greys carry; 0, plain grey
+  The chroma levers reach the derived roles, not the fills: a fill is its seed as given, so a region
+  that greys its buttons sets its seeds. A seed or a lever set below :root needs data-scope, as a
+  size lever does: a custom property resolves where it's declared. `downwash check scopes` refuses a
+  --scope-* lever set without it; it doesn't read seeds.
+
+  A colour off the roles keeps its levers through the products:
+    color: oklch(0.7 calc(0.15 * var(--chroma-scale)) 80);
+*/
+
+/* Registered, so a bad value falls back instead of breaking every role, and a lever can animate.
+   Only the numbers are registered: a seed or a role registered as <color> would compute where it's
+   declared, and a nested color-scheme would no longer flip it. */
+@property --app-chroma {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --scope-chroma {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --app-contrast {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --scope-contrast {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --reader-contrast {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+@property --neutral-tint {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+/* The products, resolved once per scope, as --pad-scale is. */
+:root,
+[data-scope] {
+  --chroma-scale: calc(var(--app-chroma, 1) * var(--scope-chroma, 1));
+  --contrast-scale: calc(var(--app-contrast, 1) * var(--scope-contrast, 1) * var(--reader-contrast, 1));
+}
+
+/* The plain theme: every role as a literal, in both schemes. Each value is what the derived roles
+   below compute for the default seeds, so a browser that can't derive shows the same unbranded site.
+   Below light-dark() a role is invalid where it's read, and the page falls to the browser's own
+   colours. */
+:root {
+  color-scheme: light dark;
+
+  /* The seeds. */
+  --brand: light-dark(oklch(0.21 0 0), oklch(0.95 0 0));
+  --success: oklch(0.52 0.14 150);
+  --warning: oklch(0.84 0.17 85);
+  --danger: oklch(0.55 0.21 27);
+  --info: oklch(0.53 0.16 255);
+
+  /* Greys. */
+  --surface: light-dark(oklch(0.985 0 0), oklch(0.17 0 0));
+  --surface-raised: light-dark(oklch(1 0 0), oklch(0.21 0 0));
+  --surface-sunken: light-dark(oklch(0.955 0 0), oklch(0.14 0 0));
+  --fg: light-dark(oklch(0.21 0 0), oklch(0.95 0 0));
+  --fg-muted: light-dark(oklch(0.5 0 0), oklch(0.78 0 0));
+  --line: light-dark(oklch(0.9 0 0), oklch(0.3 0 0));
+  --line-strong: light-dark(oklch(0.6 0 0), oklch(0.56 0 0));
+  --focus: light-dark(oklch(0.21 0 0), oklch(0.95 0 0));
+
+  /* The families. */
+  --on-brand: light-dark(#fff, #000);
+  --fg-brand: light-dark(oklch(0.21 0 0), oklch(0.95 0 0));
+  --brand-muted: light-dark(oklch(0.955 0 0), oklch(0.27 0 0));
+
+  --on-success: #fff;
+  --fg-success: light-dark(oklch(0.48 0.14 150), oklch(0.78 0.112 150));
+  --success-muted: light-dark(oklch(0.955 0.035 150), oklch(0.27 0.056 150));
+
+  --on-warning: #000;
+  --fg-warning: light-dark(oklch(0.48 0.15 85), oklch(0.78 0.136 85));
+  --warning-muted: light-dark(oklch(0.955 0.035 85), oklch(0.27 0.06 85));
+
+  --on-danger: #fff;
+  --fg-danger: light-dark(oklch(0.48 0.15 27), oklch(0.78 0.16 27));
+  --danger-muted: light-dark(oklch(0.955 0.035 27), oklch(0.27 0.06 27));
+
+  --on-info: #fff;
+  --fg-info: light-dark(oklch(0.48 0.15 255), oklch(0.78 0.128 255));
+  --info-muted: light-dark(oklch(0.955 0.035 255), oklch(0.27 0.06 255));
+}
+
+/*
+  The derived roles. A browser takes them only where relative colour computes by the current spec
+  and takes light-dark() as its origin. The test fails where either doesn't hold: `calc(h + 1)` is
+  invalid where h is an angle (Safari 16.4 to 17.6 follow that older draft), and light-dark() is
+  missing below Chrome 123, which also leaves out Chrome 119 to 121, whose lightness channel runs
+  0 to 100. Those browsers keep the literals above.
+
+  How each role is derived:
+  - Greys sit at fixed lightnesses. Text and lines are a distance from the surface, times the
+    contrast scale; they carry the brand's hue only as far as --neutral-tint lets them, capped.
+  - fg-X and focus sit at a fixed lightness in their seed's hue, with the chroma capped so the colour
+    stays near sRGB: a yellow seed gives amber-brown text in light and pale gold in dark. As a seed's
+    chroma falls to zero the lightness slides to --fg's, so an ink or grey seed gives ink text, not a
+    muted grey.
+  - X-muted sits at a fixed lightness near the surface with a share of its seed's chroma, so the text
+    it holds keeps its ratio whatever the seed's own lightness.
+  - on-X is white or black, whichever gives the higher ratio: white below luminance 0.17913, where
+    both give 4.58:1, black above it. The luminance is read on the seed as an sRGB screen paints it,
+    each channel clipped. The factor that turns the distance from 0.17913 into white or black is
+    1e17, so no luminance a browser holds, in single or double precision, lands on a grey between
+    them. No OKLCH lightness threshold can promise 4.5:1 for every colour: #008c00 sits at L 0.555
+    and needs black, #5b5bff at L 0.573 and needs white. on-X needs no light-dark() of its own: it
+    follows its seed, which may be a pair.
+*/
+@supports (color: oklch(from light-dark(red, blue) l c calc(h + 1))) {
+  :root,
+  [data-scope] {
+    /* Greys. */
+    --surface: light-dark(
+      oklch(from var(--brand) 0.985 calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h),
+      oklch(from var(--brand) 0.17 calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h)
+    );
+    --surface-raised: light-dark(
+      oklch(from var(--brand) 1 calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h),
+      oklch(from var(--brand) 0.21 calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h)
+    );
+    --surface-sunken: light-dark(
+      oklch(from var(--brand) 0.955 calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h),
+      oklch(from var(--brand) 0.14 calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h)
+    );
+    --fg: light-dark(
+      oklch(
+        from var(--brand) clamp(0, 0.985 - 0.775 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--brand) clamp(0, 0.17 + 0.78 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h
+      )
+    );
+    --fg-muted: light-dark(
+      oklch(
+        from var(--brand) clamp(0, 0.985 - 0.485 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--brand) clamp(0, 0.17 + 0.61 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h
+      )
+    );
+    --line: light-dark(
+      oklch(
+        from var(--brand) clamp(0, 0.985 - 0.085 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--brand) clamp(0, 0.17 + 0.13 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h
+      )
+    );
+    --line-strong: light-dark(
+      oklch(
+        from var(--brand) clamp(0, 0.985 - 0.385 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.012) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--brand) clamp(0, 0.17 + 0.39 * var(--contrast-scale), 1)
+          calc(min(c * var(--neutral-tint), 0.03) * var(--chroma-scale)) h
+      )
+    );
+    --focus: light-dark(
+      oklch(
+        from var(--brand) clamp(0, 0.985 - (0.775 - 0.35 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.18) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--brand) clamp(0, 0.17 + (0.78 - 0.25 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.2) * var(--chroma-scale)) h
+      )
+    );
+
+    /* Brand. */
+    --on-brand: color(
+      from color(from var(--brand) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
+    );
+    --fg-brand: light-dark(
+      oklch(
+        from var(--brand) clamp(0, 0.985 - (0.775 - 0.27 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.15) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--brand) clamp(0, 0.17 + (0.78 - 0.17 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c * 0.8, 0.16) * var(--chroma-scale)) h
+      )
+    );
+    --brand-muted: light-dark(
+      oklch(from var(--brand) 0.955 calc(min(c * 0.3, 0.035) * var(--chroma-scale)) h),
+      oklch(from var(--brand) 0.27 calc(min(c * 0.4, 0.06) * var(--chroma-scale)) h)
+    );
+
+    /* Success, derived as the brand is. */
+    --on-success: color(
+      from color(from var(--success) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
+    );
+    --fg-success: light-dark(
+      oklch(
+        from var(--success) clamp(0, 0.985 - (0.775 - 0.27 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.15) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--success) clamp(0, 0.17 + (0.78 - 0.17 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c * 0.8, 0.16) * var(--chroma-scale)) h
+      )
+    );
+    --success-muted: light-dark(
+      oklch(from var(--success) 0.955 calc(min(c * 0.3, 0.035) * var(--chroma-scale)) h),
+      oklch(from var(--success) 0.27 calc(min(c * 0.4, 0.06) * var(--chroma-scale)) h)
+    );
+
+    /* Warning. A yellow fill is light, so its on-colour is black; its text is amber-brown in light. */
+    --on-warning: color(
+      from color(from var(--warning) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
+    );
+    --fg-warning: light-dark(
+      oklch(
+        from var(--warning) clamp(0, 0.985 - (0.775 - 0.27 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.15) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--warning) clamp(0, 0.17 + (0.78 - 0.17 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c * 0.8, 0.16) * var(--chroma-scale)) h
+      )
+    );
+    --warning-muted: light-dark(
+      oklch(from var(--warning) 0.955 calc(min(c * 0.3, 0.035) * var(--chroma-scale)) h),
+      oklch(from var(--warning) 0.27 calc(min(c * 0.4, 0.06) * var(--chroma-scale)) h)
+    );
+
+    /* Danger. */
+    --on-danger: color(
+      from color(from var(--danger) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
+    );
+    --fg-danger: light-dark(
+      oklch(
+        from var(--danger) clamp(0, 0.985 - (0.775 - 0.27 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.15) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--danger) clamp(0, 0.17 + (0.78 - 0.17 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c * 0.8, 0.16) * var(--chroma-scale)) h
+      )
+    );
+    --danger-muted: light-dark(
+      oklch(from var(--danger) 0.955 calc(min(c * 0.3, 0.035) * var(--chroma-scale)) h),
+      oklch(from var(--danger) 0.27 calc(min(c * 0.4, 0.06) * var(--chroma-scale)) h)
+    );
+
+    /* Info. */
+    --on-info: color(
+      from color(from var(--info) srgb clamp(0, r, 1) clamp(0, g, 1) clamp(0, b, 1)) xyz-d65
+        calc(0.95046 * clamp(0, (0.17913 - y) * 1e17, 1)) clamp(0, (0.17913 - y) * 1e17, 1)
+        calc(1.08906 * clamp(0, (0.17913 - y) * 1e17, 1))
+    );
+    --fg-info: light-dark(
+      oklch(
+        from var(--info) clamp(0, 0.985 - (0.775 - 0.27 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c, 0.15) * var(--chroma-scale)) h
+      ),
+      oklch(
+        from var(--info) clamp(0, 0.17 + (0.78 - 0.17 * min(1, c / 0.08)) * var(--contrast-scale), 1)
+          calc(min(c * 0.8, 0.16) * var(--chroma-scale)) h
+      )
+    );
+    --info-muted: light-dark(
+      oklch(from var(--info) 0.955 calc(min(c * 0.3, 0.035) * var(--chroma-scale)) h),
+      oklch(from var(--info) 0.27 calc(min(c * 0.4, 0.06) * var(--chroma-scale)) h)
+    );
+  }
+}
+
+/* Where the roles can't be derived, the seeds stay the package's: a site's brand would otherwise
+   meet on-colours and text chosen for ink, and fail. `!important` is the one way a declaration in
+   this file's layer beats a site's own seed, and it applies only in a browser that can't derive. */
+@supports not (color: oklch(from light-dark(red, blue) l c calc(h + 1))) {
+  :root,
+  [data-scope] {
+    --brand: light-dark(oklch(0.21 0 0), oklch(0.95 0 0)) !important;
+    --success: oklch(0.52 0.14 150) !important;
+    --warning: oklch(0.84 0.17 85) !important;
+    --danger: oklch(0.55 0.21 27) !important;
+    --info: oklch(0.53 0.16 255) !important;
+  }
+}
+
+/* The reader's own setting, a factor of its own beside the app's and the scope's. */
+@media (prefers-contrast: more) {
+  :root {
+    --reader-contrast: 1.15;
+  }
+}
+
+/* Forced colours. The browser already forces color, background-color, border-color, outline-color,
+   fill and stroke to the reader's palette and drops box-shadow; mapping the roles to system colours
+   carries that palette into anything else that reads them. A focus ring has to be an outline here,
+   since a shadow ring disappears. */
+@media (forced-colors: active) {
+  :root,
+  [data-scope] {
+    --surface: Canvas;
+    --surface-raised: Canvas;
+    --surface-sunken: Canvas;
+    --fg: CanvasText;
+    --fg-muted: CanvasText;
+    --line: GrayText;
+    --line-strong: ButtonBorder;
+    --focus: Highlight;
+
+    --brand: Highlight;
+    --on-brand: HighlightText;
+    --fg-brand: LinkText;
+    --brand-muted: Canvas;
+
+    --success: Canvas;
+    --on-success: CanvasText;
+    --fg-success: CanvasText;
+    --success-muted: Canvas;
+    --warning: Canvas;
+    --on-warning: CanvasText;
+    --fg-warning: CanvasText;
+    --warning-muted: Canvas;
+    --danger: Canvas;
+    --on-danger: CanvasText;
+    --fg-danger: CanvasText;
+    --danger-muted: Canvas;
+    --info: Canvas;
+    --on-info: CanvasText;
+    --fg-info: CanvasText;
+    --info-muted: Canvas;
+  }
+}
