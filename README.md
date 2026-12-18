@@ -335,7 +335,21 @@ Capture your pages before and after.
 
 ## A skill for AI coding agents
 
-The package ships `skills/downwash/SKILL.md`: a short guide an AI coding agent loads when it works on a site that uses downwash. It covers what to import, the tokens and levers, the colour roles, the checks and the migration, and the mistakes to avoid. Claude Code doesn't load skills from `node_modules`, so copy or link `node_modules/downwash/skills/downwash` into your project's `.claude/skills/`.
+The package ships `skills/downwash/SKILL.md`: a short guide an AI coding agent loads when it works on a site that uses downwash. It covers what to import, the tokens and levers, the colour roles, the checks and the migration, and the mistakes to avoid. Claude Code loads a project's skills from `.claude/skills/`, not from `node_modules`. Link the skill there, so it follows each upgrade:
+
+```bash
+mkdir -p .claude/skills
+ln -s ../../node_modules/downwash/skills/downwash .claude/skills/downwash
+```
+
+Or copy it, which goes stale at each upgrade:
+
+```bash
+mkdir -p .claude/skills
+cp -r node_modules/downwash/skills/downwash .claude/skills/
+```
+
+Nothing runs on install.
 
 ## Notes
 
