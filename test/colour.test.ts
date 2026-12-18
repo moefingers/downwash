@@ -730,8 +730,11 @@ test("the plain theme is what the roles derive from the default seeds, and exact
     for (const name of roles) {
       const plain = compileColour(parseOne(read.plain.get(name)!), literal)({});
       const derived = compileColour(parseOne(read.derived.get(name)!), derive)(defaults);
+      // In linear light. The test's own round trip through OKLab leaves a grey seed a chroma near 4e-8, which the slide
+      // (c / 0.08) carries to at most about 4e-7 here; a step of 0.001 in a literal's lightness moves the darkest, 0.14,
+      // by 6e-5. 1e-6 sits between.
       assert.ok(
-        plain.every((channel, i) => Math.abs(channel - derived[i]!) < 1e-3),
+        plain.every((channel, i) => Math.abs(channel - derived[i]!) < 1e-6),
         `${scheme} ${name}: the plain theme's ${asOklch(plain)}, derived ${asOklch(derived)}`,
       );
     }
