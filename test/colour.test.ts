@@ -1,7 +1,10 @@
 // css/colour.css promises, by WCAG 2.x, that its roles keep their contrast for any opaque seed inside sRGB, at a contrast
-// scale of 1 or more and a chroma scale of 1 or less. These tests read the file and evaluate its own expressions
-// (light-dark(), relative colour, calc(), min(), max(), clamp(), var()), so every lightness, margin, cap and threshold they
-// use is the file's: a change there that breaks the promise fails here, and so does an expression they can't read.
+// scale of 1 or more and a chroma scale of 1 or less; that every derived role is opaque; that a browser that can't derive
+// keeps the package's seeds over a site's own; and that forced colours map every seed and role to the reader's palette.
+// These tests read the file as CSS does, `!important` and each block's condition and order included, and evaluate its own
+// expressions (light-dark(), relative colour, calc(), min(), max(), clamp(), var()), so every lightness, margin, cap and
+// threshold they use is the file's: a change there that breaks a promise fails here, and so does an expression they
+// can't read.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

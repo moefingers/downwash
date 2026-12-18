@@ -40,8 +40,9 @@
   sets nothing is finished in greys. The defaults live on :root alone: a default on [data-scope]
   would reset a brand at every scope.
 
-  Light and dark: every role holds both values in light-dark(), switched by color-scheme. A subtree
-  takes the other scheme with `color-scheme: dark` and needs no data-scope, because a role is an
+  Light and dark: every derived role but on-X holds both values in light-dark(), switched by
+  color-scheme; on-X follows its fill, and a fill is its seed, one colour in both schemes unless the
+  seed is a pair. A subtree takes the other scheme with `color-scheme: dark` and needs no data-scope, because a role is an
   unregistered custom property: its light-dark() is chosen on the element that paints it. This file
   owns no theme attribute; a site's own is one line:
     .dark { color-scheme: dark; }
@@ -103,8 +104,9 @@
 
 /* The plain theme: every role as a literal, in both schemes. Each value is what the derived roles
    below compute for the default seeds, so a browser that can't derive shows the same unbranded site.
-   Below light-dark() a role is invalid where it's read, and the page falls to the browser's own
-   colours. */
+   Below light-dark() a role written with it is invalid where it's read, and the page falls to the
+   browser's own colours there; the status fills and their on-colours are plain colours and keep
+   theirs. */
 :root {
   color-scheme: light dark;
 
@@ -167,9 +169,10 @@
     it holds keeps its ratio whatever the seed's own lightness.
   - on-X is white or black, whichever gives the higher ratio: white below luminance 0.17913, where
     both give 4.58:1, black above it. The luminance is read on the seed as an sRGB screen paints it,
-    each channel clipped. The factor that turns the distance from 0.17913 into white or black is
-    1e17, so no luminance a browser holds, in single or double precision, lands on a grey between
-    them. No OKLCH lightness threshold can promise 4.5:1 for every colour: #008c00 sits at L 0.555
+    each channel clipped. Near 0.17913, two luminances a browser can hold, in single or double
+    precision, are equal or at least 2.8e-17 apart, so the factor that turns the distance from
+    0.17913 into white or black, 1e17, scales any distance but 0 past 1: no luminance lands on a
+    grey between them. No OKLCH lightness threshold can promise 4.5:1 for every colour: #008c00 sits at L 0.555
     and needs black, #5b5bff at L 0.573 and needs white. White is D65's XYZ to 8 places,
     0.95045593 1 1.08905775, which sRGB reads as 1 1 1. on-X needs no light-dark() of its own: it
     follows its seed, which may be a pair.
