@@ -385,17 +385,29 @@ function alphaOf(node: Node, at: Context, seed: number): number {
 
 // The file.
 
+/** One rule's custom properties, as written. */
+interface Block {
+  values: Map<string, string>;
+  /** Those declared `!important`: postcss keeps that apart from the value. */
+  important: Set<string>;
+}
+
 interface Sheet {
+  /**
+   * Every rule the tests read: the plain theme, the products of the levers, the derived roles, the seeds a browser that
+   * can't derive keeps (pinned), and what prefers-contrast: more sets.
+   */
+  blocks: Record<"plain" | "products" | "derived" | "pinned" | "more", Block>;
   /** The plain theme: the seeds' defaults and every role as a literal. */
   plain: Map<string, string>;
   /** What every scope resolves outside any condition: the products of the levers. */
   products: Map<string, string>;
   /** The derived roles, in the block where relative colour computes. */
   derived: Map<string, string>;
-  /** The seeds a browser that can't derive keeps. */
-  pinned: Map<string, string>;
   /** What prefers-contrast: more sets. */
   more: Map<string, string>;
+  /** The two @supports conditions: where the roles are derived, and where they can't be. */
+  conditions: { derive: string; fallback: string };
   /** Each registered lever's initial value. */
   levers: Map<string, number>;
   /** What the plain theme declares and the derived block doesn't: the seeds, each a family's fill. */
@@ -409,13 +421,17 @@ function readSheet(): Sheet {
     assert.equal(found.length, 1, `one @${name} block`);
     return found[0]!;
   };
-  const rule = (container: { nodes: ChildNode[] | undefined }, ...selectors: string[]): Map<string, string> => {
+  const rule = (container: { nodes: ChildNode[] | undefined }, ...selectors: string[]): Block => {
     const found = (container.nodes ?? []).filter(
       (node): node is Rule => node.type === "rule" && node.selectors.map((s) => s.trim()).join(",") === selectors.join(","),
     );
     assert.equal(found.length, 1, `one ${selectors.join(", ")} rule`);
-    const out = new Map<string, string>();
-    for (const child of found[0]!.nodes) if (child.type === "decl" && child.prop.startsWith("--")) out.set(child.prop, child.value);
+    const out: Block = { values: new Map(), important: new Set() };
+    for (const child of found[0]!.nodes) {
+      if (child.type !== "decl" || !child.prop.startsWith("--")) continue;
+      out.values.set(child.prop, child.value);
+      if (child.important) out.important.add(child.prop);
+    }
     return out;
   };
   const levers = new Map<string, number>();
@@ -426,16 +442,24 @@ function readSheet(): Sheet {
     assert.ok(Number.isFinite(initial), `${at.params} has a number for its initial value`);
     levers.set(at.params.trim(), initial);
   });
-  const plain = rule(sheet, ":root");
-  const derived = rule(block("supports", (text) => !/^\s*not\b/i.test(text)), ":root", "[data-scope]");
-  return {
-    plain,
+  const derive = block("supports", (text) => !/^\s*not\b/i.test(text));
+  const fallback = block("supports", (text) => /^\s*not\b/i.test(text));
+  const blocks = {
+    plain: rule(sheet, ":root"),
     products: rule(sheet, ":root", "[data-scope]"),
-    derived,
-    pinned: rule(block("supports", (text) => /^\s*not\b/i.test(text)), ":root", "[data-scope]"),
+    derived: rule(derive, ":root", "[data-scope]"),
+    pinned: rule(fallback, ":root", "[data-scope]"),
     more: rule(block("media", (text) => /prefers-contrast:\s*more/.test(text)), ":root"),
+  };
+  return {
+    blocks,
+    plain: blocks.plain.values,
+    products: blocks.products.values,
+    derived: blocks.derived.values,
+    more: blocks.more.values,
+    conditions: { derive: derive.params, fallback: fallback.params },
     levers,
-    seeds: [...plain.keys()].filter((name) => !derived.has(name)),
+    seeds: [...blocks.plain.values.keys()].filter((name) => !blocks.derived.values.has(name)),
   };
 }
 
@@ -691,7 +715,7 @@ test("an on-colour is white or black, never a grey between: bisecting to each fl
   }
 });
 
-test("the plain theme is what the roles derive from the default seeds, and a browser that can't derive keeps those seeds", () => {
+test("the plain theme is what the roles derive from the default seeds, and exactly where the roles can't be derived, a browser keeps those seeds", () => {
   const read = readSheet();
   const roles = [...read.plain.keys()].filter((name) => !read.seeds.includes(name));
   assert.deepEqual([...roles].sort(), [...read.derived.keys()].sort(), "the plain theme holds every derived role");
@@ -710,7 +734,18 @@ test("the plain theme is what the roles derive from the default seeds, and a bro
     }
   }
   const tidy = (text: string | undefined) => text?.replace(/\s+/g, " ").trim();
-  for (const name of read.seeds) assert.equal(tidy(read.pinned.get(name)), tidy(read.plain.get(name)), `${name} where roles can't be derived`);
+  const pinned = read.blocks.pinned.values;
+  for (const name of read.seeds) assert.equal(tidy(pinned.get(name)), tidy(read.plain.get(name)), `${name} where roles can't be derived`);
+  assert.equal(read.conditions.fallback, `not ${read.conditions.derive}`, "the seeds are pinned exactly where the roles aren't derived");
+});
+
+test("`!important` stands on the seeds where the package's must beat a site's own, and nowhere else", () => {
+  const read = readSheet();
+  // Where roles can't be derived, a site's seed would meet on-colours and text chosen for the package's.
+  const pinning = new Set(["pinned"]);
+  for (const [name, block] of Object.entries(read.blocks)) {
+    assert.deepEqual([...block.important].sort(), pinning.has(name) ? [...read.seeds].sort() : [], `!important in the ${name} block`);
+  }
 });
 
 test("a value is read as CSS reads it: math only inside calc(), min(), max() and clamp(), and a slash before an alpha", () => {
