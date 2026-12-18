@@ -41,8 +41,10 @@ Every space and type token is `final = token × app × scope`. Four levers, each
 }
 ```
 
-```html
-<section data-scope style="--scope-size: 1.1">...</section>
+```css
+.roomy {
+  --scope-size: 1.1; /* on <section data-scope class="roomy"> */
+}
 ```
 
 A tenant at 80% and a panel at 120% compound to 96%. Cascade alone wouldn't do that; multiplication does.
@@ -330,6 +332,10 @@ It doesn't cover:
 - **Anything decided at run time** outside the class sites it reads: a class added by script, inline styles.
 
 Capture your pages before and after.
+
+## A skill for AI coding agents
+
+The package ships `skills/downwash/SKILL.md`: a short guide an AI coding agent loads when it works on a site that uses downwash. It covers what to import, the tokens and levers, the colour roles, the checks and the migration, and the mistakes to avoid. Claude Code doesn't load skills from `node_modules`, so copy or link `node_modules/downwash/skills/downwash` into your project's `.claude/skills/`.
 
 ## Notes
 
