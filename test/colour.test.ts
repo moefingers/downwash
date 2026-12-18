@@ -358,6 +358,31 @@ function compileOrigin(node: Node, space: Space, at: Context): (seeds: Seeds) =>
   return (seeds) => to(paint(seeds));
 }
 
+/**
+ * A colour's alpha when every seed's is `seed`. A relative colour keeps its origin's unless it gives its own after a
+ * slash; an alpha that reads the origin's channels isn't read.
+ */
+function alphaOf(node: Node, at: Context, seed: number): number {
+  if (node.kind === "word" && node.text.startsWith("#")) {
+    hexToLinear(node.text); // refuses a hex that isn't opaque
+    return 1;
+  }
+  if (node.kind !== "call") throw new Error(`can't read ${JSON.stringify(node)} as a colour`);
+  if (node.name === "light-dark" && node.args.length === 2) {
+    return alphaOf(only(node.args[at.scheme === "light" ? 0 : 1], "light-dark()"), at, seed);
+  }
+  if (node.name === "var") {
+    const { name } = varName(node);
+    if (at.seeds.has(name)) return seed;
+    const text = at.colours.get(name);
+    if (text === undefined) throw new Error(`${name} isn't declared`);
+    return alphaOf(parseOne(text), at, seed);
+  }
+  const { origin, alpha } = colourParts(node);
+  if (alpha) return clip(compileNumber(alpha, [], at.numbers)([0, 0, 0]));
+  return origin ? alphaOf(origin, at, seed) : 1;
+}
+
 // The file.
 
 interface Sheet {
@@ -695,4 +720,13 @@ test("a value is read as CSS reads it: math only inside calc(), min(), max() and
   const colour = parseOne("oklch(from var(--brand) calc(0.985 - 0.1) min(c * 2, 0.4) h / 1)");
   if (colour.kind !== "call") throw new Error("oklch() reads as a function");
   assert.deepEqual(colourParts(colour).alpha, { kind: "number", value: 1 });
+});
+
+test("every derived role is opaque, from a translucent seed too", () => {
+  const read = readSheet();
+  const numbers = numbersFor(read, {});
+  for (const scheme of SCHEMES) {
+    const at: Context = { scheme, numbers, seeds: new Set(read.seeds), colours: read.derived };
+    for (const [name, text] of read.derived) assert.equal(alphaOf(parseOne(text), at, 0.5), 1, `${scheme} ${name} from seeds at alpha 0.5`);
+  }
 });
