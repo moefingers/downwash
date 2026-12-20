@@ -31,7 +31,7 @@ The files are unlayered, so you choose the layers:
 
 - Rules read the derived tokens: `--pad-N` (inner space), `--gap-N` (margins and gaps), `--text-*` (type), `--icon-size-*` (icons). `_` stands for the point: `--pad-0_5`.
 - `--text-<size>-leading` is the line height for a size, such as `--text-sm-leading`.
-- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there, keyed `<file> <selector> <property>`.
+- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there, keyed `<file> <selector> <property>` (the selector is empty inside a nested `@media`).
 - Levers are numbers, default 1, and each token is `token × app × scope`. Set `--app-pad`, `--app-margin`, `--app-size`, `--app-icon` on `:root`. Set `--scope-pad`, `--scope-margin`, `--scope-size`, `--scope-icon` on an element that carries `data-scope`, in a rule whose selector names `[data-scope]`.
 - A value off the scale keeps its lever through the product: `calc(2.5rem * var(--pad-scale))`. The products are `--pad-scale`, `--gap-scale`, `--text-scale` and `--icon-scale`.
 
@@ -76,7 +76,7 @@ The config is `downwash.config.mjs`, or the file `--config <path>` names; the RE
 
 - `tokens`, `classes`, `layers`, `breakpoints` and `scopes` take `directories`.
 - `classes` also takes `globalClasses` (`{ name: why }`); `breakpoints`, `widths` in rem; `layers`, `entry` (the sheet that declares the order) and `layers` (`[{ match: /^src\/ui\//, layer: "components" }]`, `match` a RegExp).
-- `contrast` takes `tokens` (the sheets) and `pairs`, each `{ text, on, min }` with `text` and `on` as lists of token names. `support` takes `built` (the folder of built CSS) and `floor` (`{ chrome: 123 }`).
+- `contrast` takes `tokens` (the sheets) and `pairs`, each `{ text, on, min }` with `text` and `on` as lists of token names; a translucent surface names what's under it, as in `"--X over --surface"`. `support` takes `built` (the folder of built CSS) and `floor` (`{ chrome: 123 }`).
 
 Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. On a failure, fix the site; delete an exemption only when the run calls it stale.
 
@@ -85,7 +85,7 @@ Each check plants a bad input and must catch it, must have read something, and f
 All three commands need a `migrate` section in the config: `root`, `stylesheet` (the entry that imports Tailwind) and `tokens` (the sheets that hold the new tokens).
 
 - `downwash migrate tailwind <files...>` asks the project's own Tailwind what each class compiles to, and rewrites each class site to read a CSS Module beside the file. `--write` writes only the drafts that prove, or whose every unproved row the config's `accept` took. Also: `--report <out.json>` and `--one-class`.
-- New classes are placeholders, `c0`, `c1`, and only a file not yet written can be named. Run with `--report` and no `--write`, then again with `--names <names.json>` and `--write`. The map goes by file and by each rule's `hash`, which the report lists under `rules`: `{ "src/Thing.tsx": { "<hash>": "navLink" } }`. Name every rule in a file, or none apply.
+- New classes are placeholders, `c0`, `c1`, and can be named only as they're written. Run with `--report` and no `--write`, then again with `--names <names.json>` and `--write`. The map goes by file and by each rule's `hash`, which the report lists under `rules`: `{ "src/Thing.tsx": { "<hash>": "navLink" } }`. Name every rule in a file, or none apply.
 - `downwash verify <files...> --base <ref>` proves each file against its version at `<ref>`. `--base` is required. Also `--report <out.json>`.
 - `downwash replay [files...]` finds the classes a caller passes into a component and replays them. Also: `--report <out.json>`, `--strict` (fail on what it can't follow), `--prop <name>` (the props to follow, in place of `className`; repeatable) and `--one-class`. It exits 1 when a finding ships.
 - The proof covers the declarations that win on each element a class styles, in light and dark, in every condition a rule names. It doesn't cover writing direction (logical properties are compared as physical), what a file can't show, or the built CSS.

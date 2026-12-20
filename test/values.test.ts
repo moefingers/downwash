@@ -168,10 +168,34 @@ test("a colour with a channel that isn't a plain value is null, in every form an
     "rgb(0 0 0 / calc(1 / 2))",
     "color-mix(in oklab, oklch(from red l c h) 50%, white)",
     "light-dark(#fff, #000)",
+    "oklch(from light-dark(#0b5fff, #6ea8ff) 0.97 0.01 h)",
+    "oklch(clamp(0, 0.5, 1) 0.1 20)",
+    "rgb(min(10, 20), 0, 0)",
+    "oklch(0.5 0.1)",
+    "rgb(1 2 3 4)",
+    "rgb(1, 2, 3, 4, 5)",
+    "rgb(1,,3)",
+    "#fffff",
+    "#fffffff",
   ]) {
     assert.equal(parseColor(text), null, text);
   }
   assert.ok(parseColor("oklch(0.5 none none / none)"), "`none` is a plain value, 0");
+});
+
+test("each way of writing one colour reads alike, and a channel past its range is held to it", () => {
+  const same = (x: string, y: string) => {
+    const p = parseColor(x);
+    const q = parseColor(y);
+    assert.ok(p && q, `${x} and ${y} are read`);
+    for (const channel of ["r", "g", "b", "a"] as const) assert.ok(Math.abs(p[channel] - q[channel]) < 1e-9, `${x} / ${y}: ${channel} ${p[channel]} / ${q[channel]}`);
+  };
+  same("hsl(210 50 90)", "hsl(210 50% 90%)");
+  same("hsl(210deg, 50%, 90%, 0.5)", "hsl(210 50% 90% / 50%)");
+  same("rgb(10, 20, 30, .5)", "rgba(10 20 30 / 50%)");
+  same("#abc", "#aabbcc");
+  same("#abcd", "#aabbccdd");
+  same("rgb(999 -5 0 / 2)", "rgb(255 0 0)");
 });
 
 test("lab() and lch() paint what the oklch() they were rewritten from paints", () => {
