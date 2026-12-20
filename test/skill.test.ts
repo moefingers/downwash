@@ -231,8 +231,10 @@ test("every CSS example in the guide and the README passes downwash's own scopes
     ["README.md", read("../README.md")],
   ] as const) {
     const examples = [...text.matchAll(/^```css\n([\s\S]*?)^```$/gm)].map((m) => m[1] ?? "");
-    assert.ok(examples.length > 0, `${file} holds CSS examples`);
-    const findings = examples.flatMap((css) => [...scopeFindings(css, file), ...tokenFindings(css, file).findings]).map((finding) => finding.message);
+    const tokens = examples.map((css) => tokenFindings(css, file));
+    assert.ok(examples.some((css) => css.includes("--scope-")), `${file} holds a CSS example that sets a --scope-* lever`);
+    assert.ok(tokens.some((result) => result.read > 0), `${file} holds a CSS example that sets padding, margin, gap or font-size`);
+    const findings = [...examples.flatMap((css) => scopeFindings(css, file)), ...tokens.flatMap((result) => result.findings)].map((finding) => finding.message);
     assert.deepEqual(findings, [], `an example in ${file} fails \`downwash check\`: write it as the check wants it`);
   }
 });

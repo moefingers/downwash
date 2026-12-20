@@ -31,6 +31,7 @@ test("the skill pins the sources it states, and every pin matches the code at HE
       "src/css/color.ts#parseColor",
       "src/css/sheet.ts#readTokens",
       "src/migrate/config.ts#MigrateConfig",
+      "src/migrate/names.ts#namingRequest",
       "src/migrate/names.ts#reuseNames",
     ],
     "skills/downwash/SKILL.md.pins.json names each source the skill states: restore the missing pin, or change this list with it",

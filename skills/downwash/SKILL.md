@@ -31,7 +31,7 @@ The files are unlayered, so you choose the layers:
 
 - Rules read the derived tokens: `--pad-N` (inner space), `--gap-N` (margins and gaps), `--text-*` (type), `--icon-size-*` (icons). `_` stands for the point: `--pad-0_5`.
 - `--text-<size>-leading` is the line height for a size, such as `--text-sm-leading`.
-- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there.
+- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there, keyed `<file> <selector> <property>`.
 - Levers are numbers, default 1, and each token is `token × app × scope`. Set `--app-pad`, `--app-margin`, `--app-size`, `--app-icon` on `:root`. Set `--scope-pad`, `--scope-margin`, `--scope-size`, `--scope-icon` on an element that carries `data-scope`, in a rule whose selector names `[data-scope]`.
 - A value off the scale keeps its lever through the product: `calc(2.5rem * var(--pad-scale))`. The products are `--pad-scale`, `--gap-scale`, `--text-scale` and `--icon-scale`.
 
@@ -68,15 +68,15 @@ The files are unlayered, so you choose the layers:
 - `classes`: every named class exists, every Module class is read, and none is shaped like a utility. A plain class in JSX fails unless `globalClasses` lists it.
 - `layers`: each Module is in the layer its path says, and the built CSS, where `built` names a build that has run, keeps the order.
 - `breakpoints`: media queries use your breakpoints, in one form.
-- `scopes`: a rule that sets a `--scope-*` lever names `[data-scope]` in its selector.
+- `scopes`: the rule directly holding a `--scope-*` lever names `[data-scope]` in its selector, so an `@media` goes around that rule, not inside it.
 - `contrast`: named pairs of text and surface meet their ratio in every theme.
 - `support`: the built CSS holds to your browser floor, by MDN's compatibility data.
 
 The config is `downwash.config.mjs`, or the file `--config <path>` names; the README shows an example. Its `checks` object holds `root`, an entry for each check, and `exemptions` by check name: `{ tokens: [{ key, reason }] }`. **A check with no entry is skipped, and the run still exits 0**, so read the output for `skip`.
 
 - `tokens`, `classes`, `layers`, `breakpoints` and `scopes` take `directories`.
-- `classes` also takes `globalClasses` (`{ name: why }`); `breakpoints`, `widths` in rem; `layers`, `entry` (the sheet that declares the order) and `layers` (`[{ match, layer }]`).
-- `contrast` takes `tokens` (the sheets) and `pairs` (`[{ text, on, min }]`). `support` takes `built` (the folder of built CSS) and `floor` (`{ chrome: 123 }`).
+- `classes` also takes `globalClasses` (`{ name: why }`); `breakpoints`, `widths` in rem; `layers`, `entry` (the sheet that declares the order) and `layers` (`[{ match: /^src\/ui\//, layer: "components" }]`, `match` a RegExp).
+- `contrast` takes `tokens` (the sheets) and `pairs`, each `{ text, on, min }` with `text` and `on` as lists of token names. `support` takes `built` (the folder of built CSS) and `floor` (`{ chrome: 123 }`).
 
 Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. On a failure, fix the site; delete an exemption only when the run calls it stale.
 
@@ -85,7 +85,7 @@ Each check plants a bad input and must catch it, must have read something, and f
 All three commands need a `migrate` section in the config: `root`, `stylesheet` (the entry that imports Tailwind) and `tokens` (the sheets that hold the new tokens).
 
 - `downwash migrate tailwind <files...>` asks the project's own Tailwind what each class compiles to, and rewrites each class site to read a CSS Module beside the file. `--write` writes only the drafts that prove, or whose every unproved row the config's `accept` took. Also: `--report <out.json>` and `--one-class`.
-- New classes are placeholders, `c0`, `c1`. Name them with `--names <names.json>`, by file and by each rule's `hash`, which the report lists under `rules`: `{ "src/Thing.tsx": { "<hash>": "navLink" } }`. Name every rule in a file, or none apply.
+- New classes are placeholders, `c0`, `c1`, and only a file not yet written can be named. Run with `--report` and no `--write`, then again with `--names <names.json>` and `--write`. The map goes by file and by each rule's `hash`, which the report lists under `rules`: `{ "src/Thing.tsx": { "<hash>": "navLink" } }`. Name every rule in a file, or none apply.
 - `downwash verify <files...> --base <ref>` proves each file against its version at `<ref>`. `--base` is required. Also `--report <out.json>`.
 - `downwash replay [files...]` finds the classes a caller passes into a component and replays them. Also: `--report <out.json>`, `--strict` (fail on what it can't follow), `--prop <name>` (the props to follow, in place of `className`; repeatable) and `--one-class`. It exits 1 when a finding ships.
 - The proof covers the declarations that win on each element a class styles, in light and dark, in every condition a rule names. It doesn't cover writing direction (logical properties are compared as physical), what a file can't show, or the built CSS.
