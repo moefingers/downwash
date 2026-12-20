@@ -83,12 +83,16 @@ export const contrastCheck: Check<ContrastOptions> = {
       ["--ink", "hsl(0 0% 10%)"],
       ["--tint", "color-mix(in oklab, hsl(0 0% 10%) 90%, transparent)"],
       ["--ref", "var(--ink)"],
+      ["--relative", "oklch(from hsl(0 0% 100%) 0.97 0 h)"],
+      ["--scaled", "oklch(0.97 calc(0.01 * 2) 80)"],
     ]);
     const tables: TokenTables = { names: new Set(table.keys()), light: table, dark: table };
     const check = (pair: ContrastPair) => readPairs([pair], tables).findings;
     return [
       { label: "pale text on white", findings: check({ text: ["--pale"], on: ["--bg"], min: 4.5 }) },
       { label: "a token that isn't there", findings: check({ text: ["--nope"], on: ["--bg"], min: 4.5 }) },
+      { label: "a relative colour it can't read", findings: check({ text: ["--relative"], on: ["--bg"], min: 4.5 }) },
+      { label: "a calc() channel it can't read", findings: check({ text: ["--scaled"], on: ["--bg"], min: 4.5 }) },
       { label: "dark text on a dark tint", findings: check({ text: ["--ink"], on: ["--tint over --bg"], min: 4.5 }) },
       {
         label: "dark text on white, through a reference, flagged",

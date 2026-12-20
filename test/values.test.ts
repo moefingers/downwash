@@ -155,6 +155,25 @@ test("colours read in each form, and a tint composites over its surface", () => 
   assert.equal(parseColor("var(--unresolved)"), null);
 });
 
+test("a colour with a channel that isn't a plain value is null, in every form and inside a mix", () => {
+  for (const text of [
+    "oklch(from #0b5fff 0.97 0.01 h)",
+    "oklch(0.97 calc(0.01 * 2) 80)",
+    "oklab(from red l a b)",
+    "lab(from red l a b)",
+    "lch(from red l c h)",
+    "rgb(from red r g b)",
+    "rgb(calc(1 + 2) 0 0)",
+    "hsl(from red h s l)",
+    "rgb(0 0 0 / calc(1 / 2))",
+    "color-mix(in oklab, oklch(from red l c h) 50%, white)",
+    "light-dark(#fff, #000)",
+  ]) {
+    assert.equal(parseColor(text), null, text);
+  }
+  assert.ok(parseColor("oklch(0.5 none none / none)"), "`none` is a plain value, 0");
+});
+
 test("lab() and lch() paint what the oklch() they were rewritten from paints", () => {
   const same = (x: string, y: string) => {
     const p = parseColor(x)!;

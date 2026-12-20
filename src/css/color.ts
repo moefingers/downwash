@@ -91,8 +91,17 @@ function channels(inner: string): { parts: string[]; alpha: number } {
   return { parts, alpha: 1 };
 }
 
-/** A colour in any of the supported forms, or null. Custom properties must be resolved first. */
+/**
+ * A colour in any of the supported forms. Null for any other form, and for one with a channel that isn't a plain value,
+ * such as a `calc()` or a relative colour's. Custom properties must be resolved first.
+ */
 export function parseColor(text: string): Rgba | null {
+  const color = readColor(text);
+  return color && [color.r, color.g, color.b, color.a].every((channel) => Number.isFinite(channel)) ? color : null;
+}
+
+/** As parseColor, but a channel it can't read is NaN, which compares false with every ratio. */
+function readColor(text: string): Rgba | null {
   const value = text.trim().toLowerCase();
   if (value === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
   if (value === "white") return { r: 1, g: 1, b: 1, a: 1 };

@@ -99,5 +99,5 @@ All three commands need a `migrate` section in the config: `root`, `stylesheet` 
 - Set a scope lever or a seed below `:root` only on an element that carries `data-scope`. Without it, a lever does nothing, and a seed changes the fill but not the roles derived from it, `--on-X` included. `downwash check scopes` doesn't read seeds.
 - An inherited `color` or `font-size` is already computed. On the element where you change the scheme, a seed or a lever, read the role or token again (`color: var(--fg)`), or it keeps its parent's.
 - Under forced colours a focus ring is an `outline`: the browser drops `box-shadow` there.
-- `check contrast` and `verify` don't read derived colours yet: neither evaluates `light-dark()` or relative colour, and both skip a token declared under `@supports`.
+- `check contrast` and `verify` don't read derived colours yet: neither evaluates `light-dark()` or relative colour, and both skip a token declared under `@supports`. `check contrast` fails a pair it can't read, a `calc()` in a channel included.
 - A fill against its surface isn't promised, and a brand can vanish against its surface in one scheme. Give it a seed per scheme: `--brand: light-dark(#0b5fff, #6ea8ff)`.

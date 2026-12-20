@@ -28,7 +28,7 @@ test("the skill pins the sources it states, and every pin matches the code at HE
       "package.json#exports",
       "src/check/",
       "src/cli.ts",
-      "src/css/color.ts#parseColor",
+      "src/css/color.ts",
       "src/css/sheet.ts#readTokens",
       "src/migrate/config.ts#MigrateConfig",
       "src/migrate/names.ts#namingRequest",
