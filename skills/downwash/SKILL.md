@@ -31,8 +31,8 @@ The files are unlayered, so you choose the layers:
 
 - Rules read the derived tokens: `--pad-N` (inner space), `--gap-N` (margins and gaps), `--text-*` (type), `--icon-size-*` (icons). `_` stands for the point: `--pad-0_5`.
 - `--text-<size>-leading` is the line height for a size, such as `--text-sm-leading`.
-- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever.
-- Levers are numbers, default 1, and each token is `token × app × scope`. Set `--app-pad`, `--app-margin`, `--app-size`, `--app-icon` on `:root`. Set `--scope-pad`, `--scope-margin`, `--scope-size`, `--scope-icon` on an element that carries `data-scope`.
+- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there.
+- Levers are numbers, default 1, and each token is `token × app × scope`. Set `--app-pad`, `--app-margin`, `--app-size`, `--app-icon` on `:root`. Set `--scope-pad`, `--scope-margin`, `--scope-size`, `--scope-icon` on an element that carries `data-scope`, in a rule whose selector names `[data-scope]`.
 - A value off the scale keeps its lever through the product: `calc(2.5rem * var(--pad-scale))`. The products are `--pad-scale`, `--gap-scale`, `--text-scale` and `--icon-scale`.
 
 ```css
@@ -44,8 +44,8 @@ The files are unlayered, so you choose the layers:
   line-height: var(--text-sm-leading);
 }
 
-.roomy {
-  --scope-size: 1.1; /* on <section data-scope class="roomy"> */
+.roomy[data-scope] {
+  --scope-size: 1.1; /* <section data-scope class="roomy"> */
 }
 ```
 
@@ -54,7 +54,7 @@ The files are unlayered, so you choose the layers:
 - Set seeds: `--brand`, `--success`, `--warning`, `--danger`, `--info`. Each takes any colour, a `light-dark()` pair included. A fill is its seed exactly as given, alpha included; every other role in its family is derived from it, opaque.
 - Read roles: `--surface`, `--surface-raised`, `--surface-sunken`; `--fg`, `--fg-muted`; `--line`, `--line-strong`; `--focus`; a fill `--X`; `--on-X` (text on fill X); `--fg-X` (the family's text on any surface); `--X-muted` (a tinted fill that holds `--fg`, `--fg-muted` and `--fg-X`).
 - Light and dark: every derived role but `--on-X` holds both schemes in `light-dark()`, switched by `color-scheme`; `--on-X` follows its fill. `:root` sets `color-scheme: light dark`, which follows the system. A subtree takes a scheme with `color-scheme: dark`, and a theme class is one line: `.dark { color-scheme: dark; }`. This needs no `data-scope`.
-- Levers: `--app-chroma` and `--scope-chroma` scale the chroma of every derived role (a fill is its seed as given). `--app-contrast` and `--scope-contrast` scale each role's lightness distance from the surface. `--reader-contrast` is 1.15 under `prefers-contrast: more`. `--neutral-tint` is how much brand chroma the greys carry; 0, the default, is plain grey.
+- Levers: `--app-chroma` and `--scope-chroma` scale the chroma of every derived role (a fill is its seed as given). `--app-contrast` and `--scope-contrast` scale how far text, lines and the focus ring sit from the surface in lightness; the surfaces, `--X-muted` and `--on-X` don't move. `--reader-contrast` does the same, and is 1.15 under `prefers-contrast: more`. `--neutral-tint` is how much brand chroma the greys carry; 0, the default, is plain grey.
 - A seed or a lever set below `:root` needs `data-scope` on the element: `[data-tenant="harbour"] { --brand: #0d9488; }`.
 - Derived roles need Chrome 123, Firefox 128 or Safari 18. A browser with `light-dark()` but not relative colour shows the plain, unbranded theme. Below `light-dark()`, a role written with it is invalid where it's read and the browser's own colours show; the status fills and their on-colours keep their plain colours.
 - Under `forced-colors: active`, every seed and role maps to a system colour, and the seeds are `!important` there, so a site's own give way.
@@ -64,23 +64,30 @@ The files are unlayered, so you choose the layers:
 
 `downwash check <names...>` runs the named checks: `tokens`, `classes`, `layers`, `breakpoints`, `scopes`, `contrast`, `support`.
 
-- `tokens`: padding, margin, gap and font-size read their tokens.
-- `classes`: every named class exists, every Module class is read, and none is shaped like a utility.
-- `layers`: each Module is in the layer its path says, and the built CSS keeps the order.
+- `tokens`: padding, margin, gap and font-size read their tokens, in CSS Modules by default.
+- `classes`: every named class exists, every Module class is read, and none is shaped like a utility. A plain class in JSX fails unless `globalClasses` lists it.
+- `layers`: each Module is in the layer its path says, and the built CSS, where `built` names a build that has run, keeps the order.
 - `breakpoints`: media queries use your breakpoints, in one form.
-- `scopes`: a scope lever is set only where `data-scope` re-resolves the tokens.
+- `scopes`: a rule that sets a `--scope-*` lever names `[data-scope]` in its selector.
 - `contrast`: named pairs of text and surface meet their ratio in every theme.
 - `support`: the built CSS holds to your browser floor, by MDN's compatibility data.
 
-The config is `downwash.config.mjs`, or the file `--config <path>` names. Its `checks` object holds `root`, each check's `directories`, `classes.globalClasses`, `breakpoints.widths`, and `exemptions`, each `{ key, reason }`; the README shows one in full.
+The config is `downwash.config.mjs`, or the file `--config <path>` names; the README shows an example. Its `checks` object holds `root`, an entry for each check, and `exemptions` by check name: `{ tokens: [{ key, reason }] }`. **A check with no entry is skipped, and the run still exits 0**, so read the output for `skip`.
 
-Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. On a failure, fix the site, or delete the exemption.
+- `tokens`, `classes`, `layers`, `breakpoints` and `scopes` take `directories`.
+- `classes` also takes `globalClasses` (`{ name: why }`); `breakpoints`, `widths` in rem; `layers`, `entry` (the sheet that declares the order) and `layers` (`[{ match, layer }]`).
+- `contrast` takes `tokens` (the sheets) and `pairs` (`[{ text, on, min }]`). `support` takes `built` (the folder of built CSS) and `floor` (`{ chrome: 123 }`).
+
+Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. On a failure, fix the site; delete an exemption only when the run calls it stale.
 
 ## Migrating off Tailwind
 
-- `downwash migrate tailwind <files...>` asks the project's own Tailwind what each class compiles to, and rewrites each class site to read a CSS Module beside the file. `--write` writes only the drafts that prove. Also: `--report <out.json>`, `--one-class`, and `--names <names.json>`, a map such as `{ "c0": "navLink" }` for the `cN` placeholders.
+All three commands need a `migrate` section in the config: `root`, `stylesheet` (the entry that imports Tailwind) and `tokens` (the sheets that hold the new tokens).
+
+- `downwash migrate tailwind <files...>` asks the project's own Tailwind what each class compiles to, and rewrites each class site to read a CSS Module beside the file. `--write` writes only the drafts that prove, or whose every unproved row the config's `accept` took. Also: `--report <out.json>` and `--one-class`.
+- New classes are placeholders, `c0`, `c1`. Name them with `--names <names.json>`, by file and by each rule's `hash`, which the report lists under `rules`: `{ "src/Thing.tsx": { "<hash>": "navLink" } }`. Name every rule in a file, or none apply.
 - `downwash verify <files...> --base <ref>` proves each file against its version at `<ref>`. `--base` is required. Also `--report <out.json>`.
-- `downwash replay [files...]` finds the classes a caller passes into a component and replays them. Also: `--report <out.json>`, `--strict` (fail on what it can't follow), `--prop <name>` (repeatable) and `--one-class`. It exits 1 when a finding ships.
+- `downwash replay [files...]` finds the classes a caller passes into a component and replays them. Also: `--report <out.json>`, `--strict` (fail on what it can't follow), `--prop <name>` (the props to follow, in place of `className`; repeatable) and `--one-class`. It exits 1 when a finding ships.
 - The proof covers the declarations that win on each element a class styles, in light and dark, in every condition a rule names. It doesn't cover writing direction (logical properties are compared as physical), what a file can't show, or the built CSS.
 - Mixed files are fine: Tailwind keeps working until you remove it.
 
@@ -89,8 +96,8 @@ Each check plants a bad input and must catch it, must have read something, and f
 - Style in stylesheets, never inline: a rule reads the tokens and roles, and sets the levers and seeds.
 - Read roles, never raw colours: `background-color: var(--brand)`, not a hex value.
 - Set the seeds and levers, never the roles: the roles are derived from them.
-- Set a scope lever or a seed below `:root` only on an element that carries `data-scope`. Without it, a lever does nothing, and a seed changes the fill but not the roles derived from it, `--on-X` included. `downwash check scopes` refuses a `--scope-*` lever there, but it doesn't read seeds.
-- Read the derived token (`--pad-2`), not the raw one (`--space-2`), unless the value must not follow a lever.
+- Set a scope lever or a seed below `:root` only on an element that carries `data-scope`. Without it, a lever does nothing, and a seed changes the fill but not the roles derived from it, `--on-X` included. `downwash check scopes` doesn't read seeds.
+- An inherited `color` or `font-size` is already computed. On the element where you change the scheme, a seed or a lever, read the role or token again (`color: var(--fg)`), or it keeps its parent's.
 - Under forced colours a focus ring is an `outline`: the browser drops `box-shadow` there.
-- `check contrast` and `verify` don't read derived colours yet: neither evaluates `light-dark()` or relative colour, and both skip `@supports`.
+- `check contrast` and `verify` don't read derived colours yet: neither evaluates `light-dark()` or relative colour, and both skip a token declared under `@supports`.
 - A fill against its surface isn't promised, and a brand can vanish against its surface in one scheme. Give it a seed per scheme: `--brand: light-dark(#0b5fff, #6ea8ff)`.

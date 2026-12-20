@@ -22,7 +22,17 @@ test("the skill pins the sources it states, and every pin matches the code at HE
   const pins = JSON.parse(readFileSync(join(repo, "skills/downwash/SKILL.md.pins.json"), "utf8")) as Record<string, string>;
   assert.deepEqual(
     Object.keys(pins),
-    ["README.md", "css/", "package.json#exports", "src/check/", "src/cli.ts"],
+    [
+      "README.md",
+      "css/",
+      "package.json#exports",
+      "src/check/",
+      "src/cli.ts",
+      "src/css/color.ts#parseColor",
+      "src/css/sheet.ts#readTokens",
+      "src/migrate/config.ts#MigrateConfig",
+      "src/migrate/names.ts#reuseNames",
+    ],
     "skills/downwash/SKILL.md.pins.json names each source the skill states: restore the missing pin, or change this list with it",
   );
   const check = run(repo, process.execPath, tool("check-tree.mjs"));
@@ -42,7 +52,7 @@ test("a change to a pinned source fails the check until the doc is confirmed, an
   };
   const commit = () => {
     git("add", "-A");
-    git("-c", "user.name=downwash", "-c", "user.email=downwash@example.com", "commit", "-q", "-m", "change");
+    git("-c", "user.name=downwash", "-c", "user.email=downwash@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "change");
   };
   const check = () => run(dir, process.execPath, tool("check-tree.mjs"));
   const confirm = () => run(dir, process.execPath, tool("confirm.mjs"), "GUIDE.md");

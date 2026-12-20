@@ -1,12 +1,14 @@
 // skills/downwash/SKILL.md names the package's public names: its stylesheets, custom properties, levers, CLI commands,
-// options and checks, config keys and data attributes. These tests hold the guide to the package both ways: a name the
-// guide gives that the package lacks fails, and a public name the package has that the guide leaves out fails. Each
-// failure names the file to change.
+// options and checks, config keys and data attributes. A name the guide gives that the package lacks fails, and so does a
+// stylesheet, lever, command, option or check the guide leaves out. Its CSS examples, and the README's, pass the package's
+// own checks. Each failure names the file to change.
 
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import postcss from "postcss";
+import { readSheet as scopeFindings } from "../src/check/scopes.ts";
+import { readSheet as tokenFindings } from "../src/check/tokens.ts";
 
 const read = (path: string): string => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
@@ -22,8 +24,8 @@ const CHECK_SOURCES = [
     .map((file) => read(`../src/check/${file}`)),
 ];
 const FAMILIES = ["brand", "success", "warning", "danger", "info"];
-/** The config keys the guide names on its "The config is" line; each is declared in src/cli.ts or src/check/. */
-const CONFIG_KEYS = ["checks", "root", "directories", "globalClasses", "widths", "exemptions", "key", "reason"];
+/** The config keys the guide names under ## Checks; each is declared in src/cli.ts or src/check/. */
+const CONFIG_KEYS = ["checks", "root", "directories", "globalClasses", "widths", "entry", "pairs", "built", "floor", "exemptions", "key", "reason"];
 /** The example's own attribute: a site sets it, the package doesn't read it. */
 const EXAMPLE_ATTRIBUTES = ["data-tenant"];
 
@@ -202,10 +204,10 @@ test("the config file is downwash.config.mjs, and each config key the guide name
     "the default of the config option in src/cli.ts is downwash.config.mjs, as the guide names it",
   );
   assert.ok(GUIDE.includes("downwash.config.mjs"), "skills/downwash/SKILL.md names the config file downwash.config.mjs");
-  const line = GUIDE.split("\n").find((text) => text.startsWith("The config is"));
-  assert.ok(line !== undefined, "skills/downwash/SKILL.md has a line starting `The config is`");
+  const section = GUIDE.split("\n## Checks\n")[1]?.split("\n## ")[0];
+  assert.ok(section !== undefined, "skills/downwash/SKILL.md has a ## Checks section");
   for (const key of CONFIG_KEYS) {
-    assert.ok(mentions(line, key), `${key} is a config key the guide's "The config is" line should name: name it there, or drop it from CONFIG_KEYS in test/skill.test.ts`);
+    assert.ok(mentions(section, key), `${key} is a config key the guide's ## Checks section should name: name it there, or drop it from CONFIG_KEYS in test/skill.test.ts`);
     const declared = CHECK_SOURCES.some((source) => new RegExp(`\\b${key}\\??:`).test(source));
     assert.ok(declared, `the config key ${key} is named in SKILL.md but no property ${key} is declared in src/cli.ts or src/check/: declare it there, or fix the name in skills/downwash/SKILL.md`);
   }
@@ -221,4 +223,16 @@ test("every data attribute the guide names is read as [data-...] by a stylesheet
     [],
     unread.map((attribute) => `${attribute} is named in SKILL.md but no css/*.css reads [${attribute}: add its selector to css/, or fix the name in skills/downwash/SKILL.md`).join("\n"),
   );
+});
+
+test("every CSS example in the guide and the README passes downwash's own scopes and tokens checks", () => {
+  for (const [file, text] of [
+    ["skills/downwash/SKILL.md", GUIDE],
+    ["README.md", read("../README.md")],
+  ] as const) {
+    const examples = [...text.matchAll(/^```css\n([\s\S]*?)^```$/gm)].map((m) => m[1] ?? "");
+    assert.ok(examples.length > 0, `${file} holds CSS examples`);
+    const findings = examples.flatMap((css) => [...scopeFindings(css, file), ...tokenFindings(css, file).findings]).map((finding) => finding.message);
+    assert.deepEqual(findings, [], `an example in ${file} fails \`downwash check\`: write it as the check wants it`);
+  }
 });

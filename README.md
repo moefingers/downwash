@@ -42,8 +42,8 @@ Every space and type token is `final = token × app × scope`. Four levers, each
 ```
 
 ```css
-.roomy {
-  --scope-size: 1.1; /* on <section data-scope class="roomy"> */
+.roomy[data-scope] {
+  --scope-size: 1.1; /* <section data-scope class="roomy"> */
 }
 ```
 
@@ -51,7 +51,7 @@ A tenant at 80% and a panel at 120% compound to 96%. Cascade alone wouldn't do t
 
 ### Why `data-scope`
 
-A custom property resolves where it's declared. Tokens are resolved once per scope, on `:root` and `[data-scope]`, rather than in every declaration, which is what keeps a rule as short as any token system's: multiplying in each declaration took 13% of the module bytes in a large app. The price is that a scope lever on an element without `data-scope` does nothing, silently, so `downwash check scopes` refuses it.
+A custom property resolves where it's declared. Tokens are resolved once per scope, on `:root` and `[data-scope]`, rather than in every declaration, which is what keeps a rule as short as any token system's: multiplying in each declaration took 13% of the module bytes in a large app. The price is that a scope lever on an element without `data-scope` does nothing, silently, so `downwash check scopes` refuses a rule that sets one without `[data-scope]` in its selector.
 
 A value off the scale keeps its lever through the product:
 
@@ -121,7 +121,7 @@ Every derived role but `--on-X` holds both schemes in `light-dark()`, switched b
 | Lever | Scales |
 | --- | --- |
 | `--app-chroma`, `--scope-chroma` | The chroma of every derived role. A fill is its seed as given, so a region that greys its buttons sets its seeds |
-| `--app-contrast`, `--scope-contrast` | Each role's lightness distance from the surface |
+| `--app-contrast`, `--scope-contrast` | How far text, lines and the focus ring sit from the surface in lightness. The surfaces, `--X-muted` and `--on-X` don't move |
 | `--reader-contrast` | The same, as a factor of its own: 1.15 under `prefers-contrast: more`, so an app's lever can't erase it |
 | `--neutral-tint` | How much of the brand's chroma the greys carry, up to a cap. 0, the default, is plain grey |
 
@@ -169,7 +169,7 @@ Each check plants a bad input and must catch it, must have read something, and f
 
 `support` reads MDN's data from downwash's own `@mdn/browser-compat-data`, held to a range (`^8`) rather than one version. MDN publishes every week or so, and a check on old data gives old answers, so an install takes the newest within the major, and your lockfile records which one ran. A new major can change the data's shape, so it waits for a downwash release.
 
-Configure them in `downwash.config.mjs`:
+Configure them in `downwash.config.mjs`. A check the config has no entry for is skipped, and the run says so:
 
 ```js
 export default {
@@ -232,7 +232,7 @@ downwash verify src/Thing.tsx --base main
 - A new rule's name stays clear of every class the file's Module names anywhere, in a nested or an `@scope` rule too.
 - `migrate` proves each draft as `verify --base` would, against the source and the file's own Module as it was, and `--write` writes only the drafts that prove, or whose every unproved row `accept` took (above), while no row about the project stands open; a draft with a difference or a change to the file's structure is never written.
 
-`cN` are placeholders. A person or a model names them with a map, `{ "c0": "navLink", "c1": "current" }`, and `applyNames` checks and applies it, so a namer can't change a value, a word or any logic. Names are reused by a hash of the rule, so a re-run after a merge keeps them.
+`cN` are placeholders. A person or a model names them with a map, `{ "c0": "navLink", "c1": "current" }`, and `applyNames` checks and applies it, so a namer can't change a value, a word or any logic. Names are reused by a hash of the rule, so a re-run after a merge keeps them: `--names <names.json>` takes them by file and by each rule's `hash`, which `--report` lists under `rules` (`{ "src/Thing.tsx": { "<hash>": "navLink" } }`), and applies them to a file once every rule in it has one.
 
 Called from code, `applyNames`, `nameProblems`, `nameFlags` and `namingRequest` read a draft's `moduleBefore`, `moduleClasses`, `joined` and `unfactored` as well as its rules. `translate` fills them; a draft built or stored by other code carries them too, `""` or `[]` where there's nothing to say. A `ModuleRules` built by other code carries `otherRules` and `layers`, as `readModule` returns them; `mentioned`, `attributes` and `elementRules` where it has them. An `ElementRule`'s `selector` is the selector as written, and `matched`, where it differs, the selector as the proof matches it: in a Module, its own classes marked as that sheet's (`.lead\@m3`, with `\~` after in a sheet the Module imports) and what's global read through (`:global(…)`, a bare `:global`).
 
