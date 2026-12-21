@@ -49,7 +49,7 @@
 
   The levers have the shape of the size levers, final = token × app × scope:
     --app-chroma, --scope-chroma        scale the chroma of every derived role
-    --app-contrast, --scope-contrast    scale each role's lightness distance from the surface
+    --app-contrast, --scope-contrast    scale how far text, lines and focus sit from the surface in lightness
     --reader-contrast                   set from prefers-contrast: more, so an app's lever can't erase it
     --neutral-tint                      how much of the brand's chroma the greys carry; 0, plain grey
   The chroma levers reach the derived roles, not the fills: a fill is its seed as given, so a region
@@ -170,7 +170,7 @@
   - on-X is white or black, whichever gives the higher ratio: white below luminance 0.17913, where
     both give 4.58:1, black above it. The luminance is read on the seed as an sRGB screen paints it,
     each channel clipped. Near 0.17913, two luminances a browser can hold, in single or double
-    precision, are equal or at least 2.8e-17 apart, so the factor that turns the distance from
+    precision, are equal or at least 2.7e-17 apart, so the factor that turns the distance from
     0.17913 into white or black, 1e17, scales any distance but 0 past 1: no luminance lands on a
     grey between them. No OKLCH lightness threshold can promise 4.5:1 for every colour: #008c00 sits at L 0.555
     and needs black, #5b5bff at L 0.573 and needs white. White is D65's XYZ to 8 places,

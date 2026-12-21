@@ -41,15 +41,17 @@ Every space and type token is `final = token × app × scope`. Four levers, each
 }
 ```
 
-```html
-<section data-scope style="--scope-size: 1.1">...</section>
+```css
+.roomy[data-scope] {
+  --scope-size: 1.1; /* <section data-scope class="roomy"> */
+}
 ```
 
 A tenant at 80% and a panel at 120% compound to 96%. Cascade alone wouldn't do that; multiplication does.
 
 ### Why `data-scope`
 
-A custom property resolves where it's declared. Tokens are resolved once per scope, on `:root` and `[data-scope]`, rather than in every declaration, which is what keeps a rule as short as any token system's: multiplying in each declaration took 13% of the module bytes in a large app. The price is that a scope lever on an element without `data-scope` does nothing, silently, so `downwash check scopes` refuses it.
+A custom property resolves where it's declared. Tokens are resolved once per scope, on `:root` and `[data-scope]`, rather than in every declaration, which is what keeps a rule as short as any token system's: multiplying in each declaration took 13% of the module bytes in a large app. The price is that a scope lever on an element without `data-scope` does nothing, silently, so `downwash check scopes` refuses a rule that sets one without `[data-scope]` in its selector.
 
 A value off the scale keeps its lever through the product:
 
@@ -119,7 +121,7 @@ Every derived role but `--on-X` holds both schemes in `light-dark()`, switched b
 | Lever | Scales |
 | --- | --- |
 | `--app-chroma`, `--scope-chroma` | The chroma of every derived role. A fill is its seed as given, so a region that greys its buttons sets its seeds |
-| `--app-contrast`, `--scope-contrast` | Each role's lightness distance from the surface |
+| `--app-contrast`, `--scope-contrast` | How far text, lines and the focus ring sit from the surface in lightness. The surfaces, `--X-muted` and `--on-X` don't move |
 | `--reader-contrast` | The same, as a factor of its own: 1.15 under `prefers-contrast: more`, so an app's lever can't erase it |
 | `--neutral-tint` | How much of the brand's chroma the greys carry, up to a cap. 0, the default, is plain grey |
 
@@ -139,7 +141,7 @@ By WCAG 2.x, for any opaque seed inside sRGB, at a contrast scale of 1 or more a
 
 The package's own test, `test/colour.test.ts`, shows it. It reads `colour.css` and evaluates the file's own expressions over seeds across hue, chroma and lightness (every third hue, lightness in steps of 0.05 and chroma up to 0.37, and the sRGB cube in steps of 15), in light and dark, with each lever at its default and its ends, and holds every pair to its mark, read as an sRGB screen paints it and as the exact colour. Roles that read different seeds, such as a status's text on a surface the brand tints, are measured at the worst the two can meet. What keeps every on-colour off the greys between white and black is the flip's factor, 1e17, as `colour.css` argues beside the on-colours: no luminance a browser holds, in single or double precision, other than the threshold itself, is close enough to it to scale to a value between 0 and 1. The test's bisection to each flip along the greys checks the expression; it doesn't reach every seed.
 
-`check contrast` and `verify` don't read the derived colours yet: neither evaluates `light-dark()` or a relative colour, and both skip what's declared under `@supports`.
+`check contrast` and `verify` don't read the derived colours yet: neither evaluates `light-dark()` or a relative colour, and both skip a token declared under `@supports`. `check contrast` fails a pair it can't read, a `calc()` in a channel included, and says which.
 
 ### Browsers
 
@@ -167,7 +169,7 @@ Each check plants a bad input and must catch it, must have read something, and f
 
 `support` reads MDN's data from downwash's own `@mdn/browser-compat-data`, held to a range (`^8`) rather than one version. MDN publishes every week or so, and a check on old data gives old answers, so an install takes the newest within the major, and your lockfile records which one ran. A new major can change the data's shape, so it waits for a downwash release.
 
-Configure them in `downwash.config.mjs`:
+Configure them in `downwash.config.mjs`. A check the config has no entry for is skipped, and the run says so:
 
 ```js
 export default {
@@ -230,7 +232,7 @@ downwash verify src/Thing.tsx --base main
 - A new rule's name stays clear of every class the file's Module names anywhere, in a nested or an `@scope` rule too.
 - `migrate` proves each draft as `verify --base` would, against the source and the file's own Module as it was, and `--write` writes only the drafts that prove, or whose every unproved row `accept` took (above), while no row about the project stands open; a draft with a difference or a change to the file's structure is never written.
 
-`cN` are placeholders. A person or a model names them with a map, `{ "c0": "navLink", "c1": "current" }`, and `applyNames` checks and applies it, so a namer can't change a value, a word or any logic. Names are reused by a hash of the rule, so a re-run after a merge keeps them.
+`cN` are placeholders. A person or a model names them with a map, `{ "c0": "navLink", "c1": "current" }`, and `applyNames` checks and applies it, so a namer can't change a value, a word or any logic. Names are reused by a hash of the rule, so a re-run after a merge keeps them: `--names <names.json>` takes them by file and by each rule's `hash`, which `--report` lists under `rules` (`{ "src/Thing.tsx": { "<hash>": "navLink" } }`), and applies them to a file once every rule in it has one. Name them in the run that writes: `--names` doesn't rename a class already in the Module.
 
 Called from code, `applyNames`, `nameProblems`, `nameFlags` and `namingRequest` read a draft's `moduleBefore`, `moduleClasses`, `joined` and `unfactored` as well as its rules. `translate` fills them; a draft built or stored by other code carries them too, `""` or `[]` where there's nothing to say. A `ModuleRules` built by other code carries `otherRules` and `layers`, as `readModule` returns them; `mentioned`, `attributes` and `elementRules` where it has them. An `ElementRule`'s `selector` is the selector as written, and `matched`, where it differs, the selector as the proof matches it: in a Module, its own classes marked as that sheet's (`.lead\@m3`, with `\~` after in a sheet the Module imports) and what's global read through (`:global(…)`, a bare `:global`).
 
@@ -330,6 +332,24 @@ It doesn't cover:
 - **Anything decided at run time** outside the class sites it reads: a class added by script, inline styles.
 
 Capture your pages before and after.
+
+## A skill for AI coding agents
+
+The package ships `skills/downwash/SKILL.md`: a short guide an AI coding agent loads when it works on a site that uses downwash. It covers what to import, the tokens and levers, the colour roles, the checks and the migration, and the mistakes to avoid. Claude Code loads a project's skills from `.claude/skills/`, not from `node_modules`. Link the skill there, so it follows each upgrade:
+
+```bash
+mkdir -p .claude/skills
+ln -s ../../node_modules/downwash/skills/downwash .claude/skills/downwash
+```
+
+Or copy it, which goes stale at each upgrade:
+
+```bash
+mkdir -p .claude/skills
+cp -r node_modules/downwash/skills/downwash .claude/skills/
+```
+
+Nothing runs on install.
 
 ## Notes
 

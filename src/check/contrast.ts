@@ -9,7 +9,7 @@ import type { Check, Finding } from "./framework.ts";
 export interface ContrastPair {
   /** Token names the words take. */
   text: string[];
-  /** Surfaces, each a token or a stack written top first: "--tint over --background". */
+  /** Surfaces, each an opaque token or a stack written top first, down to an opaque one: "--tint over --background". */
   on: string[];
   /** Ratio required: 4.5 for words, 3 for a mark. */
   min: number;
@@ -51,8 +51,13 @@ export function readPairs(pairs: ContrastPair[], tables: TokenTables): { finding
           const under = surface(stack, table);
           const value = resolved(textName, table);
           const text = value && parseColor(value);
+          const key = `${theme} ${textName} on ${stack} unread`;
           if (!under || !text) {
-            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read one of them`, key: `${theme} ${textName} on ${stack} unread` });
+            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read ${under ? textName : stack}`, key });
+            continue;
+          }
+          if (under.a < 1 - 1e-9) {
+            findings.push({ message: `${textName} on ${stack} in ${theme}: ${stack} is translucent, so name what's under it, "${stack} over --<surface>"`, key });
             continue;
           }
           read++;
@@ -83,12 +88,19 @@ export const contrastCheck: Check<ContrastOptions> = {
       ["--ink", "hsl(0 0% 10%)"],
       ["--tint", "color-mix(in oklab, hsl(0 0% 10%) 90%, transparent)"],
       ["--ref", "var(--ink)"],
+      ["--relative", "oklch(from hsl(0 0% 100%) 0.97 0 h)"],
+      ["--scaled", "oklch(0.97 calc(0.01 * 2) 80)"],
+      ["--from-pair", "oklch(from light-dark(#0b5fff, #6ea8ff) 0.97 0.01 h)"],
     ]);
     const tables: TokenTables = { names: new Set(table.keys()), light: table, dark: table };
     const check = (pair: ContrastPair) => readPairs([pair], tables).findings;
     return [
       { label: "pale text on white", findings: check({ text: ["--pale"], on: ["--bg"], min: 4.5 }) },
       { label: "a token that isn't there", findings: check({ text: ["--nope"], on: ["--bg"], min: 4.5 }) },
+      { label: "a relative colour it can't read", findings: check({ text: ["--relative"], on: ["--bg"], min: 4.5 }) },
+      { label: "a calc() channel it can't read", findings: check({ text: ["--scaled"], on: ["--bg"], min: 4.5 }) },
+      { label: "a relative colour from a light-dark() pair", findings: check({ text: ["--from-pair"], on: ["--bg"], min: 4.5 }) },
+      { label: "a translucent surface with nothing under it", findings: check({ text: ["--bg"], on: ["--tint"], min: 4.5 }) },
       { label: "dark text on a dark tint", findings: check({ text: ["--ink"], on: ["--tint over --bg"], min: 4.5 }) },
       {
         label: "dark text on white, through a reference, flagged",

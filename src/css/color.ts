@@ -71,33 +71,50 @@ function fromHsl(h: number, s: number, l: number, a: number): Rgba {
   return { r: f(0), g: f(8), b: f(4), a };
 }
 
-/** A channel: a number, a percentage of `percentOf`, or `none`, which is 0 (CSS Color 4, "missing components"). */
+const PLAIN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/;
+
+/**
+ * A channel: a number, a percentage of `percentOf`, or `none`, which is 0 (CSS Color 4, "missing components"). NaN for
+ * anything else.
+ */
 function number(text: string, percentOf = 1): number {
   if (text === "none") return 0;
+  if (!PLAIN.test(text)) return Number.NaN;
   return text.endsWith("%") ? (Number(text.slice(0, -1)) / 100) * percentOf : Number(text);
 }
 
 /** A hue in degrees, or `none`. */
 function hue(text: string): number {
-  return text === "none" ? 0 : Number(text.replace("deg", ""));
+  return number(text.replace(/deg$/, ""));
 }
 
-/** Channels of `name(a b c / d)` or `name(a, b, c, d)`. */
-function channels(inner: string): { parts: string[]; alpha: number } {
-  const [main, slash] = splitTopLevel(inner, "/");
-  const parts = main!.includes(",") ? splitTopLevel(main!, ",") : splitTopLevel(main!, " ");
-  if (slash !== undefined) return { parts, alpha: number(slash.trim()) };
-  if (parts.length === 4) return { parts: parts.slice(0, 3), alpha: number(parts[3]!) };
-  return { parts, alpha: 1 };
+/** The three channels and alpha of `name(a b c / d)` or `name(a, b, c, d)`; null for any other count, as a relative colour's. */
+function channels(inner: string): { parts: [string, string, string]; alpha: number } | null {
+  const [main = "", slash] = splitTopLevel(inner, "/");
+  const listed = splitTopLevel(main, ",").map((part) => part.trim());
+  const parts = listed.length > 1 ? listed : splitTopLevel(main.trim(), " ").filter((part) => part !== "");
+  const [a, b, c, d] = parts;
+  if (a === undefined || b === undefined || c === undefined || parts.length > (listed.length > 1 && slash === undefined ? 4 : 3)) return null;
+  return { parts: [a, b, c], alpha: number(slash?.trim() ?? d ?? "1") };
 }
 
-/** A colour in any of the supported forms, or null. Custom properties must be resolved first. */
+/**
+ * A colour in any of the supported forms. Null for any other form, and for one with a channel that isn't a plain value,
+ * such as a `calc()` or a relative colour's. Custom properties must be resolved first.
+ */
 export function parseColor(text: string): Rgba | null {
+  const color = readColor(text);
+  if (!color || ![color.r, color.g, color.b, color.a].every((channel) => Number.isFinite(channel))) return null;
+  return { r: clamp(color.r), g: clamp(color.g), b: clamp(color.b), a: clamp(color.a) };
+}
+
+/** As parseColor, but a channel it can't read is NaN, which compares false with every ratio. */
+function readColor(text: string): Rgba | null {
   const value = text.trim().toLowerCase();
   if (value === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
   if (value === "white") return { r: 1, g: 1, b: 1, a: 1 };
   if (value === "black") return { r: 0, g: 0, b: 0, a: 1 };
-  const hex = /^#([0-9a-f]{3,8})$/.exec(value);
+  const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(value);
   if (hex) {
     const h = hex[1]!;
     const wide = h.length <= 4 ? [...h].map((c) => c + c).join("") : h;
@@ -107,56 +124,53 @@ export function parseColor(text: string): Rgba | null {
   const call = /^([a-z-]+)\((.*)\)$/s.exec(value);
   if (!call) return null;
   const [, name, inner] = call as unknown as [string, string, string];
+  if (name === "color-mix") return readMix(inner);
+  const read = channels(inner);
+  if (!read) return null;
+  const { parts, alpha } = read;
   if (name === "rgb" || name === "rgba") {
-    const { parts, alpha } = channels(inner);
     const [r, g, b] = parts.map((part) => number(part, 255) / 255) as [number, number, number];
     return { r, g, b, a: alpha };
   }
+  // Saturation and lightness run to 100, with or without the percent sign.
   if (name === "hsl" || name === "hsla") {
-    const { parts, alpha } = channels(inner);
-    const h = hue(parts[0]!);
-    return fromHsl(((h % 360) + 360) % 360, number(parts[1]!), number(parts[2]!), alpha);
+    const h = hue(parts[0]);
+    return fromHsl(((h % 360) + 360) % 360, clamp(number(parts[1], 100) / 100), clamp(number(parts[2], 100) / 100), alpha);
   }
   if (name === "oklch") {
-    const { parts, alpha } = channels(inner);
-    const L = number(parts[0]!);
-    const C = number(parts[1]!, 0.4);
-    const h = (hue(parts[2]!) * Math.PI) / 180;
+    const L = number(parts[0]);
+    const C = number(parts[1], 0.4);
+    const h = (hue(parts[2]) * Math.PI) / 180;
     return fromOklab(L, C * Math.cos(h), C * Math.sin(h), alpha);
   }
   // Lab's lightness runs to 100, so 100% is 100; a and b take 100% as 125, and lch's chroma 100% as 150.
-  if (name === "lab") {
-    const { parts, alpha } = channels(inner);
-    return fromLab(number(parts[0]!, 100), number(parts[1]!, 125), number(parts[2]!, 125), alpha);
-  }
+  if (name === "lab") return fromLab(number(parts[0], 100), number(parts[1], 125), number(parts[2], 125), alpha);
   if (name === "lch") {
-    const { parts, alpha } = channels(inner);
-    const C = number(parts[1]!, 150);
-    const h = (hue(parts[2]!) * Math.PI) / 180;
-    return fromLab(number(parts[0]!, 100), C * Math.cos(h), C * Math.sin(h), alpha);
+    const C = number(parts[1], 150);
+    const h = (hue(parts[2]) * Math.PI) / 180;
+    return fromLab(number(parts[0], 100), C * Math.cos(h), C * Math.sin(h), alpha);
   }
-  if (name === "oklab") {
-    const { parts, alpha } = channels(inner);
-    return fromOklab(number(parts[0]!), number(parts[1]!, 0.4), number(parts[2]!, 0.4), alpha);
-  }
-  if (name === "color-mix") {
-    const pieces = splitTopLevel(inner, ",");
-    if (pieces.length !== 3 || pieces[0] !== "in oklab") return null;
-    const read = (piece: string) => {
-      const parts = splitTopLevel(piece, " ");
-      const last = parts.at(-1)!;
-      return last.endsWith("%")
-        ? { color: parseColor(parts.slice(0, -1).join(" ")), share: Number(last.slice(0, -1)) / 100 }
-        : { color: parseColor(piece), share: undefined };
-    };
-    const a = read(pieces[1]!);
-    const b = read(pieces[2]!);
-    if (!a.color || !b.color) return null;
-    const p = a.share ?? (b.share === undefined ? 0.5 : 1 - b.share);
-    const q = b.share ?? 1 - p;
-    return mixOklab(a.color, b.color, p, q);
-  }
+  if (name === "oklab") return fromOklab(number(parts[0]), number(parts[1], 0.4), number(parts[2], 0.4), alpha);
   return null;
+}
+
+/** `color-mix(in oklab, a p%, b q%)`, or null where either colour can't be read. */
+function readMix(inner: string): Rgba | null {
+  const pieces = splitTopLevel(inner, ",");
+  if (pieces.length !== 3 || pieces[0] !== "in oklab") return null;
+  const read = (piece: string) => {
+    const parts = splitTopLevel(piece, " ");
+    const last = parts.at(-1)!;
+    return last.endsWith("%")
+      ? { color: parseColor(parts.slice(0, -1).join(" ")), share: Number(last.slice(0, -1)) / 100 }
+      : { color: parseColor(piece), share: undefined };
+  };
+  const a = read(pieces[1]!);
+  const b = read(pieces[2]!);
+  if (!a.color || !b.color) return null;
+  const p = a.share ?? (b.share === undefined ? 0.5 : 1 - b.share);
+  const q = b.share ?? 1 - p;
+  return mixOklab(a.color, b.color, p, q);
 }
 
 /** color-mix() in oklab: premultiplied, then interpolated, per CSS Color 5. */

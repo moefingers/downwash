@@ -411,8 +411,10 @@ interface Sheet {
   derived: Map<string, string>;
   /** What prefers-contrast: more sets. */
   more: Map<string, string>;
-  /** The two @supports conditions: where the roles are derived, and where they can't be. */
-  conditions: { derive: string; fallback: string };
+  /** The two @supports conditions: where the roles are derived, and where they can't be; and the forced-colours block's condition. */
+  conditions: { derive: string; fallback: string; forced: string };
+  /** How many declarations in the whole sheet are `!important`. */
+  importantCount: number;
   /** Each registered lever's initial value. */
   levers: Map<string, number>;
   /** What the plain theme declares and the derived block doesn't: the seeds, each a family's fill. */
@@ -449,21 +451,27 @@ function readSheet(): Sheet {
   });
   const derive = block("supports", (text) => !/^\s*not\b/i.test(text));
   const fallback = block("supports", (text) => /^\s*not\b/i.test(text));
+  const forcedAt = block("media", (text) => /forced-colors:\s*active/.test(text));
   const blocks = {
     plain: rule(sheet, ":root"),
     products: rule(sheet, ":root", "[data-scope]"),
     derived: rule(derive, ":root", "[data-scope]"),
     pinned: rule(fallback, ":root", "[data-scope]"),
-    forced: rule(block("media", (text) => /forced-colors:\s*active/.test(text)), ":root", "[data-scope]"),
+    forced: rule(forcedAt, ":root", "[data-scope]"),
     more: rule(block("media", (text) => /prefers-contrast:\s*more/.test(text)), ":root"),
   };
+  let importantCount = 0;
+  sheet.walkDecls((decl) => {
+    if (decl.important) importantCount += 1;
+  });
   return {
     blocks,
     plain: blocks.plain.values,
     products: blocks.products.values,
     derived: blocks.derived.values,
     more: blocks.more.values,
-    conditions: { derive: derive.params, fallback: fallback.params },
+    conditions: { derive: derive.params, fallback: fallback.params, forced: forcedAt.params },
+    importantCount,
     levers,
     seeds: [...blocks.plain.values.keys()].filter((name) => !blocks.derived.values.has(name)),
   };
@@ -756,6 +764,7 @@ test("`!important` stands on the seeds where the package's must beat a site's ow
   for (const [name, block] of Object.entries(read.blocks)) {
     assert.deepEqual([...block.important].sort(), pinning.has(name) ? [...read.seeds].sort() : [], `!important in the ${name} block`);
   }
+  assert.equal(read.importantCount, 2 * read.seeds.length, "no !important anywhere else in the sheet");
 });
 
 /** CSS Color 4's system colours, and the text colour paired with each background among them. */
@@ -777,6 +786,7 @@ const SYSTEM_TEXT: Readonly<Record<string, string>> = {
 test("under forced colours every seed and role is a system colour, each on-colour its fill's own text, in a block that wins a tie with each block above it", () => {
   const read = readSheet();
   const { forced } = read.blocks;
+  assert.equal(read.conditions.forced.replace(/\s+/g, " ").trim(), "(forced-colors: active)", "the forced block applies exactly under forced colours");
   const system = (value: string | undefined) => SYSTEM_COLOURS.find((name) => name.toLowerCase() === value?.trim().toLowerCase());
   assert.deepEqual([...forced.values.keys()].sort(), [...read.seeds, ...read.derived.keys()].sort(), "forced colours set every seed and role");
   for (const [name, value] of forced.values) assert.ok(system(value), `${name}: ${value} is a system colour`);
