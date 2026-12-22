@@ -25,7 +25,7 @@ export function problemsIn(params: string, widths: number[], otherSizes: string[
     for (const raw of query.split(/\s+and\s+/)) {
       const part = raw.replace(/^not\s+/, "").trim();
       if (MEDIA_TYPE.test(part) || NOT_SIZE.test(part) || otherSizes.includes(part)) continue;
-      const width = /^\(width\s*(>=|<)\s*([\d.]+)rem\)$/.exec(part);
+      const width = /^\(width\s*(>=|<)\s*(\d+(?:\.\d+)?|\.\d+)rem\)$/.exec(part);
       if (width && widths.includes(Number(width[2]))) continue;
       out.push(part);
     }

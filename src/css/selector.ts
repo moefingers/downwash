@@ -181,8 +181,8 @@ export function escapeClass(name: string): string {
 
 // Conditions: when does one hold whenever another does?
 
-const MIN_WIDTH = /^@media \(width >= ([\d.]+)rem\)$/;
-const MAX_WIDTH = /^@media \(width < ([\d.]+)rem\)$/;
+const MIN_WIDTH = /^@media \(width >= (\d+(?:\.\d+)?|\.\d+)rem\)$/;
+const MAX_WIDTH = /^@media \(width < (\d+(?:\.\d+)?|\.\d+)rem\)$/;
 
 /** Whether at-rule or state `a` holds whenever `b` does. */
 export function implied(a: string, b: string): boolean {

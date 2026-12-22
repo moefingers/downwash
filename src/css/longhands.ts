@@ -134,7 +134,7 @@ EXPAND.set("overflow", (value) => {
 });
 
 const LINE_STYLE = /^(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)$/i;
-const LINE_WIDTH = /^(?:thin|medium|thick|-?(?:\d+\.?\d*|\.\d+)[a-z]*|(?:calc|min|max|clamp)\(.*\))$/is;
+const LINE_WIDTH = /^(?:thin|medium|thick|-?(?:\d+(?:\.\d+)?|\.\d+)[a-z]*|(?:calc|min|max|clamp)\(.*\))$/is;
 const WIDE = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
 
 /**

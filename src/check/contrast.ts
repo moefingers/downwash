@@ -23,28 +23,88 @@ export interface ContrastOptions {
 }
 
 /**
- * A token's value with every var() in it resolved; null where one can't be: a name the sheets don't set and no fallback, or
- * a property in a cycle. A cycle leaves only its own properties invalid, so a var() naming one from outside takes its
- * fallback, as browsers resolve it. A fallback is followed only where it's used.
+ * The longest value a token resolves to that is read. Browsers make a longer one invalid (CSS Values 5, "Safely Handling
+ * Overly-Long Substitution"), so it's unread here too.
+ */
+const LONGEST = 2 ** 21;
+
+/**
+ * The most one token's reading does. DEEPEST: how deep it goes, each property on the way counting once and once more for
+ * each var() it holds, so nested fallbacks count too. MOST_READS: the properties it reads. MOST_WORK: the characters it
+ * scans and builds; a property's text is charged once for itself and twice for each var() it holds, since each var() has
+ * its parentheses and its fallback scanned. Past any of them, the token is unread.
+ */
+const DEEPEST = 1024;
+const MOST_READS = 100_000;
+const MOST_WORK = 2 ** 25;
+
+/** How many `var(` a text holds: at least as many as its fallbacks nest deep. */
+function varsIn(text: string): number {
+  let count = 0;
+  for (let at = text.indexOf("var("); at >= 0; at = text.indexOf("var(", at + 4)) count++;
+  return count;
+}
+
+/**
+ * A token's value with every var() in it resolved; null where one can't be: a name the sheets don't set and no fallback, a
+ * property in a cycle, a value past LONGEST, or a reading past DEEPEST, MOST_READS or MOST_WORK. A cycle leaves only its
+ * own properties invalid, so a var() naming one from outside takes its fallback, as browsers resolve it. A fallback is
+ * followed only where it's used. A property whose reading met no cycle reaching above it reads the same wherever it's
+ * named, so it's read once.
  */
 function resolved(name: string, table: Map<string, string>): string | null {
   const cyclic = new Set<string>();
-  const read = (current: string, path: readonly string[]): string | null => {
+  const known = new Map<string, string | null>();
+  // How far up the path the cycles met in the reading under way reach.
+  let reach = Number.POSITIVE_INFINITY;
+  let reads = 0;
+  let work = 0;
+  let spent = false;
+  const read = (current: string, path: readonly string[], depth: number): string | null => {
+    if (spent) return null;
+    if (known.has(current)) return known.get(current) ?? null;
     const start = table.get(current);
     if (start === undefined) return null;
+    const vars = varsIn(start);
+    const deeper = depth + 1 + vars;
+    work += start.length * (1 + 2 * vars) + path.length;
+    if (deeper > DEEPEST || ++reads > MOST_READS || work > MOST_WORK) {
+      spent = true;
+      return null;
+    }
+    const above = reach;
+    reach = Number.POSITIVE_INFINITY;
     const inside = [...path, current];
+    let length = 0;
     const value = mapVars(start, (ref, fallback) => {
       const at = inside.indexOf(ref);
       if (at >= 0) {
+        reach = Math.min(reach, at);
         for (const member of inside.slice(at)) cyclic.add(member);
         return null;
       }
-      return (table.has(ref) ? read(ref, inside) : null) ?? fallback ?? null;
+      const got = table.has(ref) ? read(ref, inside, deeper) : null;
+      if (got === null) return fallback ?? null;
+      // What a property reads holds no var(), so once the value is past LONGEST, the rest is left out unread.
+      length += got.length;
+      return length > LONGEST ? "" : got;
     });
-    return cyclic.has(current) || value.includes("var(") ? null : value;
+    work += value.length;
+    if (work > MOST_WORK) spent = true;
+    const out = cyclic.has(current) || value.includes("var(") || length > LONGEST || value.length > LONGEST ? null : value;
+    if (reach >= path.length) known.set(current, out);
+    reach = Math.min(above, reach);
+    return out;
   };
-  const value = read(name, []);
-  return value === null ? null : tidy(value);
+  let value: string | null;
+  try {
+    value = read(name, [], 0);
+  } catch (error) {
+    // Past what the stack or a string holds, should the budgets above ever allow it, the token is unread too.
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+  return value === null || spent ? null : tidy(value);
 }
 
 function surface(stack: string, table: Map<string, string>): Rgba | null {

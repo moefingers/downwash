@@ -328,7 +328,7 @@ function plainGlobals(entries: Entry[]): Entry[] {
   return entries.map((entry) => ({ ...entry, subject: plainClasses(entry.subject), states: entry.states.map(plainClasses) }));
 }
 
-const TIME = /^-?[\d.]+m?s$/;
+const TIME = /^-?(?:\d+(?:\.\d+)?|\.\d+)m?s$/;
 const EASE = /^(?:ease|ease-in|ease-out|ease-in-out|linear|step-start|step-end)$|^(?:cubic-bezier|steps|linear)\(/;
 
 /**
@@ -336,7 +336,7 @@ const EASE = /^(?:ease|ease-in|ease-out|ease-in-out|linear|step-start|step-end)$
  * duration, the second the delay, and what an item doesn't say is its initial value. A repeated value is
  * one value.
  */
-function expandTransition(value: string): [string, string][] {
+export function expandTransition(value: string): [string, string][] {
   const properties: string[] = [];
   const durations: string[] = [];
   const delays: string[] = [];
