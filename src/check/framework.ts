@@ -85,6 +85,7 @@ export function formatOutcome(outcome: Outcome): string {
   for (const finding of outcome.findings) {
     const where = finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ""} ` : "";
     lines.push(`     ${where}${finding.message}`);
+    lines.push(`       exemption key: ${findingKey(finding)}`);
   }
   for (const key of outcome.stale) lines.push(`     stale exemption, nothing needs it: ${key}`);
   for (const label of outcome.blind) lines.push(`     blind: ${label}`);

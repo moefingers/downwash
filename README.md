@@ -74,6 +74,16 @@ block-size: calc(2.5rem * var(--pad-scale));
 
 The stylesheets are all unlayered, so you choose the layer. `tokens.css` holds no colour: yours stays as it is unless you import `colour.css`.
 
+The reset sets every margin to 0, as Preflight does, and a browser centres a `<dialog>` and a `[popover]` with `margin: auto`. Give it back to the ones you don't place yourself:
+
+```css
+@layer base {
+  :where(dialog, [popover]) {
+    margin: auto;
+  }
+}
+```
+
 ## Colour
 
 ```css
@@ -141,7 +151,7 @@ By WCAG 2.x, for any opaque seed inside sRGB, at a contrast scale of 1 or more a
 
 The package's own test, `test/colour.test.ts`, shows it. It reads `colour.css` and evaluates the file's own expressions over seeds across hue, chroma and lightness (every third hue, lightness in steps of 0.05 and chroma up to 0.37, and the sRGB cube in steps of 15), in light and dark, with each lever at its default and its ends, and holds every pair to its mark, read as an sRGB screen paints it and as the exact colour. Roles that read different seeds, such as a status's text on a surface the brand tints, are measured at the worst the two can meet. What keeps every on-colour off the greys between white and black is the flip's factor, 1e17, as `colour.css` argues beside the on-colours: no luminance a browser holds, in single or double precision, other than the threshold itself, is close enough to it to scale to a value between 0 and 1. The test's bisection to each flip along the greys checks the expression; it doesn't reach every seed.
 
-`check contrast` and `verify` don't read the derived colours yet: neither evaluates `light-dark()` or a relative colour, and both skip a token declared under `@supports`. `check contrast` fails a pair it can't read, a `calc()` in a channel included, and says which.
+`check contrast` and `verify` don't read the derived colours yet: neither evaluates `light-dark()` or a relative colour, and both skip a token declared under `@supports`. `check contrast` fails a pair it can't read, a `calc()` in a channel or a colour browsers drop included, and says which.
 
 ### Browsers
 
@@ -165,7 +175,7 @@ downwash check tokens classes layers breakpoints scopes contrast support
 | `contrast` | Named pairs of text and surface read at their ratio in every theme |
 | `support` | The built CSS holds to your browser floor, by MDN's compatibility data |
 
-Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. A check that can't see is worse than none.
+Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. A check that can't see is worse than none. Each failure prints the key that exempts it; a `tokens` key is `<file> <selector> <property>`, the selector, on one line, of the rule the declaration sits in, an `@media` nested in it included, and `<file> <property>` with no rule around it.
 
 `support` reads MDN's data from downwash's own `@mdn/browser-compat-data`, held to a range (`^8`) rather than one version. MDN publishes every week or so, and a check on old data gives old answers, so an install takes the newest within the major, and your lockfile records which one ran. A new major can change the data's shape, so it waits for a downwash release.
 

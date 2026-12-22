@@ -1,6 +1,6 @@
 // Space and type follow the levers: padding, margin, gap and font-size read their tokens.
 
-import type { Declaration } from "postcss";
+import type { Node as CssNode, Declaration, Rule } from "postcss";
 import { splitTopLevel, tidy } from "../css/values.ts";
 import { filesUnder, parseCss, readProjectFile, type Check, type Finding } from "./framework.ts";
 
@@ -19,6 +19,17 @@ function familyOf(prop: string): Family | null {
   if (prop.startsWith("padding")) return "pad";
   if (prop.startsWith("margin") || prop === "gap" || prop === "row-gap" || prop === "column-gap") return "gap";
   return null;
+}
+
+/**
+ * The selector of the rule a declaration sits in, through an at-rule nested in it, such as an `@media`, on one line with
+ * single spaces, so a key prints as it's written in the config.
+ */
+function ruleAround(decl: Declaration): string {
+  for (let node: CssNode | undefined = decl.parent; node; node = node.parent) {
+    if (node.type === "rule") return (node as Rule).selector.replace(/\s+/g, " ").trim();
+  }
+  return "";
 }
 
 const KEYWORD = /^(?:0|auto|inherit|initial|unset|revert|revert-layer|normal)$/;
@@ -101,12 +112,11 @@ export function readSheet(text: string, file: string, shared?: Map<string, strin
     read++;
     const problem = problemIn(decl.value, family, locals);
     if (problem) {
-      const selector = decl.parent?.type === "rule" ? (decl.parent as { selector?: string }).selector : "";
       findings.push({
         file,
         line: decl.source?.start?.line ?? 0,
         message: `${decl.prop}: ${decl.value} isn't on a token (${problem})`,
-        key: `${file} ${selector} ${decl.prop}`,
+        key: [file, ruleAround(decl), decl.prop].filter(Boolean).join(" "),
       });
     }
   });

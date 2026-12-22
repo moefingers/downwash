@@ -22,10 +22,27 @@ export interface ContrastOptions {
   pairs: ContrastPair[];
 }
 
+/**
+ * A token's value with every var() in it resolved; null where one can't be: a name the sheets don't set and no fallback, or
+ * a cycle anywhere it reads through, which leaves every property in it invalid.
+ */
 function resolved(name: string, table: Map<string, string>): string | null {
-  const start = table.get(name);
-  if (start === undefined) return null;
-  return tidy(mapVars(start, (inner, fallback) => table.get(inner) ?? fallback ?? null));
+  let cycle = false;
+  const read = (current: string, path: ReadonlySet<string>): string | null => {
+    const start = table.get(current);
+    if (start === undefined) return null;
+    const inside = new Set(path).add(current);
+    const value = mapVars(start, (ref, fallback) => {
+      if (inside.has(ref)) {
+        cycle = true;
+        return null;
+      }
+      return (table.has(ref) ? read(ref, inside) : null) ?? fallback ?? null;
+    });
+    return value.includes("var(") ? null : value;
+  };
+  const value = read(name, new Set());
+  return cycle || value === null ? null : tidy(value);
 }
 
 function surface(stack: string, table: Map<string, string>): Rgba | null {
@@ -51,22 +68,22 @@ export function readPairs(pairs: ContrastPair[], tables: TokenTables): { finding
           const under = surface(stack, table);
           const value = resolved(textName, table);
           const text = value && parseColor(value);
-          const key = `${theme} ${textName} on ${stack} unread`;
+          const pairKey = `${theme} ${textName} on ${stack}`;
           if (!under || !text) {
-            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read ${under ? textName : stack}`, key });
+            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read ${under ? textName : stack}`, key: `${pairKey} unread` });
             continue;
           }
           if (under.a < 1 - 1e-9) {
-            findings.push({ message: `${textName} on ${stack} in ${theme}: ${stack} is translucent, so name what's under it, "${stack} over --<surface>"`, key });
+            findings.push({
+              message: `${textName} on ${stack} in ${theme}: ${stack} is translucent, so name what's under it, "${stack} over --<surface>"`,
+              key: `${pairKey} translucent`,
+            });
             continue;
           }
           read++;
           const ratio = contrast(over(text, under), under);
           if (ratio + 1e-9 < pair.min) {
-            findings.push({
-              message: `${textName} on ${stack} in ${theme} is ${ratio.toFixed(2)}:1, under ${pair.min}:1`,
-              key: `${theme} ${textName} on ${stack}`,
-            });
+            findings.push({ message: `${textName} on ${stack} in ${theme} is ${ratio.toFixed(2)}:1, under ${pair.min}:1`, key: pairKey });
           }
         }
       }
