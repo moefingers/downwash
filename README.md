@@ -175,7 +175,7 @@ downwash check tokens classes layers breakpoints scopes contrast support
 | `contrast` | Named pairs of text and surface read at their ratio in every theme |
 | `support` | The built CSS holds to your browser floor, by MDN's compatibility data |
 
-Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. A check that can't see is worse than none. Each failure prints the key that exempts it; a `tokens` key is `<file> <selector> <property>`, the selector of the rule the declaration sits in, an `@media` nested in it included.
+Each check plants a bad input and must catch it, must have read something, and fails on an exemption nothing needs any more. A check that can't see is worse than none. Each failure prints the key that exempts it; a `tokens` key is `<file> <selector> <property>`, the selector, on one line, of the rule the declaration sits in, an `@media` nested in it included, and `<file> <property>` with no rule around it.
 
 `support` reads MDN's data from downwash's own `@mdn/browser-compat-data`, held to a range (`^8`) rather than one version. MDN publishes every week or so, and a check on old data gives old answers, so an install takes the newest within the major, and your lockfile records which one ran. A new major can change the data's shape, so it waits for a downwash release.
 

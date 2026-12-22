@@ -21,10 +21,13 @@ function familyOf(prop: string): Family | null {
   return null;
 }
 
-/** The selector of the rule a declaration sits in, through an at-rule nested in it, such as an `@media`. */
+/**
+ * The selector of the rule a declaration sits in, through an at-rule nested in it, such as an `@media`, on one line with
+ * single spaces, so a key prints as it's written in the config.
+ */
 function ruleAround(decl: Declaration): string {
   for (let node: CssNode | undefined = decl.parent; node; node = node.parent) {
-    if (node.type === "rule") return (node as Rule).selector;
+    if (node.type === "rule") return (node as Rule).selector.replace(/\s+/g, " ").trim();
   }
   return "";
 }

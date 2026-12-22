@@ -72,7 +72,7 @@ function fromHsl(h: number, s: number, l: number, a: number): Rgba {
   return { r: f(0), g: f(8), b: f(4), a };
 }
 
-const PLAIN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/;
+const PLAIN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%?$/;
 
 /**
  * A channel: a number, a percentage of `percentOf`, or `none`, which is 0 (CSS Color 4, "missing components"). NaN for
@@ -179,8 +179,8 @@ function readColor(text: string): Rgba | null {
 }
 
 /**
- * `color-mix(in oklab, a p%, b q%)`, or null where either colour can't be read, a share is outside 0% to 100%, or the
- * shares come to 0%, as browsers drop each of those.
+ * `color-mix(in oklab, a p%, b q%)`, or null where either colour can't be read or a share is outside 0% to 100%, as
+ * browsers drop both. Shares that come to 0% mix half and half at alpha 0.
  */
 function readMix(inner: string): Rgba | null {
   const pieces = splitTopLevel(inner, ",");
@@ -190,7 +190,7 @@ function readMix(inner: string): Rgba | null {
   if (!a || !b) return null;
   const p = a.share ?? (b.share === undefined ? 0.5 : 1 - b.share);
   const q = b.share ?? 1 - p;
-  if (p + q === 0) return null;
+  if (p + q === 0) return { ...mixOklab(a.color, b.color, 0.5, 0.5), a: 0 };
   return mixOklab(a.color, b.color, p, q);
 }
 

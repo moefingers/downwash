@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
-import { runCheck, type Check } from "../src/check/framework.ts";
+import { formatOutcome, runCheck, type Check } from "../src/check/framework.ts";
 import { tokensCheck } from "../src/check/tokens.ts";
 import { classesCheck, classProbes } from "../src/check/classes.ts";
 import { layersCheck } from "../src/check/layers.ts";
@@ -165,7 +165,10 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
     "color-mix(in oklab, , #000)",
     "color-mix(in oklab, #000 120%, #fff)",
     "color-mix(in oklab, #000 -10%, #fff)",
-    "color-mix(in oklab, #000 0%, #fff 0%)",
+    "color-mix(in oklab, #000 50.%, #fff)",
+    "rgb(1. 2 3)",
+    "rgb(1.e2 2 3)",
+    "hsl(1.deg 50% 50%)",
     "hsl(210, 50%, 10% / 0.9)",
     "hsl(210, 50, 10)",
     "oklch(0.2, 0.1, 20)",
@@ -197,6 +200,28 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
     ["color-mix(in oklab, 30% #000, #fff)", "color-mix(in oklab, #000 30%, #fff)"],
   ];
   for (const [a, b] of same) assert.deepEqual(read(a), read(b), `${a} reads as ${b}`);
+  // Shares that come to 0% mix half and half at alpha 0, by CSS Color 5.
+  assert.deepEqual(read("color-mix(in oklab, #000 0%, #fff 0%)"), [...read("color-mix(in oklab, #000, #fff)").slice(0, 3), "0.000000"]);
+});
+
+test("contrast: a token in a var() cycle is unread, and the run goes on", async () => {
+  const root = project({ "t.css": ":root { --bg: #fff; --a: var(--b); --b: var(--a, #000); --self: var(--self, #000); --via: var(--a); }\n" });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--a", "--self", "--via"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), [
+    "dark --a on --bg unread",
+    "dark --self on --bg unread",
+    "dark --via on --bg unread",
+    "light --a on --bg unread",
+    "light --self on --bg unread",
+    "light --via on --bg unread",
+  ]);
+});
+
+test("a failure prints the key that exempts it, on one line", async () => {
+  const root = project({ "a.module.css": ".a,\n  .b {\n    padding: 1rem;\n  }\n" });
+  const outcome = await runCheck(tokensCheck, { root, directories: ["."] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key), ["a.module.css .a, .b padding"]);
+  assert.match(formatOutcome(outcome), /\n {7}exemption key: a\.module\.css \.a, \.b padding(\n|$)/);
 });
 
 test("tokens: a declaration in an @media nested in a rule is keyed by that rule's selector", async () => {
