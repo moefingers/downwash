@@ -355,9 +355,10 @@ test("contrast: a cycle through a whole chain leaves a token past the budget unr
   assert.ok(performance.now() - started < 10_000, "stopped at the budget, not after 2^25 reads");
 });
 
-test("contrast: a cycle member's long or nested fallbacks count toward the budget, so reading it again stops soon", async () => {
-  // Read again tens of thousands of times, a fallback of 10,000 characters took seconds, and 300 nested ones minutes.
-  for (const extra of [`var(--bg, ${"x".repeat(10_000)})`, `${"var(--m, ".repeat(300)}#000${")".repeat(300)}`]) {
+test("contrast: a cycle member's long or nested fallbacks count toward the budget, so reading it again stops soon", { timeout: 20_000 }, async () => {
+  // Read again tens of thousands of times, a fallback of 30,000 characters would take about 20 seconds, and 300 nested ones
+  // minutes; the budget stops each in well under a second.
+  for (const extra of [`var(--bg, ${"x".repeat(30_000)})`, `${"var(--m, ".repeat(300)}#000${")".repeat(300)}`]) {
     const root = project({ "t.css": `:root { --bg: #fff; ${cycleChain("c", 24, extra)} --t: var(--c24, #000); }\n` });
     const started = performance.now();
     const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--t"], on: ["--bg"], min: 4.5 }] });
@@ -367,13 +368,35 @@ test("contrast: a cycle member's long or nested fallbacks count toward the budge
 });
 
 test("contrast: references inside nested fallbacks count toward DEEPEST, so the token is unread whatever the stack holds", async () => {
-  // 500 references, each inside 24 fallbacks naming nothing: 26 toward DEEPEST at each, so --r500 is past it.
+  // 500 references, each inside 24 fallbacks naming nothing: 26 toward DEEPEST at each, so --r500 is past it. So is --r40,
+  // whose --r1 is 40 x 26 = 1,040 deep; --r39 reaches --r0 at 39 x 26 + 1 = 1,015, within it.
   const wrapped = (inner: string) => `${"var(--x, ".repeat(24)}${inner}${")".repeat(24)}`;
   const run = Array.from({ length: 500 }, (_, i) => `--r${i + 1}: ${wrapped(`var(--r${i})`)};`).join(" ");
   const root = project({ "t.css": `:root { --bg: #fff; --ink: #000; --r0: #000; ${run} }\n` });
-  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--r500", "--r2", "--ink"], on: ["--bg"], min: 4.5 }] });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--r500", "--r40", "--r39", "--r2", "--ink"], on: ["--bg"], min: 4.5 }] });
   assert.deepEqual(outcome.blind, []);
-  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), ["dark --r500 on --bg unread", "light --r500 on --bg unread"]);
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), [
+    "dark --r40 on --bg unread",
+    "dark --r500 on --bg unread",
+    "light --r40 on --bg unread",
+    "light --r500 on --bg unread",
+  ]);
+});
+
+test("contrast: a var() naming a property longer than 1,024 characters leaves the token unread, at once", async () => {
+  // Names past 16,383 characters hash alike in V8, so each lookup of one is slow: such a name is never looked up.
+  const long = `--${"a".repeat(20_000)}`;
+  const root = project({ "t.css": `:root { --bg: #fff; ${long}: #000; --ink: var(${long}); --kept: var(${long}, #000); --short: #000; }\n` });
+  const started = performance.now();
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--ink", "--kept", "--short"], on: ["--bg"], min: 4.5 }] });
+  assert.ok(performance.now() - started < 1_000, "unread without a lookup of the name");
+  assert.deepEqual(outcome.blind, []);
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), [
+    "dark --ink on --bg unread",
+    "dark --kept on --bg unread",
+    "light --ink on --bg unread",
+    "light --kept on --bg unread",
+  ]);
 });
 
 test("contrast: a value is unread once it's past what browsers keep, however many references would make it", async () => {

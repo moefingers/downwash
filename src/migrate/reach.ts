@@ -904,6 +904,16 @@ export function aroundWords(selector: string): string[] {
 }
 
 /**
+ * How many times a selector in `&` form writes `&`, the element with the class: outside quoted text and attribute
+ * selectors (valuesOut), an escaped `\&` aside, as part of a name.
+ */
+export function ampersands(written: string): number {
+  let count = 0;
+  for (const match of valuesOut(written).matchAll(/\\[^]|&/g)) if (match[0] === "&") count++;
+  return count;
+}
+
+/**
  * What a selector tests on an element other than the one it styles: each compound before its last; in its last, what's
  * inside `:has()`, the `of S` of `:nth-child()` and `:nth-last-child()` (S picks the siblings it counts), and what stands
  * before a combinator in what the element must match (onTheElementList: `:is()`, `:not()`). One that can't be read is all
@@ -2114,12 +2124,22 @@ function straightRoot(input: ReachInput, component: Element): RootClasses | unde
 }
 
 /**
- * The words a component's root may take or drop between the two sides of a site that gives it classes: its own words
- * where a merging function puts them with the caller's (`cn("flex", className)`), which keeps or drops each by what the
- * caller passes; none where its root only joins them, or takes the caller's through a spread; any where its root can't
- * be read, merges in something this can't read (a prop, a variant function's result), or doesn't take the caller's.
+ * Where a word of a component's root stands in a merging function's call: the words written before it and after it there,
+ * `null` for where the caller's className stands among them (`cn("flex", className)`: none before, the caller's after).
  */
-function rootWords(input: ReachInput, component: Element): Set<string> | "any" {
+interface RootPlace {
+  before: (string | null)[];
+  after: (string | null)[];
+}
+
+/**
+ * The words a component's root may take or drop between the two sides of a site that gives it classes: its own words
+ * where a merging function puts them with the caller's, each with where it stands in that call (RootPlace), as the merge
+ * keeps or drops it by what the caller passes and where; none where its root only joins them, or takes the caller's
+ * through a spread; any where its root can't be read, merges in something this can't read (a prop, a variant function's
+ * result), or doesn't take the caller's.
+ */
+function rootWords(input: ReachInput, component: Element): Map<string, RootPlace[]> | "any" {
   const { typescript: t, context } = input;
   const { config } = context;
   const found = definitionOf(t, config, input.oldFile, component.tag);
@@ -2135,7 +2155,7 @@ function rootWords(input: ReachInput, component: Element): Set<string> | "any" {
     ),
   );
   const readsModule = (text: string) => modules.has(/^([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*|\[\s*["'][^"']+["']\s*\])$/.exec(text)?.[1] ?? "");
-  const out = new Set<string>();
+  const out = new Map<string, RootPlace[]>();
   for (const root of roots) {
     const opening = t.isJsxElement(root) ? root.openingElement : root;
     if (!isIntrinsic(opening.tagName.getText(found.file))) return "any";
@@ -2145,14 +2165,26 @@ function rootWords(input: ReachInput, component: Element): Set<string> | "any" {
     for (const site of sites) {
       if (!site.merged) continue;
       if (opaqueParts(site.tree).some((text) => !isCallerClassName(text) && !readsModule(text))) return "any";
-      for (const leaf of leavesOf(site.tree)) for (const token of leaf.tokens) out.add(token);
+      const calls = sequences(site.tree);
+      if (!calls) return "any";
+      // Each call as the merge reads it: the root's words, and the caller's where its className stands. A Module's class
+      // is no word.
+      for (const items of calls) {
+        const written = items.flatMap((item): (string | null)[] => ("kind" in item ? (isCallerClassName(item.text) ? [null] : []) : item.tokens));
+        written.forEach((word, index) => {
+          if (word === null) return;
+          const places = out.get(word) ?? [];
+          places.push({ before: written.slice(0, index), after: written.slice(index + 1) });
+          out.set(word, places);
+        });
+      }
     }
   }
   return out;
 }
 
 /** What a component's root may take or drop (rootWords), read once per component. */
-const rootWordsRead = new WeakMap<Element, Set<string> | "any">();
+const rootWordsRead = new WeakMap<Element, Map<string, RootPlace[]> | "any">();
 /** Whether a merge keeps a word written among others, per merge, words before, word and words after. */
 const keptRead = new WeakMap<object, Map<string, boolean>>();
 
@@ -2186,18 +2218,25 @@ export function passedFlips(oracle: { merge: (classes: string) => string }, word
 
 /**
  * Whether a word is on the element a site's classes land on, on one side and not the other, through what merges them
- * there: a component's root that merges its own words with the caller's keeps or drops one by what the caller passes
- * (`flex` beside a caller's `block` before, beside a Module's class after). `on` is the element the site sits on,
- * `byClassName` whether the site is its className; classes given another way, or on no element the file shows, land
- * somewhere that may merge any word. `pairs` are the site's words on each side, per combination.
+ * there: a component's root that merges its own words with the caller's keeps or drops one by what the caller passes,
+ * read where the caller's className stands in its call (`cn("flex", className)` drops its `flex` beside a caller's
+ * `block` before, and keeps it beside a Module's class after; `cn(className, "flex")` keeps it on both sides). `on` is the
+ * element the site sits on, `byClassName` whether the site is its className; classes given another way, or on no element
+ * the file shows, land somewhere that may merge any word, read as ahead of the caller's. `pairs` are the site's words on
+ * each side, per combination.
  */
 export function rootFlips(input: ReachInput, on: Element | undefined, byClassName: boolean, word: string, pairs: { old: Words; new: Words }[]): boolean {
   if (on?.closed) return false;
-  let root: Set<string> | "any" | undefined = on && byClassName ? rootWordsRead.get(on) : "any";
+  let root: Map<string, RootPlace[]> | "any" | undefined = on && byClassName ? rootWordsRead.get(on) : "any";
   if (root === undefined && on) rootWordsRead.set(on, (root = rootWords(input, on)));
-  if (root !== "any" && root !== undefined && !root.has(word)) return false;
   const { oracle } = input.context;
-  return pairs.some((pair) => mergeKeeps(oracle, word, [], pair.old.words) !== mergeKeeps(oracle, word, [], pair.new.words));
+  if (root === "any" || root === undefined) return pairs.some((pair) => mergeKeeps(oracle, word, [], pair.old.words) !== mergeKeeps(oracle, word, [], pair.new.words));
+  const places = root.get(word) ?? [];
+  const keeps = (place: RootPlace, words: string[]) => {
+    const around = (items: (string | null)[]) => items.flatMap((item) => (item === null ? words : [item]));
+    return mergeKeeps(oracle, word, around(place.before), around(place.after));
+  };
+  return pairs.some((pair) => places.some((place) => keeps(place, pair.old.words) !== keeps(place, pair.new.words)));
 }
 
 /** Whether a class attribute holds a word: unknown for a Module's class where it reads that Module by a key (`*@m…`). */
@@ -2376,7 +2415,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
   // or not: on the site's element, on an element around it the file shows, or, where what's around opens onto what the
   // file can't show (a component, `{children}`, or the page around the file for a rule with `:has()`, a `+` or a `~`, or
   // an `of S` in `:nth-child()` or `:nth-last-child()`, anywhere in it), on any element.
-  const attributeRules: { selector: string; matched: string; words?: string[]; loose?: boolean; token?: string }[] = [
+  const attributeRules: { selector: string; matched: string; words?: string[]; loose?: boolean; token?: string; past?: boolean }[] = [
     ...input.elementRules.pairs.flatMap((pair) => {
       const matched = matchedOf((pair.old ?? pair.new)!);
       if (testsClassAttribute(pair.selector)) return [{ selector: pair.selector, matched }];
@@ -2385,29 +2424,45 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     }),
     ...(input.classAttributeRules ?? []).map((rule) => ({ selector: rule.selector, matched: rule.matched ?? rule.selector, ...(rule.words ? { words: rule.words } : {}), loose: rule.loose })),
   ];
-  // So is a utility a site keeps (a class string the conversion holds keeps all of its own, on both sides) whose rule for
-  // its element tests a class, or the class attribute, on another element (`[.flex_&]:text-red-500`,
-  // `[[class~=flex]_&]:text-red-500`, `[&:has(>.flex)]:p-2`): written with the utility's class for `&`. One the conversion
-  // moves is said as the rule it writes in the Module (classAttributeRules). One that tests the class attribute isn't said
-  // again at a site that keeps it, whose own comparison says it (verify.ts).
+  // So is a utility a site keeps (a class string the conversion holds keeps all of its own, on both sides) whose rule tests
+  // a class, or the class attribute, on an element other than the one it styles, its own element (`[.flex_&]:text-red-500`,
+  // `[[class~=flex]_&]:text-red-500`, `[&:has(>.flex)]:p-2`) or one past it (`[.flex_&_svg]:size-4`): written with the
+  // utility's class for `&`, and read, as a sheet's rule is, against each class it tests there. Its own class counts where
+  // `&` is written more than once (`[&+&]:mt-4`), all but one `&` another element; written once, `&` is the element the
+  // rule starts from, and a site that converts the utility compares what its rule gives there and past it. One the
+  // conversion moves is said as the rule it writes in the Module (classAttributeRules). One that tests the class attribute
+  // isn't said again at a site that keeps it, whose own comparison says it (verify.ts), nor, where it styles past its
+  // element, at a converted site around an element whose site keeps it: the rules that site's classes reach other elements
+  // by say it there (below).
   const kept = new Set<string>();
   for (const pair of input.pairs) for (const leaf of leavesOf(pair.tree)) for (const token of leaf.tokens) kept.add(token);
   const utilityRules = new Map<string, (typeof attributeRules)[number]>();
   for (const token of kept) {
     for (const entry of oracle.classCss(token)?.entries ?? []) {
-      if (readReach(entry) !== "own") continue;
       const written = selectorOf(entry);
       const matched = written.replaceAll("&", `.${token.replace(/[^\w-]/g, (ch) => `\\${ch}`)}`);
       if (utilityRules.has(matched)) continue;
       const selector = written.replaceAll("&", `.${escapeClass(token)}`);
-      if (aroundTexts(matched).some(testsClassAttribute)) utilityRules.set(matched, { selector, matched, token });
+      if (aroundTexts(matched).some(testsClassAttribute)) utilityRules.set(matched, { selector, matched, token, ...(readReach(entry) === "own" ? {} : { past: true }) });
       else {
-        const words = aroundWords(matched);
+        const once = ampersands(written) === 1;
+        const words = aroundWords(matched).filter((word) => !once || word !== token);
         if (words.length > 0) utilityRules.set(matched, { selector, matched, words });
       }
     }
   }
   attributeRules.push(...utilityRules.values());
+  /** For a kept utility whose rule styles past its element and tests the class attribute: the elements around one whose site keeps it. */
+  const saidAround = new Map<string, Set<Element>>();
+  for (const rule of utilityRules.values()) {
+    if (!rule.past || saidAround.has(rule.token!)) continue;
+    const near = new Set<Element>();
+    for (const view of views) {
+      const from = holders.get(view);
+      if (from && view.combos?.some((combo) => combo?.new.tokens.includes(rule.token!))) for (const element of nearOf(from).near) near.add(element);
+    }
+    saidAround.set(rule.token!, near);
+  }
   if (attributeRules.length > 0) {
     for (const view of views) {
       if (!view.changed) continue;
@@ -2416,6 +2471,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const around = shown ? nearOf(shown) : { near: [], open: true };
       for (const rule of attributeRules) {
         if (rule.token !== undefined && view.combos?.some((combo) => combo?.new.tokens.includes(rule.token!))) continue;
+        if (rule.past && holder && saidAround.get(rule.token!)?.has(holder)) continue;
         const words = rule.words?.filter((word) => flips(view, [word]));
         if (words && words.length === 0) continue;
         const parts = partsOf(rule.matched);
@@ -2451,8 +2507,19 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         if (view.changed) report(view.line, classAttributeReason(selector), view, rule);
         if (from) for (const element of nearOf(from).near) if (element.site?.changed) report(element.site.line, classAttributeReason(selector), element.site, rule);
       }
+      // One this can't follow is said at its site, where that changed. One that writes `&` where this can't follow it
+      // (`[:has(>&)]:p-2`, which styles the parent; `&` inside `:not()` or an `of S`; an `:is()` list with `&` in two of its
+      // selectors) may style any element around the one it starts from: said at each converted site around that element
+      // too, as above. One that writes no `&` (a utility's nested `:where(p)`) styles, as CSS nesting reads it, a descendant
+      // of that element, never one above or beside it: it isn't said around it, and what it gives a descendant isn't
+      // compared (the README's "It doesn't cover").
       if (!reach) {
         if (view.changed) report(view.line, `reaches through a selector this can't follow, ${describe(selector, row)}`, view);
+        if (from && ampersands(selector) > 0) {
+          for (const element of nearOf(from).near) {
+            if (element.site?.changed) report(element.site.line, `the classes of ${labelOf(from)} reach through a selector this can't follow, ${describe(selector, row)}`, element.site);
+          }
+        }
         continue;
       }
       if (!from) {

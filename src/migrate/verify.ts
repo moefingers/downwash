@@ -1171,6 +1171,8 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   });
   /** The old file's elements, each class site read on both sides (layoutOf): set once the sites are paired, before any is compared. */
   let layout: Layout | undefined;
+  /** Each site's view in the layout, by the site: set with it. */
+  let siteViews: Map<Site, Layout["views"][number]> | undefined;
   /** Where a site's classes land: on its element itself for a className on a tag or a passThrough, else somewhere that element renders. */
   const placeOf = (site: Site): Place | undefined => {
     if (!site.attribute || !t.isJsxAttribute(site.node)) return undefined;
@@ -1387,6 +1389,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
     const site = siteKey(oldSite.node, oldFile, t);
     const place = placeOf(oldSite);
     const land = landerFor(place);
+    const view = siteViews?.get(oldSite);
     const oldCombos = combinations(oldSite.tree);
     const newCombos = moduleCombinations(newTree, readers.new.text);
     const reach = () => {
@@ -1578,7 +1581,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       const merges = (oldSite.merged || newMerged) && (classes.old.open || classes.new.open);
       const sideWords = [{ old: { words: classes.old.words, modules: [] }, new: { words: classes.new.words, modules: [] } }];
       // What's passed in is merged where it stands in the call (passedFlips), as the site's view reads it.
-      const merging = layout?.views.find((view) => view.site === oldSite)?.attribute?.[index] ?? sideWords[0]!;
+      const merging = view?.attribute?.[index] ?? sideWords[0]!;
       const byClassName = oldSite.attribute === "className" || oldSite.attribute === "class";
       const changesClass = (word: string) =>
         classes.old.words.includes(word) !== classes.new.words.includes(word) ||
@@ -1706,6 +1709,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
   };
   const placed = layoutOf(reachInput);
   layout = placed;
+  siteViews = new Map(placed.views.map((each) => [each.site, each]));
   oldSites.forEach((oldSite, siteIndex) => {
     const newSite = newSites[siteIndex];
     if (newSite) compareSite(oldSite, newSite.tree, newSite.merged);

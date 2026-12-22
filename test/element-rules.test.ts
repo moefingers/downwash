@@ -10,7 +10,7 @@ import ts from "typescript";
 import { nthOf, specificity } from "../src/css/selector.ts";
 import { emptyTables, localClasses, matchedIn, readModule, readStylesheet, readTokens } from "../src/css/sheet.ts";
 import { loadOracle } from "../src/migrate/oracle.ts";
-import { aroundWords, classAttributeWords, landOn, ownClasses, selectorOf, testsClassAttribute } from "../src/migrate/reach.ts";
+import { ampersands, aroundWords, classAttributeWords, landOn, ownClasses, selectorOf, testsClassAttribute } from "../src/migrate/reach.ts";
 import { translate } from "../src/migrate/translate.ts";
 import { projectUnproved, verify, type VerifyReport } from "../src/migrate/verify.ts";
 import { settleProject, type AcceptRequest, type MigrateConfig } from "../src/migrate/config.ts";
@@ -96,6 +96,8 @@ const SHEETS: Record<string, string> = {
   ".element-rules-spread.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\na { color: green; }\n`,
   // A plugin, whose base styles no sheet here holds.
   ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
+  // A utility whose nested rule writes no `&`, as a typography plugin's `prose` does: the class is refused, and held.
+  ".element-rules-prose.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@utility prose {\n  color: red;\n  :where(p):not(:where([class~="not-prose"], [class~="not-prose"] *)) {\n    margin-top: 1rem;\n  }\n}\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
   ".element-rules-legacy.tmp.css": `@layer theme, base, components, utilities;\n@import "./.element-rules-legacy-part.tmp.css";\n@import "tailwindcss";\n`,
   ".element-rules-legacy-part.tmp.css": "@layer utilities {\n  [data-tone] { margin-bottom: 1rem; }\n}\n",
@@ -814,6 +816,30 @@ test("a component's root that merges its own words with the caller's keeps or dr
   assert.ok(!joined.unproved.some((row) => /tests \.flex/.test(row.reason)), JSON.stringify(joined.unproved));
 });
 
+test("a component's root merges the caller's className where it stands in its call: its own word after the caller's wins on both sides, and nothing is said", () => {
+  const props = "({ className, children }: { className?: string; children?: unknown })";
+  writeFileSync(file("Leading.tsx"), `import { cn } from "./cn";\nexport const Leading = ${props} => <div className={cn("flex", className)}>{children}</div>;\n`);
+  writeFileSync(file("Trailing.tsx"), `import { cn } from "./cn";\nexport const Trailing = ${props} => <div className={cn(className, "flex")}>{children}</div>;\n`);
+  // A rule on the root's own class in a state (verify's own comparison), and one that reaches its child (reach.ts).
+  writeFileSync(file("Orders.module.css"), ".card {\n  margin: 0;\n}\n.card:global(.flex) {\n  gap: 1rem;\n}\n:global(.flex) > p {\n  letter-spacing: 1px;\n}\n");
+  const ordered = (component: string, name: string) =>
+    verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: `import { cn } from "./cn";\nimport { ${component} } from "./${component}";\nimport s from "./Orders.module.css";\nexport const a = <${component} className={cn(s.card, "block")}><p>x</p></${component}>;\n`,
+      newSource: `import { cn } from "./cn";\nimport { ${component} } from "./${component}";\nimport s from "./Orders.module.css";\nimport styles from "./${name}.module.css";\nexport const a = <${component} className={cn(s.card, styles.c0)}><p>x</p></${component}>;\n`,
+      moduleCss: [".c0 {\n  display: block;\n}\n"],
+      oldModuleCss: "",
+    });
+  // `cn("flex", className)`: the caller's `block` after the root's flex drops it before; the Module's class keeps it after.
+  const leading = ordered("Leading", "Ordering");
+  for (const reason of ["`:global(.flex) > p` tests .flex, which the conversion changes here", "`&.flex` tests .flex on the element"]) {
+    assert.ok(leading.unproved.some((row) => row.line === 4 && row.reason.startsWith(reason)), `${reason}: ${JSON.stringify(leading.unproved)}`);
+  }
+  // `cn(className, "flex")`: the root's flex after the caller's words wins beside `block` and beside the Module's class.
+  const trailing = ordered("Trailing", "Ordering2");
+  assert.ok(!trailing.unproved.some((row) => /tests \.flex/.test(row.reason)), JSON.stringify(trailing.unproved));
+});
+
 test("a Module rule's state that is a class it doesn't own is the element's class: said where the conversion adds or drops it", () => {
   writeFileSync(file("Gaps.module.css"), ".card:global(.flex) {\n  gap: 1rem;\n}\n.card:global(.active) {\n  color: red;\n}\n");
   const gapped = (before: string, after: string, rule: string, name: string) =>
@@ -1033,6 +1059,116 @@ test("a held class string's variant that tests a class on another element is sai
   // One that tests the class attribute on the div, which every conversion rewrites, is said there.
   const prefixed = held("mt-2", "[[class^=mt]_&]:text-red-500", "HeldFlex4.tsx");
   assert.ok(said(prefixed, "tests the class attribute, which the conversion rewrites"), JSON.stringify(prefixed.unproved));
+});
+
+test("a held class string's variant that styles past its element is read against the class it tests on another element", () => {
+  // The config holds the span's string, its variant with it; the div's classes convert. `.flex & svg` sizes the svg while
+  // the div has `flex`: it does before, and not after.
+  const holding: typeof context = {
+    ...context,
+    config: { ...context.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("text-red-500") ? "held here" : undefined) },
+  };
+  const held = (outer: string, name: string) =>
+    convert(`export const a = <div className="${outer}"><span className="[.flex_&_svg]:size-4 text-red-500"><svg /></span></div>;\n`, name, holding).check();
+  const flexed = held("flex", "HeldPast.tsx");
+  assert.ok(
+    flexed.unproved.some((row) => row.line === 1 && row.reason.includes("size-4") && row.reason.includes("` tests .flex, which the conversion changes here")),
+    JSON.stringify(flexed.unproved),
+  );
+  // Control: the div's conversion leaves `flex` alone.
+  const spaced = held("mt-2", "HeldPast2.tsx");
+  assert.ok(!spaced.unproved.some((row) => /tests \.flex/.test(row.reason)), JSON.stringify(spaced.unproved));
+  // Control: a held `[&_svg]:size-4` tests no class but its own, which the conversion moves from the span beside it: that
+  // span's own comparison reads what reaches its svg, and nothing more is said.
+  const beside = convert(
+    `export const a = <div><span className="[&_svg]:size-4 text-red-500"><svg /></span><span className="[&_svg]:size-4"><svg /></span></div>;\n`,
+    "HeldPast3.tsx",
+    holding,
+  ).check();
+  assert.ok(!beside.unproved.some((row) => /tests \.\[&_svg\]:size-4/.test(row.reason)), JSON.stringify(beside.unproved));
+  // `group-[.flex]:`, which Tailwind writes `:is(:where(.group):is(.flex) &)`: a site with it is always held, as it reads a
+  // marker. Said where the div's `flex` converts; never for `group`, which the div keeps.
+  const grouped = (outer: string, name: string) => convert(`export const a = <div className="${outer}"><p className="group-[.flex]:text-red-500">x</p></div>;\n`, name).check();
+  const grouping = grouped("group flex", "HeldGroup.tsx");
+  assert.ok(
+    grouping.unproved.some((row) => row.line === 1 && row.reason.includes("text-red-500") && row.reason.includes("` tests .flex, which the conversion changes here")),
+    JSON.stringify(grouping.unproved),
+  );
+  assert.ok(!grouping.unproved.some((row) => /tests \.group\b|tests \.flex, \.group/.test(row.reason)), JSON.stringify(grouping.unproved));
+  const groupSpaced = grouped("group mt-2", "HeldGroup2.tsx");
+  assert.ok(!groupSpaced.unproved.some((row) => /tests \.(?:flex|group)/.test(row.reason)), JSON.stringify(groupSpaced.unproved));
+});
+
+test("a held class string's variant that writes `&` twice tests its own class on another element: said where the conversion changes it there", () => {
+  const holding: typeof context = {
+    ...context,
+    config: { ...context.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("text-red-500") ? "held here" : undefined) },
+  };
+  // `& + &` gives the second li its margin while the first has the utility: the first converts, and the held second loses it.
+  const report = convert(`export const a = <ul><li className="[&+&]:mt-4">a</li><li className="[&+&]:mt-4 text-red-500">b</li></ul>;\n`, "HeldTwice.tsx", holding).check();
+  assert.ok(report.unproved.some((row) => row.line === 1 && row.reason.includes("tests .[&+&]:mt-4, which the conversion changes here")), JSON.stringify(report.unproved));
+  // `&` counts where it's the element: not escaped, nor in a quoted value or an attribute selector.
+  assert.equal(ampersands("& + &"), 2);
+  assert.equal(ampersands("&:has(+ &)"), 2);
+  assert.equal(ampersands(".flex & svg"), 1);
+  assert.equal(ampersands('& [data-x="a&b"]'), 1);
+  assert.equal(ampersands("& [data-x=a&b] .y"), 1);
+  assert.equal(ampersands("& .a\\&b"), 1);
+  assert.equal(ampersands(":is(:where(.group):is(.flex) &)"), 1);
+});
+
+test("a held variant that styles past its element and tests the class attribute is one row at the converted site around it", () => {
+  // `[class^=text-] & svg` sizes the svg while the div's class attribute starts with `text-`: it does before, and not after.
+  // The rules the span's classes reach the svg by say it at the div; the kept utility's own reading doesn't say it again.
+  const holding: typeof context = {
+    ...context,
+    config: { ...context.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("text-red-500") ? "held here" : undefined) },
+  };
+  const report = convert(
+    `export const a = <div className="text-sm"><span className="[[class^=text-]_&_svg]:size-4 text-red-500"><svg /></span></div>;\n`,
+    "HeldPastAttribute.tsx",
+    holding,
+  ).check();
+  const rows = report.unproved.filter((row) => row.reason.startsWith("`[class^") && /\bsvg\b/.test(row.reason) && /tests the class attribute/.test(row.reason));
+  assert.equal(rows.length, 1, JSON.stringify(report.unproved));
+  assert.equal(rows[0]!.line, 1);
+  // B's div holds what a caller passes, which may be A's markup: the rule may land under it, where no element that keeps
+  // the utility is around. The kept utility's own reading says it there, once.
+  const apart = convert(
+    `export const A = () => <div><span className="[[class^=text-]_&_svg]:size-4 text-red-500"><svg /></span></div>;\nexport const B = ({ children }: { children?: unknown }) => <div className="text-sm">{children}</div>;\n`,
+    "HeldPastAttribute2.tsx",
+    holding,
+  ).check();
+  const away = apart.unproved.filter((row) => row.line === 2 && row.reason.startsWith("`[class^") && row.reason.includes("size-4") && /tests the class attribute/.test(row.reason));
+  assert.equal(away.length, 1, JSON.stringify(apart.unproved));
+});
+
+test("a held variant that styles an element by a selector this can't follow is said at each converted site around its own", () => {
+  const holding: typeof context = {
+    ...context,
+    config: { ...context.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("text-red-500") ? "held here" : undefined) },
+  };
+  // `:has(>&)` pads the div that holds the span. The div's `p-4` becomes an unlayered Module rule, which beats it: the
+  // padding goes from the span's to the div's own, and the rule can't be followed to the div to compare it.
+  const report = convert(`export const a = <div className="p-4"><span className="[:has(>&)]:p-2 text-red-500" /></div>;\n`, "HeldUp.tsx", holding).check();
+  assert.ok(
+    report.unproved.some((row) => row.line === 1 && row.site === '<div> className="p-4"' && row.reason.includes("reach through a selector this can't follow") && /:has\(\s*>\s*&\s*\)/.test(row.reason)),
+    JSON.stringify(report.unproved),
+  );
+  // Control: nothing around the span converts; the p that does is in markup of its own.
+  const apart = convert(`export const a = <div><span className="[:has(>&)]:p-2 text-red-500" /></div>;\nexport const b = <p className="p-4">x</p>;\n`, "HeldUp2.tsx", holding).check();
+  assert.ok(!apart.unproved.some((row) => /can't follow/.test(row.reason)), JSON.stringify(apart.unproved));
+});
+
+test("a held utility's nested rule that writes no `&` styles only what its element holds: nothing is said around it", async () => {
+  // `prose` is refused, its nested `:where(p):not(…)` naming no class of its own; CSS nesting reads that rule as a
+  // descendant of the prose element. Converting the section above it and the aside beside it changes nothing it gives.
+  const prosed = await contextOn("test/.element-rules-prose.tmp.css");
+  const source = `export const a = (\n  <section className="p-4">\n    <div className="prose">\n      <p>x</p>\n    </div>\n    <aside className="mt-2">y</aside>\n  </section>\n);\n`;
+  const { draft, check } = convert(source, "Prosed.tsx", prosed);
+  assert.ok(draft.refused.some((row) => row.line === 3 && /doesn't name the class/.test(row.reason)), JSON.stringify(draft.refused));
+  const report = check();
+  assert.ok(!report.unproved.some((row) => /can't follow/.test(row.reason)), JSON.stringify(report.unproved));
 });
 
 test("a site whose Module class has no rule of its own isn't counted as changed", () => {
