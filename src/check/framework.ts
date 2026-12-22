@@ -46,11 +46,21 @@ export function findingKey(finding: Finding): string {
   return finding.key ?? `${finding.file ?? ""} ${finding.message}`.trim();
 }
 
+/** One check run against its exemptions and probes. A check that throws fails as blind, and the checks after it still run. */
 export async function runCheck<Options>(
   check: Check<Options>,
   options: Options,
   exemptions: Exemption[] = [],
 ): Promise<Outcome> {
+  try {
+    return await outcomeOf(check, options, exemptions);
+  } catch (error) {
+    const why = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return { name: check.name, promise: check.promise, ok: false, read: 0, findings: [], stale: [], blind: [`it stopped: ${why}`] };
+  }
+}
+
+async function outcomeOf<Options>(check: Check<Options>, options: Options, exemptions: Exemption[]): Promise<Outcome> {
   const { findings, read } = await check.run(options);
   const used = new Set<string>();
   const allowed = new Set(exemptions.map((row) => row.key));

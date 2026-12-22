@@ -112,26 +112,30 @@ function inLab(L: number, a: number, b: number, alpha: number, missing: Missing)
 
 const PLAIN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%?$/;
 
+/** The largest number a browser keeps, a 32-bit float's; one past it is clamped to it. */
+const LARGEST = 3.4028234663852886e38;
+
 /**
  * A channel: a number, a percentage of `percentOf`, or `none`, which is 0 (CSS Color 4, "missing components"). One past
- * what a double holds is the largest one, as CSS clamps it. NaN for anything else.
+ * the largest a browser keeps is that one. NaN for anything else.
  */
 function number(text: string, percentOf = 1): number {
   if (text === "none") return 0;
   if (!PLAIN.test(text)) return Number.NaN;
   const n = text.endsWith("%") ? (Number(text.slice(0, -1)) / 100) * percentOf : Number(text);
-  return Math.min(Number.MAX_VALUE, Math.max(-Number.MAX_VALUE, n));
+  return Math.min(LARGEST, Math.max(-LARGEST, n));
 }
 
 /** Degrees in one of each angle unit. */
 const ANGLE: Record<string, number> = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
 
-/** A hue: a number of degrees, an angle, or `none`. NaN for a percentage, which a hue never takes. */
+/** A hue in degrees from 0 to 360: a number of degrees, an angle, or `none`. NaN for a percentage, which a hue never takes. */
 function hue(text: string): number {
   if (text === "none") return 0;
   const [, value = "", unit = "deg"] = /^(.*?)(deg|grad|rad|turn)?$/.exec(text) ?? [];
   if (value.endsWith("%")) return Number.NaN;
-  return number(value) * ANGLE[unit]!;
+  const degrees = number(value) * ANGLE[unit]!;
+  return ((degrees % 360) + 360) % 360;
 }
 
 /** The functions that also take the legacy form, channels and alpha between commas. */
@@ -161,11 +165,26 @@ function channels(
 }
 
 /**
- * A colour in any of the supported forms. Null for any other form, and for one with a channel that isn't a plain value,
- * such as a `calc()` or a relative colour's. Custom properties must be resolved first.
+ * The longest colour read, and the most color-mix() calls read inside one another. Browsers read longer and deeper; past
+ * either, a colour is left unread, so reading one never takes long.
+ */
+const LONGEST_COLOUR = 2 ** 16;
+const DEEPEST_MIX = 64;
+
+/**
+ * The widest OKLab a, b or chroma read in oklab() and oklch(), and the widest of any OKLab coordinate of a colour entering
+ * a mix. Past about 1e13 there, browsers' arithmetic overflows and paints white.
+ */
+const WIDEST = 1e12;
+
+/**
+ * A colour in any of the supported forms. Null for any other form, for one with a channel that isn't a plain value, such
+ * as a `calc()` or a relative colour's, and for one past LONGEST_COLOUR, DEEPEST_MIX or WIDEST. Custom properties must be
+ * resolved first.
  */
 export function parseColor(text: string): Rgba | null {
-  return settled(readColor(text))?.color ?? null;
+  if (text.length > LONGEST_COLOUR) return null;
+  return settled(readColor(text, 0))?.color ?? null;
 }
 
 /** A colour read with every channel a finite number, each clamped to its range; null where one isn't. */
@@ -176,8 +195,8 @@ function settled(read: Read | null): Read | null {
   return { ...read, color: { r: clamp(r), g: clamp(g), b: clamp(b), a: clamp(a) } };
 }
 
-/** As parseColor, but a channel it can't read is NaN, which compares false with every ratio. */
-function readColor(text: string): Read | null {
+/** As parseColor, inside `depth` mixes, but a channel it can't read is NaN, which compares false with every ratio. */
+function readColor(text: string, depth: number): Read | null {
   const value = text.trim().toLowerCase();
   if (value === "transparent") return inSrgb({ r: 0, g: 0, b: 0, a: 0 });
   if (value === "white") return inSrgb({ r: 1, g: 1, b: 1, a: 1 });
@@ -192,7 +211,7 @@ function readColor(text: string): Read | null {
   const call = /^([a-z-]+)\((.*)\)$/s.exec(value);
   if (!call) return null;
   const [, name, inner] = call as unknown as [string, string, string];
-  if (name === "color-mix") return readMix(inner);
+  if (name === "color-mix") return readMix(inner, depth);
   const read = channels(name, inner);
   if (!read) return null;
   const { parts, alpha, alphaNone, legacy } = read;
@@ -207,13 +226,13 @@ function readColor(text: string): Read | null {
   // Saturation and lightness run to 100, with or without the percent sign; between commas, only with it.
   if (name === "hsl" || name === "hsla") {
     if (legacy && !(parts[1].endsWith("%") && parts[2].endsWith("%"))) return null;
-    const h = hue(parts[0]);
-    const color = fromHsl(((h % 360) + 360) % 360, clamp(number(parts[1], 100) / 100), clamp(number(parts[2], 100) / 100), alpha);
+    const color = fromHsl(hue(parts[0]), clamp(number(parts[1], 100) / 100), clamp(number(parts[2], 100) / 100), alpha);
     return inSrgb(color, missing(none(2)));
   }
   // Lightness is clamped to its range and a negative chroma to 0 when the colour is read, as browsers do.
   if (name === "oklch") {
     const C = Math.max(0, number(parts[1], 0.4));
+    if (C > WIDEST) return null;
     const h = (hue(parts[2]) * Math.PI) / 180;
     return inOklab([clamp(number(parts[0])), C * Math.cos(h), C * Math.sin(h)], alpha, missing(none(0)));
   }
@@ -227,7 +246,9 @@ function readColor(text: string): Read | null {
     return inLab(clampTo(number(parts[0], 100), 100), C * Math.cos(h), C * Math.sin(h), alpha, missing(none(0)));
   }
   if (name === "oklab") {
-    return inOklab([clamp(number(parts[0])), number(parts[1], 0.4), number(parts[2], 0.4)], alpha, missing(none(0), none(1), none(2)));
+    const [a, b] = [number(parts[1], 0.4), number(parts[2], 0.4)];
+    if (Math.abs(a) > WIDEST || Math.abs(b) > WIDEST) return null;
+    return inOklab([clamp(number(parts[0])), a, b], alpha, missing(none(0), none(1), none(2)));
   }
   return null;
 }
@@ -236,12 +257,13 @@ function readColor(text: string): Read | null {
  * `color-mix(in oklab, a p%, b q%)`, the method left out meaning OKLab, or null where either colour can't be read or a
  * share is outside 0% to 100%, as browsers drop both. Shares that come to 0% mix half and half at alpha 0.
  */
-function readMix(inner: string): Read | null {
+function readMix(inner: string, depth: number): Read | null {
+  if (depth >= DEEPEST_MIX) return null;
   const pieces = splitTopLevel(inner, ",");
   const colours = pieces.length === 3 && pieces[0] === "in oklab" ? pieces.slice(1) : pieces.length === 2 ? pieces : null;
   if (!colours) return null;
-  const a = mixPart(colours[0]!);
-  const b = mixPart(colours[1]!);
+  const a = mixPart(colours[0]!, depth);
+  const b = mixPart(colours[1]!, depth);
   if (!a || !b) return null;
   const p = a.share ?? (b.share === undefined ? 0.5 : 1 - b.share);
   const q = b.share ?? 1 - p;
@@ -252,23 +274,24 @@ function readMix(inner: string): Read | null {
   return mixOklab(a.read, b.read, p, q);
 }
 
-/** One colour of a mix, and its share where one is written, before the colour or after it. */
-function mixPart(piece: string): { read: Read; share: number | undefined } | null {
+/** One colour of a mix, and its share where one is written, before the colour or after it. The share is read first. */
+function mixPart(piece: string, depth: number): { read: Read; share: number | undefined } | null {
   const parts = splitTopLevel(piece, " ");
   const at = parts[0]?.endsWith("%") ? 0 : parts.at(-1)?.endsWith("%") ? parts.length - 1 : -1;
+  const share = at === -1 ? undefined : number(parts[at]!);
+  if (share !== undefined && !(share >= 0 && share <= 1)) return null;
   const rest = parts.filter((_, i) => i !== at);
-  const read = rest.length > 0 ? settled(readColor(rest.join(" "))) : null;
-  if (!read) return null;
-  if (at === -1) return { read, share: undefined };
-  const share = number(parts[at]!);
-  return share >= 0 && share <= 1 ? { read, share } : null;
+  const read = rest.length > 0 ? settled(readColor(rest.join(" "), depth + 1)) : null;
+  if (!read || read.lab.some((coordinate) => Math.abs(coordinate) > WIDEST)) return null;
+  return { read, share };
 }
 
 const AXES = ["L", "a", "b"] as const;
 
 /**
  * color-mix() in OKLab, per CSS Color 5: a component one colour leaves missing takes the other's, and one both leave
- * missing stays missing; then premultiplied and interpolated, before clipping.
+ * missing is 0 and stays missing; then premultiplied and interpolated, before clipping. Where both leave alpha missing,
+ * nothing is premultiplied (CSS Color 4: a missing alpha's premultiplied value is the value itself), and the mix has alpha 0.
  */
 function mixOklab(x: Read, y: Read, p: number, q: number): Read {
   const total = p + q;
@@ -278,12 +301,16 @@ function mixOklab(x: Read, y: Read, p: number, q: number): Read {
   const yLab: Vec3 = [...y.lab];
   const missing: Missing = { ...PRESENT, alpha: x.missing.alpha && y.missing.alpha };
   AXES.forEach((axis, i) => {
-    if (x.missing[axis] && y.missing[axis]) missing[axis] = true;
-    else if (x.missing[axis]) xLab[i] = yLab[i]!;
+    if (x.missing[axis] && y.missing[axis]) {
+      missing[axis] = true;
+      xLab[i] = 0;
+      yLab[i] = 0;
+    } else if (x.missing[axis]) xLab[i] = yLab[i]!;
     else if (y.missing[axis]) yLab[i] = xLab[i]!;
   });
-  const xAlpha = x.missing.alpha && !y.missing.alpha ? y.color.a : x.color.a;
-  const yAlpha = y.missing.alpha && !x.missing.alpha ? x.color.a : y.color.a;
+  if (missing.alpha) return inOklab([0, 1, 2].map((i) => xLab[i]! * pn + yLab[i]! * qn) as Vec3, 0, missing);
+  const xAlpha = x.missing.alpha ? y.color.a : x.color.a;
+  const yAlpha = y.missing.alpha ? x.color.a : y.color.a;
   const alpha = xAlpha * pn + yAlpha * qn;
   if (alpha === 0) return { color: { r: 0, g: 0, b: 0, a: 0 }, lab: [0, 0, 0], missing };
   const premul = (i: number) => (xLab[i]! * xAlpha * pn + yLab[i]! * yAlpha * qn) / alpha;

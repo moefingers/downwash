@@ -441,7 +441,7 @@ export function onNewTokens(
 }
 
 const LEADING = /^--text-[\w-]+--line-height$/;
-const RATIO = /^calc\(\s*[\d.]+\s*\/\s*[\d.]+\s*\)$/;
+const RATIO = /^calc\(\s*(?:\d+(?:\.\d+)?|\.\d+)\s*\/\s*(?:\d+(?:\.\d+)?|\.\d+)\s*\)$/;
 
 /** Whether a rule set holds in a condition: used by callers comparing a whole site. */
 export function effectiveAt(entries: Entry[], when: Condition, subject: string): Map<string, string> {

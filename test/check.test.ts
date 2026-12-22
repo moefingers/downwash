@@ -10,12 +10,15 @@ import { formatOutcome, runCheck, type Check } from "../src/check/framework.ts";
 import { tokensCheck } from "../src/check/tokens.ts";
 import { classesCheck, classProbes } from "../src/check/classes.ts";
 import { layersCheck } from "../src/check/layers.ts";
-import { breakpointsCheck } from "../src/check/breakpoints.ts";
+import { breakpointsCheck, problemsIn } from "../src/check/breakpoints.ts";
 import { scopesCheck, scopeProbes } from "../src/check/scopes.ts";
 import { contrastCheck } from "../src/check/contrast.ts";
 import { supportCheck } from "../src/check/support.ts";
 import { parseColor } from "../src/css/color.ts";
+import { expand } from "../src/css/longhands.ts";
+import { exclusive, implied } from "../src/css/selector.ts";
 import { comparable, lengthInRem, reduceCalc } from "../src/css/values.ts";
+import { expandTransition } from "../src/migrate/verify.ts";
 
 function project(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "downwash-check-"));
@@ -160,7 +163,14 @@ test("contrast: reads a real sheet per theme, tints included", async () => {
   ]);
 });
 
-test("colours: read as browsers read them, and none that browsers drop", () => {
+/** `#f00` mixed half and half with `#00f`, `depth` times over, each mix inside the next. */
+const nestedMix = (depth: number) => {
+  let text = "#f00";
+  for (let i = 0; i < depth; i++) text = `color-mix(in oklab, ${text} 50%, #00f)`;
+  return text;
+};
+
+test("colours: read as browsers read them; what browsers drop, and what downwash doesn't follow, is unread", () => {
   const dropped = [
     "color-mix(in oklab, #000, )",
     "color-mix(in oklab, , #000)",
@@ -183,12 +193,28 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
     "oklab(0.5, 0.1, 0.1)",
     "rgba(0, 0, 0, none)",
     "color-mix(in oklab, 50% #000 50%, #fff)",
-    "color-mix(in srgb, #000, #fff)",
+    // One colour, or three: Chrome 159 drops both, though CSS Color 5's draft allows them.
     "color-mix(in oklab, #000)",
     "color-mix(#000, #fff, #f00)",
     "color-mix(in oklab, #000, #fff, #f00)",
   ];
-  for (const text of dropped) assert.equal(parseColor(text), null, text);
+  // Browsers paint these; downwash reads a mix only in OKLab, only so many inside one another, a colour only so long, and an
+  // OKLab a, b or chroma only so wide (from about 1e13, Chrome's arithmetic overflows and paints white).
+  const unfollowed = [
+    "color-mix(in srgb, #000, #fff)",
+    nestedMix(65),
+    nestedMix(2_000),
+    nestedMix(10_000),
+    `rgb(0 0 0${" ".repeat(70_000)})`,
+    "oklab(0.5 1e200 0)",
+    "oklch(0.5 1e400 30)",
+    "color-mix(in oklab, lab(50 1e16 0), #fff)",
+  ];
+  // Nor what browsers drop, however deep: a share no number, before a colour nested two thousand times.
+  let escaped = "#f00";
+  for (let i = 0; i < 2_000; i++) escaped = `color-mix(\\)% ${escaped}, #00f)`;
+  unfollowed.push(escaped);
+  for (const text of [...dropped, ...unfollowed]) assert.equal(parseColor(text), null, text);
   const read = (text: string) => {
     const color = parseColor(text);
     assert.ok(color, text);
@@ -215,6 +241,12 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
     ["hsl(0 150% 30%)", "hsl(0 100% 30%)"],
     ["rgb(1e400 0 0)", "rgb(255 0 0)"],
     ["rgb(0 0 0 / 1e400)", "rgb(0 0 0)"],
+    // A number past a 32-bit float's largest is that largest, and a hue goes round before it's turned into a colour.
+    ["hsl(1e400 100% 50%)", "hsl(0 100% 50%)"],
+    ["hsl(1e400turn 100% 50%)", "hsl(0 100% 50%)"],
+    ["hsl(1e400rad 100% 50%)", "hsl(240 100% 50%)"],
+    ["oklch(0.7 0.1 1e400)", "oklch(0.7 0.1 0)"],
+    ["hsl(-90 50% 50%)", "hsl(270 50% 50%)"],
     ["color-mix(#000, #fff)", "color-mix(in oklab, #000, #fff)"],
     // A component one colour leaves `none` takes the other's where OKLab has one like it: L, a, b and alpha.
     ["color-mix(in oklab, oklch(none 0 0), oklch(0.5 0 0))", "oklab(0.5 0 0)"],
@@ -231,10 +263,21 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
   for (const [a, b] of same) assert.deepEqual(read(a), read(b), `${a} reads as ${b}`);
   // Shares that come to 0% mix half and half at alpha 0, by CSS Color 5.
   assert.deepEqual(read("color-mix(in oklab, #000 0%, #fff 0%)"), [...read("color-mix(in oklab, #000, #fff)").slice(0, 3), "0.000000"]);
-  // Colours mix before they're clipped to sRGB, as browsers mix them: Chrome 159 paints this 255, 166, 146.
-  const wide = parseColor("color-mix(in oklab, oklch(0.7 0.3 30), white)");
-  assert.ok(wide);
-  assert.deepEqual([wide.r, wide.g, wide.b].map((channel) => Math.round(channel * 255)), [255, 166, 146]);
+  // What Chrome 159 paints, channel by channel.
+  const painted: [string, number[]][] = [
+    // Colours mix before they're clipped to sRGB.
+    ["color-mix(in oklab, oklch(0.7 0.3 30), white)", [255, 166, 146]],
+    // A component both colours leave missing is 0; where both leave alpha missing, nothing is premultiplied.
+    ["color-mix(in oklab, lab(none 50 0), lab(none 50 0))", [27, 0, 0]],
+    ["color-mix(in oklab, lab(50 none 30), lab(50 none 30))", [135, 117, 67]],
+    ["color-mix(in oklab, color-mix(in oklab, rgb(255 0 0 / none), rgb(255 0 0 / none)), rgb(0 0 255))", [140, 83, 162]],
+    [nestedMix(64), [0, 0, 255]],
+  ];
+  for (const [text, rgb] of painted) {
+    const color = parseColor(text);
+    assert.ok(color, text);
+    assert.deepEqual([color.r, color.g, color.b].map((channel) => Math.round(channel * 255)), rgb, text);
+  }
 });
 
 test("contrast: a var() cycle leaves its own tokens unread, and one outside it takes its fallback", async () => {
@@ -254,6 +297,115 @@ test("contrast: a var() cycle leaves its own tokens unread, and one outside it t
     "light --self on --bg unread",
     "light --via on --bg unread",
   ]);
+});
+
+test("contrast: a token whose fallback leads back into a cycle is in it, as CSS Variables words it", async () => {
+  // Chrome 159 reads --q and --o through a fallback; by the spec's text both are in a cycle, so they're unread here,
+  // never a ratio that a browser following the text wouldn't paint.
+  const root = project({
+    "t.css": ":root { --bg: #fff; --a: var(--b, var(--q)); --b: var(--a); --q: var(--a, #000); --x: var(--y); --y: var(--x, var(--o)); --o: var(--y, #000); }\n",
+  });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--q", "--o"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), [
+    "dark --o on --bg unread",
+    "dark --q on --bg unread",
+    "light --o on --bg unread",
+    "light --q on --bg unread",
+  ]);
+});
+
+test("contrast: a token read through many others is read once, and one longer than browsers keep is unread", async () => {
+  // Each token mixes the one before it twice, so its text doubles: --c17 is 4,063,205 characters, past the 2,097,152 Chrome
+  // keeps. Read again at every mention, --c24 would take 2^24 reads.
+  const chain = Array.from({ length: 24 }, (_, i) => `--c${i + 1}: color-mix(in oklab, var(--c${i}) 60%, var(--c${i}));`).join(" ");
+  const root = project({ "t.css": `:root { --bg: #fff; --c0: #000; ${chain} }\n` });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--c3", "--c17", "--c24"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), [
+    "dark --c17 on --bg unread",
+    "dark --c24 on --bg unread",
+    "light --c17 on --bg unread",
+    "light --c24 on --bg unread",
+  ]);
+});
+
+test("contrast: a cycle below a token doesn't make it read again, and past what browsers keep a fallback is taken", async () => {
+  // --c0 is a cycle of one under every token; each takes --c0's fallback, then doubles. --c17 is past 2,097,152 characters,
+  // so --c18 takes its fallback and starts small again. Read again at every mention, --c24 would take 2^24 reads.
+  const chain = Array.from({ length: 24 }, (_, i) => `--c${i + 1}: color-mix(in oklab, var(--c${i}, #000) 60%, var(--c${i}, #000));`).join(" ");
+  const root = project({ "t.css": `:root { --bg: #fff; --c0: var(--c0); ${chain} }\n` });
+  const started = performance.now();
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--c1", "--c18", "--c24"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings, []);
+  assert.ok(performance.now() - started < 10_000, "read in well under the minutes 2^24 reads take");
+});
+
+/** A cycle through a whole chain: `--<name>0` names the last, with `extra` after it, and each mixes the one before twice. */
+const cycleChain = (name: string, length: number, extra = "") =>
+  [`--${name}0: var(--${name}${length}) ${extra};`]
+    .concat(Array.from({ length }, (_, i) => `--${name}${i + 1}: color-mix(in oklab, var(--${name}${i}, #000) 60%, var(--${name}${i}, #000));`))
+    .join(" ");
+
+test("contrast: a cycle through a whole chain leaves a token past the budget unread, and a short one reads", async () => {
+  // Every token is in the cycle, so no reading is kept, and reading --t would take 2^25 reads; Chrome reads #000, the
+  // fallback. --u is the same over three tokens, within the budget.
+  const root = project({ "t.css": `:root { --bg: #fff; ${cycleChain("c", 24)} --t: var(--c24, #000); ${cycleChain("w", 3)} --u: var(--w3, #000); }\n` });
+  const started = performance.now();
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--t", "--u"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), ["dark --t on --bg unread", "light --t on --bg unread"]);
+  assert.ok(performance.now() - started < 10_000, "stopped at the budget, not after 2^25 reads");
+});
+
+test("contrast: a cycle member's long or nested fallbacks count toward the budget, so reading it again stops soon", async () => {
+  // Read again tens of thousands of times, a fallback of 10,000 characters took seconds, and 300 nested ones minutes.
+  for (const extra of [`var(--bg, ${"x".repeat(10_000)})`, `${"var(--m, ".repeat(300)}#000${")".repeat(300)}`]) {
+    const root = project({ "t.css": `:root { --bg: #fff; ${cycleChain("c", 24, extra)} --t: var(--c24, #000); }\n` });
+    const started = performance.now();
+    const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--t"], on: ["--bg"], min: 4.5 }] });
+    assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), ["dark --t on --bg unread", "light --t on --bg unread"]);
+    assert.ok(performance.now() - started < 10_000, "stopped at the budget");
+  }
+});
+
+test("contrast: references inside nested fallbacks count toward DEEPEST, so the token is unread whatever the stack holds", async () => {
+  // 500 references, each inside 24 fallbacks naming nothing: 26 toward DEEPEST at each, so --r500 is past it.
+  const wrapped = (inner: string) => `${"var(--x, ".repeat(24)}${inner}${")".repeat(24)}`;
+  const run = Array.from({ length: 500 }, (_, i) => `--r${i + 1}: ${wrapped(`var(--r${i})`)};`).join(" ");
+  const root = project({ "t.css": `:root { --bg: #fff; --ink: #000; --r0: #000; ${run} }\n` });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--r500", "--r2", "--ink"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.blind, []);
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), ["dark --r500 on --bg unread", "light --r500 on --bg unread"]);
+});
+
+test("contrast: a value is unread once it's past what browsers keep, however many references would make it", async () => {
+  // Built whole, --wide would be 300 copies of a value just under 2,097,152 characters: more than a string holds.
+  const big = `rgb(0 0 0.${"0".repeat(2 ** 21 - 20)})`;
+  const wide = Array.from({ length: 300 }, () => "var(--big)").join(" ");
+  const root = project({ "t.css": `:root { --bg: #fff; --ink: #000; --big: ${big}; --wide: ${wide}; }\n` });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--wide", "--ink"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), ["dark --wide on --bg unread", "light --wide on --bg unread"]);
+});
+
+test("contrast: a run of references deeper than DEEPEST leaves its end unread", async () => {
+  // Chrome reads --t3000 as #000; each reference counts 2 toward DEEPEST, so the run stops at 512.
+  const run = Array.from({ length: 3_000 }, (_, i) => `--t${i + 1}: var(--t${i});`).join(" ");
+  const root = project({ "t.css": `:root { --bg: #fff; --t0: #000; ${run} }\n` });
+  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--t5", "--t3000"], on: ["--bg"], min: 4.5 }] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), ["dark --t3000 on --bg unread", "light --t3000 on --bg unread"]);
+});
+
+test("a check that throws fails as blind, says why, and leaves the next check to run", async () => {
+  const throws: Check<undefined> = {
+    name: "throws",
+    promise: "nothing",
+    run() {
+      throw new RangeError("Maximum call stack size exceeded");
+    },
+    probes: () => [],
+  };
+  const outcome = await runCheck(throws, undefined);
+  assert.equal(outcome.ok, false);
+  assert.deepEqual(outcome.blind, ["it stopped: RangeError: Maximum call stack size exceeded"]);
+  assert.match(formatOutcome(outcome), /\n {5}blind: it stopped: RangeError: Maximum call stack size exceeded$/);
 });
 
 test("a failure prints the key that exempts it, on one line", async () => {
@@ -280,6 +432,25 @@ test("tokens: a number that ends in a dot is no length", async () => {
   assert.equal(lengthInRem("1.rem"), null);
   assert.deepEqual(lengthInRem("1.5rem"), { rem: 1.5, unit: "rem" });
   assert.notEqual(comparable("1.rem"), comparable("16px"));
+});
+
+test("a number that ends in a dot is no number in a breakpoint, a media condition or a border's width", () => {
+  // In Chrome 159, `(width >= 40.rem)` never matches, and `border-top: 1.px solid red` is dropped.
+  assert.deepEqual(problemsIn("(width >= 40.rem)", [40], []), ["(width >= 40.rem)"]);
+  assert.deepEqual(problemsIn("(width >= 40rem) and (width < .5rem)", [40, 0.5], []), []);
+  assert.equal(implied("@media (width >= 40.rem)", "@media (width >= 50rem)"), false);
+  assert.equal(implied("@media (width >= .5rem)", "@media (width >= 50rem)"), true);
+  assert.equal(exclusive("@media (width >= 50rem)", "@media (width < 40.rem)"), false);
+  assert.equal(exclusive("@media (width >= 50rem)", "@media (width < 40rem)"), true);
+  assert.deepEqual(expand("border-top", "1.px solid red"), [["border-top", "1.px solid red"]]);
+  // Nor a transition's time: Chrome drops `transition: opacity 1.s ease` whole, and downwash reads no duration in it.
+  assert.equal(new Map(expandTransition("opacity 1.s ease")).get("transition-duration"), "0s");
+  assert.equal(new Map(expandTransition("opacity .5s ease")).get("transition-duration"), ".5s");
+  assert.deepEqual(expand("border-top", ".5px solid red"), [
+    ["border-top-width", ".5px"],
+    ["border-top-style", "solid"],
+    ["border-top-color", "red"],
+  ]);
 });
 
 test("tokens: a declaration in an @media nested in a rule is keyed by that rule's selector", async () => {
