@@ -24,25 +24,27 @@ export interface ContrastOptions {
 
 /**
  * A token's value with every var() in it resolved; null where one can't be: a name the sheets don't set and no fallback, or
- * a cycle anywhere it reads through, which leaves every property in it invalid.
+ * a property in a cycle. A cycle leaves only its own properties invalid, so a var() naming one from outside takes its
+ * fallback, as browsers resolve it. A fallback is followed only where it's used.
  */
 function resolved(name: string, table: Map<string, string>): string | null {
-  let cycle = false;
-  const read = (current: string, path: ReadonlySet<string>): string | null => {
+  const cyclic = new Set<string>();
+  const read = (current: string, path: readonly string[]): string | null => {
     const start = table.get(current);
     if (start === undefined) return null;
-    const inside = new Set(path).add(current);
+    const inside = [...path, current];
     const value = mapVars(start, (ref, fallback) => {
-      if (inside.has(ref)) {
-        cycle = true;
+      const at = inside.indexOf(ref);
+      if (at >= 0) {
+        for (const member of inside.slice(at)) cyclic.add(member);
         return null;
       }
       return (table.has(ref) ? read(ref, inside) : null) ?? fallback ?? null;
     });
-    return value.includes("var(") ? null : value;
+    return cyclic.has(current) || value.includes("var(") ? null : value;
   };
-  const value = read(name, new Set());
-  return cycle || value === null ? null : tidy(value);
+  const value = read(name, []);
+  return value === null ? null : tidy(value);
 }
 
 function surface(stack: string, table: Map<string, string>): Rgba | null {

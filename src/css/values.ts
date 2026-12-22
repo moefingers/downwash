@@ -126,7 +126,7 @@ export function tidy(value: string): string {
 
 type Linear = Map<string, number>;
 
-const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/i;
+const NUMBER = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/i;
 
 /** A number formatted without float dust. */
 export function formatNumber(n: number): string {
@@ -280,7 +280,7 @@ export function reduceCalc(value: string): string {
 
 /** A length in rem at the root's default size, or null if it isn't a plain rem or px length. */
 export function lengthInRem(value: string): { rem: number; unit: "rem" | "px" } | null {
-  const match = /^(-?(?:\d+\.?\d*|\.\d+))(rem|px)$/.exec(value.trim());
+  const match = /^(-?(?:\d+(?:\.\d+)?|\.\d+))(rem|px)$/.exec(value.trim());
   if (!match) return null;
   const n = Number(match[1]);
   return match[2] === "rem" ? { rem: n, unit: "rem" } : { rem: n / 16, unit: "px" };
@@ -301,7 +301,7 @@ export function comparable(value: string): string {
   const reduced = reduceCalc(tidy(value).toLowerCase().replace(/calc\(infinity \* 1px\)/g, "9999px"));
   return tidy(
     reduced
-      .replace(/(^|[\s,(/])(-?(?:\d+\.?\d*|\.\d+))rem\b/g, (_m, lead: string, n: string) =>
+      .replace(/(^|[\s,(/])(-?(?:\d+(?:\.\d+)?|\.\d+))rem\b/g, (_m, lead: string, n: string) =>
         `${lead}${formatNumber(Number(n) * 16)}px`,
       )
       .replace(/(^|[\s,(/])-?0(?:px|em|%|deg|ms|s)\b(?!\s*\/)/g, "$10")

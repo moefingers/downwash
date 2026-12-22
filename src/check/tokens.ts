@@ -27,13 +27,15 @@ function familyOf(prop: string): Family | null {
  */
 function ruleAround(decl: Declaration): string {
   for (let node: CssNode | undefined = decl.parent; node; node = node.parent) {
-    if (node.type === "rule") return (node as Rule).selector.replace(/\s+/g, " ").trim();
+    if (node.type === "rule") return (node as Rule).selector.replace(/[ \t\n\r\f]+/g, " ").replace(/^ | $/g, "");
   }
   return "";
 }
 
 const KEYWORD = /^(?:0|auto|inherit|initial|unset|revert|revert-layer|normal)$/;
-const PERCENT = /^-?[\d.]+%$/;
+/** A CSS number's digits: none ends in a dot. */
+const DIGITS = String.raw`(?:\d+(?:\.\d+)?|\.\d+)`;
+const PERCENT = new RegExp(`^-?${DIGITS}%$`);
 /** A hairline: outside the scales on purpose. */
 const HAIRLINE = /^-?(?:0?\.\d+|1(?:\.\d+)?|2)px$/;
 
@@ -42,10 +44,10 @@ const HAIRLINE = /^-?(?:0?\.\d+|1(?:\.\d+)?|2)px$/;
  * plain length, the scale's 1. Either way the lever reaches it wherever the tokens are.
  */
 function tokenForm(family: Family): RegExp {
-  const token = `var\\(--${family}-[\\w]+(?:, -?[\\d.]+(?:rem|px))?\\)`;
+  const token = `var\\(--${family}-[\\w]+(?:, -?${DIGITS}(?:rem|px))?\\)`;
   const scale = `var\\(--${family}-scale(?:, 1)?\\)`;
   return new RegExp(
-    `^(?:${token}|calc\\(${token} \\* -1\\)|calc\\(-?[\\d.]+(?:rem|px) \\* ${scale}\\)|calc\\(${scale} \\* -?[\\d.]+(?:rem|px)\\)|calc\\(${token} [+-] ${token}\\))$`,
+    `^(?:${token}|calc\\(${token} \\* -1\\)|calc\\(-?${DIGITS}(?:rem|px) \\* ${scale}\\)|calc\\(${scale} \\* -?${DIGITS}(?:rem|px)\\)|calc\\(${token} [+-] ${token}\\))$`,
   );
 }
 
