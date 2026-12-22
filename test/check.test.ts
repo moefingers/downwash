@@ -15,6 +15,7 @@ import { scopesCheck, scopeProbes } from "../src/check/scopes.ts";
 import { contrastCheck } from "../src/check/contrast.ts";
 import { supportCheck } from "../src/check/support.ts";
 import { parseColor } from "../src/css/color.ts";
+import { comparable, lengthInRem, reduceCalc } from "../src/css/values.ts";
 
 function project(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "downwash-check-"));
@@ -177,6 +178,15 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
     "rgb(0 0 0 / 0.5 / 0.2)",
     "hsl(10% 50% 50%)",
     "oklch(0.5 0.1 10%)",
+    "lab(50, 20, 30)",
+    "lch(50, 20, 30)",
+    "oklab(0.5, 0.1, 0.1)",
+    "rgba(0, 0, 0, none)",
+    "color-mix(in oklab, 50% #000 50%, #fff)",
+    "color-mix(in srgb, #000, #fff)",
+    "color-mix(in oklab, #000)",
+    "color-mix(#000, #fff, #f00)",
+    "color-mix(in oklab, #000, #fff, #f00)",
   ];
   for (const text of dropped) assert.equal(parseColor(text), null, text);
   const read = (text: string) => {
@@ -198,15 +208,44 @@ test("colours: read as browsers read them, and none that browsers drop", () => {
     ["hsl(200grad 50% 50%)", "hsl(180deg 50% 50%)"],
     [`hsl(${Math.PI}rad 50% 50%)`, "hsl(180 50% 50%)"],
     ["color-mix(in oklab, 30% #000, #fff)", "color-mix(in oklab, #000 30%, #fff)"],
+    ["oklab(1.5 0 0)", "oklab(1 0 0)"],
+    ["oklab(-0.5 0.1 0.1)", "oklab(0 0.1 0.1)"],
+    ["oklch(-0.2 0.1 30)", "oklch(0 0.1 30)"],
+    ["lch(-10 0 0)", "lch(0 0 0)"],
+    ["hsl(0 150% 30%)", "hsl(0 100% 30%)"],
+    ["rgb(1e400 0 0)", "rgb(255 0 0)"],
+    ["rgb(0 0 0 / 1e400)", "rgb(0 0 0)"],
+    ["color-mix(#000, #fff)", "color-mix(in oklab, #000, #fff)"],
+    // A component one colour leaves `none` takes the other's where OKLab has one like it: L, a, b and alpha.
+    ["color-mix(in oklab, oklch(none 0 0), oklch(0.5 0 0))", "oklab(0.5 0 0)"],
+    ["color-mix(in oklab, lab(none 0 0), oklab(0.6 0 0))", "oklab(0.6 0 0)"],
+    ["color-mix(in oklab, hsl(0 0% none), oklab(0.6 0 0))", "oklab(0.6 0 0)"],
+    ["color-mix(in oklab, oklab(0.6 none 0), oklab(0.6 0.1 0))", "oklab(0.6 0.1 0)"],
+    ["color-mix(in oklab, rgb(255 0 0 / none), rgb(0 0 255 / 0.5))", "color-mix(in oklab, rgb(255 0 0 / 0.5), rgb(0 0 255 / 0.5))"],
+    ["color-mix(in oklab, color-mix(in oklab, oklab(none 0 0), oklab(none 0 0)), oklab(0.6 0 0))", "oklab(0.6 0 0)"],
+    // And nothing where it has none: rgb()'s channels, and oklch()'s chroma and hue.
+    ["color-mix(in oklab, rgb(none 255 255), rgb(255 0 0))", "color-mix(in oklab, rgb(0 255 255), rgb(255 0 0))"],
+    ["color-mix(in oklab, oklch(0.5 none 30), oklab(0.5 0.1 0.1))", "oklab(0.5 0.05 0.05)"],
+    ["color-mix(in oklab, oklab(none 0 0), oklab(none 0 0))", "oklab(0 0 0)"],
   ];
   for (const [a, b] of same) assert.deepEqual(read(a), read(b), `${a} reads as ${b}`);
   // Shares that come to 0% mix half and half at alpha 0, by CSS Color 5.
   assert.deepEqual(read("color-mix(in oklab, #000 0%, #fff 0%)"), [...read("color-mix(in oklab, #000, #fff)").slice(0, 3), "0.000000"]);
+  // Colours mix before they're clipped to sRGB, as browsers mix them: Chrome 159 paints this 255, 166, 146.
+  const wide = parseColor("color-mix(in oklab, oklch(0.7 0.3 30), white)");
+  assert.ok(wide);
+  assert.deepEqual([wide.r, wide.g, wide.b].map((channel) => Math.round(channel * 255)), [255, 166, 146]);
 });
 
-test("contrast: a token in a var() cycle is unread, and the run goes on", async () => {
-  const root = project({ "t.css": ":root { --bg: #fff; --a: var(--b); --b: var(--a, #000); --self: var(--self, #000); --via: var(--a); }\n" });
-  const outcome = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--a", "--self", "--via"], on: ["--bg"], min: 4.5 }] });
+test("contrast: a var() cycle leaves its own tokens unread, and one outside it takes its fallback", async () => {
+  const root = project({
+    "t.css": ":root { --bg: #fff; --a: var(--b); --b: var(--a, #000); --self: var(--self, #000); --via: var(--a); --out: var(--a, #000); --far: var(--near, #000); --near: var(--missing); }\n",
+  });
+  const outcome = await runCheck(contrastCheck, {
+    root,
+    tokens: ["t.css"],
+    pairs: [{ text: ["--a", "--self", "--via", "--out", "--far"], on: ["--bg"], min: 4.5 }],
+  });
   assert.deepEqual(outcome.findings.map((finding) => finding.key).sort(), [
     "dark --a on --bg unread",
     "dark --self on --bg unread",
@@ -222,6 +261,25 @@ test("a failure prints the key that exempts it, on one line", async () => {
   const outcome = await runCheck(tokensCheck, { root, directories: ["."] });
   assert.deepEqual(outcome.findings.map((finding) => finding.key), ["a.module.css .a, .b padding"]);
   assert.match(formatOutcome(outcome), /\n {7}exemption key: a\.module\.css \.a, \.b padding(\n|$)/);
+});
+
+test("tokens: a key collapses CSS whitespace only, so a non-breaking space in a name stays", async () => {
+  const root = project({ "a.module.css": ".a\u00a0b,\f.c {\n  padding: 1rem;\n}\n" });
+  const outcome = await runCheck(tokensCheck, { root, directories: ["."] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key), ["a.module.css .a\u00a0b, .c padding"]);
+});
+
+test("tokens: a number that ends in a dot is no length", async () => {
+  const root = project({
+    "a.module.css": ".a { padding: 5.%; }\n.b { padding: var(--pad-2, 1.rem); }\n.c { padding: calc(1.rem * var(--pad-scale)); }\n.d { padding: 5% var(--pad-2, 0.5rem); }\n",
+  });
+  const outcome = await runCheck(tokensCheck, { root, directories: ["."] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key), ["a.module.css .a padding", "a.module.css .b padding", "a.module.css .c padding"]);
+  // Nor where the migration reads and compares values.
+  assert.equal(reduceCalc("calc(1. * 2px)"), "calc(1. * 2px)");
+  assert.equal(lengthInRem("1.rem"), null);
+  assert.deepEqual(lengthInRem("1.5rem"), { rem: 1.5, unit: "rem" });
+  assert.notEqual(comparable("1.rem"), comparable("16px"));
 });
 
 test("tokens: a declaration in an @media nested in a rule is keyed by that rule's selector", async () => {
