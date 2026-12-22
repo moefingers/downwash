@@ -1,10 +1,10 @@
 {
-  "README.md": "316f8250140cd02e380493e52dfde9ddf4af74f8",
+  "README.md": "d333887e4a0f5315f4118a3eb5b3fb53bda18fe6",
   "css/": "f27505e741e5f9392ac758b9fc15e361bc2a8756",
   "package.json#exports": "a5de00175b5ee9b194b4b31cd077a8b3d9335fff",
-  "src/check/": "6d114206b620eba9643b60c888c04d901d016dfa",
+  "src/check/": "6d3864779acd59e9fb3f46926f32b5a504aa9710",
   "src/cli.ts": "5876d8433a301105048428f44408c11fada2f911",
-  "src/css/color.ts": "62d68b67785502e5e04270e27c713aaab6a72f33",
+  "src/css/color.ts": "24202c2cdb9145c7ef409556e4fa817f193c56dd",
   "src/css/sheet.ts#readTokens": "fd41acdaa64729edcee2ecada8d79d8ed21f0640",
   "src/migrate/config.ts#MigrateConfig": "c8ee2af7be7e322e04841b6ce10785383079f286",
   "src/migrate/names.ts#namingRequest": "ffb2627bdb6b222c1394b60ef32f82c81f60f018",

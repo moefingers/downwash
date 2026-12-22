@@ -14,6 +14,7 @@ import { breakpointsCheck } from "../src/check/breakpoints.ts";
 import { scopesCheck, scopeProbes } from "../src/check/scopes.ts";
 import { contrastCheck } from "../src/check/contrast.ts";
 import { supportCheck } from "../src/check/support.ts";
+import { parseColor } from "../src/css/color.ts";
 
 function project(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "downwash-check-"));
@@ -144,8 +145,62 @@ test("contrast: reads a real sheet per theme, tints included", async () => {
       .dark { --bg: hsl(0 0% 10%); --ink: hsl(0 0% 90%); --faint: hsl(0 0% 30%); }
     `,
   });
-  const passing = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--ink"], on: ["--bg"], min: 4.5 }] });
-  assert.equal(passing.ok, true);
+  const passing = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--ink"], on: ["--bg", "--tint over --bg"], min: 4.5 }] });
+  assert.equal(passing.ok, true, JSON.stringify(passing.findings));
   const failing = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--faint"], on: ["--bg"], min: 4.5 }] });
   assert.equal(failing.findings.length, 2);
+  // A translucent surface and one it can't read are exempted apart.
+  const keys = await runCheck(contrastCheck, { root, tokens: ["t.css"], pairs: [{ text: ["--ink"], on: ["--tint", "--nope"], min: 4.5 }] });
+  assert.deepEqual(keys.findings.map((finding) => finding.key).sort(), [
+    "dark --ink on --nope unread",
+    "dark --ink on --tint translucent",
+    "light --ink on --nope unread",
+    "light --ink on --tint translucent",
+  ]);
+});
+
+test("colours: read as browsers read them, and none that browsers drop", () => {
+  const dropped = [
+    "color-mix(in oklab, #000, )",
+    "color-mix(in oklab, , #000)",
+    "color-mix(in oklab, #000 120%, #fff)",
+    "color-mix(in oklab, #000 -10%, #fff)",
+    "color-mix(in oklab, #000 0%, #fff 0%)",
+    "hsl(210, 50%, 10% / 0.9)",
+    "hsl(210, 50, 10)",
+    "oklch(0.2, 0.1, 20)",
+    "rgb(255, 50%, 0)",
+    "rgb(0, 0, none)",
+    "rgb(0 0 0 / 0.5 / 0.2)",
+    "hsl(10% 50% 50%)",
+    "oklch(0.5 0.1 10%)",
+  ];
+  for (const text of dropped) assert.equal(parseColor(text), null, text);
+  const read = (text: string) => {
+    const color = parseColor(text);
+    assert.ok(color, text);
+    return [color.r, color.g, color.b, color.a].map((channel) => channel.toFixed(6));
+  };
+  const same: [string, string][] = [
+    ["hsl(210, 50%, 10%)", "hsl(210 50% 10%)"],
+    ["hsla(210, 50%, 10%, 0.5)", "hsl(210 50% 10% / 0.5)"],
+    ["hsl(210 50 10)", "hsl(210 50% 10%)"],
+    ["rgb(10%, 20%, 30%)", "rgb(10% 20% 30%)"],
+    ["rgba(1, 2, 3, 50%)", "rgb(1 2 3 / 0.5)"],
+    ["oklch(0.6 -0.1 40)", "oklch(0.6 0 40)"],
+    ["lch(50 -10 40)", "lch(50 0 40)"],
+    ["oklch(1.4 0.1 40)", "oklch(1 0.1 40)"],
+    ["lab(120 10 10)", "lab(100 10 10)"],
+    ["hsl(0.5turn 50% 50%)", "hsl(180 50% 50%)"],
+    ["hsl(200grad 50% 50%)", "hsl(180deg 50% 50%)"],
+    [`hsl(${Math.PI}rad 50% 50%)`, "hsl(180 50% 50%)"],
+    ["color-mix(in oklab, 30% #000, #fff)", "color-mix(in oklab, #000 30%, #fff)"],
+  ];
+  for (const [a, b] of same) assert.deepEqual(read(a), read(b), `${a} reads as ${b}`);
+});
+
+test("tokens: a declaration in an @media nested in a rule is keyed by that rule's selector", async () => {
+  const root = project({ "a.module.css": ".a {\n  @media (min-width: 40rem) {\n    padding: 1rem;\n  }\n}\n" });
+  const outcome = await runCheck(tokensCheck, { root, directories: ["."] });
+  assert.deepEqual(outcome.findings.map((finding) => finding.key), ["a.module.css .a padding"]);
 });

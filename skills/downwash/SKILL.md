@@ -31,7 +31,7 @@ The files are unlayered, so you choose the layers:
 
 - Rules read the derived tokens: `--pad-N` (inner space), `--gap-N` (margins and gaps), `--text-*` (type), `--icon-size-*` (icons). `_` stands for the point: `--pad-0_5`.
 - `--text-<size>-leading` is the line height for a size, such as `--text-sm-leading`.
-- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there, keyed `<file> <selector> <property>` (the selector is empty inside a nested `@media`).
+- Raw `--space-N` and `--font-size-*` are for a value that must not follow a lever. `check tokens` refuses one in padding, margin, gap or font-size, so give it an exemption there, keyed `<file> <selector> <property>`, the selector of the rule the declaration sits in, an `@media` nested in it included.
 - Levers are numbers, default 1, and each token is `token × app × scope`. Set `--app-pad`, `--app-margin`, `--app-size`, `--app-icon` on `:root`. Set `--scope-pad`, `--scope-margin`, `--scope-size`, `--scope-icon` on an element that carries `data-scope`, in a rule whose selector names `[data-scope]`.
 - A value off the scale keeps its lever through the product: `calc(2.5rem * var(--pad-scale))`. The products are `--pad-scale`, `--gap-scale`, `--text-scale` and `--icon-scale`.
 
@@ -72,7 +72,7 @@ The files are unlayered, so you choose the layers:
 - `contrast`: named pairs of text and surface meet their ratio in every theme.
 - `support`: the built CSS holds to your browser floor, by MDN's compatibility data.
 
-The config is `downwash.config.mjs`, or the file `--config <path>` names; the README shows an example. Its `checks` object holds `root`, an entry for each check, and `exemptions` by check name: `{ tokens: [{ key, reason }] }`. **A check with no entry is skipped, and the run still exits 0**, so read the output for `skip`.
+The config is `downwash.config.mjs`, or the file `--config <path>` names; the README shows an example. Its `checks` object holds `root`, an entry for each check, and `exemptions` by check name: `{ tokens: [{ key, reason }] }`, each key as the failure prints it. **A check with no entry is skipped, and the run still exits 0**, so read the output for `skip`.
 
 - `tokens`, `classes`, `layers`, `breakpoints` and `scopes` take `directories`.
 - `classes` also takes `globalClasses` (`{ name: why }`); `breakpoints`, `widths` in rem; `layers`, `entry` (the sheet that declares the order) and `layers` (`[{ match: /^src\/ui\//, layer: "components" }]`, `match` a RegExp).
@@ -98,6 +98,7 @@ All three commands need a `migrate` section in the config: `root`, `stylesheet` 
 - Set the seeds and levers, never the roles: the roles are derived from them.
 - Set a scope lever or a seed below `:root` only on an element that carries `data-scope`. Without it, a lever does nothing, and a seed changes the fill but not the roles derived from it, `--on-X` included. `downwash check scopes` doesn't read seeds.
 - An inherited `color` or `font-size` is already computed. On the element where you change the scheme, a seed or a lever, read the role or token again (`color: var(--fg)`), or it keeps its parent's.
+- The reset sets every margin to 0, so a `<dialog>` or `[popover]` loses the `margin: auto` that centres it. Give it back in the base layer: `:where(dialog, [popover]) { margin: auto; }`.
 - Under forced colours a focus ring is an `outline`: the browser drops `box-shadow` there.
-- `check contrast` and `verify` don't read derived colours yet: neither evaluates `light-dark()` or relative colour, and both skip a token declared under `@supports`. `check contrast` fails a pair it can't read, a `calc()` in a channel included.
+- `check contrast` and `verify` don't read derived colours yet: neither evaluates `light-dark()` or relative colour, and both skip a token declared under `@supports`. `check contrast` fails a pair it can't read, a `calc()` in a channel or a colour browsers drop included.
 - A fill against its surface isn't promised, and a brand can vanish against its surface in one scheme. Give it a seed per scheme: `--brand: light-dark(#0b5fff, #6ea8ff)`.

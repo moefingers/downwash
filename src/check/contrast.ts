@@ -51,22 +51,22 @@ export function readPairs(pairs: ContrastPair[], tables: TokenTables): { finding
           const under = surface(stack, table);
           const value = resolved(textName, table);
           const text = value && parseColor(value);
-          const key = `${theme} ${textName} on ${stack} unread`;
+          const pairKey = `${theme} ${textName} on ${stack}`;
           if (!under || !text) {
-            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read ${under ? textName : stack}`, key });
+            findings.push({ message: `${textName} on ${stack} in ${theme}: can't read ${under ? textName : stack}`, key: `${pairKey} unread` });
             continue;
           }
           if (under.a < 1 - 1e-9) {
-            findings.push({ message: `${textName} on ${stack} in ${theme}: ${stack} is translucent, so name what's under it, "${stack} over --<surface>"`, key });
+            findings.push({
+              message: `${textName} on ${stack} in ${theme}: ${stack} is translucent, so name what's under it, "${stack} over --<surface>"`,
+              key: `${pairKey} translucent`,
+            });
             continue;
           }
           read++;
           const ratio = contrast(over(text, under), under);
           if (ratio + 1e-9 < pair.min) {
-            findings.push({
-              message: `${textName} on ${stack} in ${theme} is ${ratio.toFixed(2)}:1, under ${pair.min}:1`,
-              key: `${theme} ${textName} on ${stack}`,
-            });
+            findings.push({ message: `${textName} on ${stack} in ${theme} is ${ratio.toFixed(2)}:1, under ${pair.min}:1`, key: pairKey });
           }
         }
       }
