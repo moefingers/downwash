@@ -1,8 +1,8 @@
 {
-  "README.md": "4ff79429847b56a26a324109af8a8315e0444134",
+  "README.md": "4cf18f71e5d087b4582ea14686975db76a5e94e7",
   "css/": "f27505e741e5f9392ac758b9fc15e361bc2a8756",
   "package.json#exports": "a5de00175b5ee9b194b4b31cd077a8b3d9335fff",
-  "src/check/": "185896f900dbbbb1c5b255974c1a36bf65dc5719",
+  "src/check/": "c7414f9025f6a50c0b7fcfc5e8aba70abece6aa4",
   "src/cli.ts": "5876d8433a301105048428f44408c11fada2f911",
   "src/css/color.ts": "c14ef7b34808fb24f7ddb1bda9c4114249a00542",
   "src/css/sheet.ts#readTokens": "fd41acdaa64729edcee2ecada8d79d8ed21f0640",

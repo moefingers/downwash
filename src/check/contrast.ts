@@ -38,6 +38,12 @@ const DEEPEST = 1024;
 const MOST_READS = 100_000;
 const MOST_WORK = 2 ** 25;
 
+/**
+ * The longest custom property name a reading looks up. Past it the token is unread, before the name meets a Map or a Set:
+ * V8 hashes a string longer than 16,383 characters by its length alone, so long names collide there and each lookup slows.
+ */
+const LONGEST_NAME = 1024;
+
 /** How many `var(` a text holds: at least as many as its fallbacks nest deep. */
 function varsIn(text: string): number {
   let count = 0;
@@ -47,10 +53,10 @@ function varsIn(text: string): number {
 
 /**
  * A token's value with every var() in it resolved; null where one can't be: a name the sheets don't set and no fallback, a
- * property in a cycle, a value past LONGEST, or a reading past DEEPEST, MOST_READS or MOST_WORK. A cycle leaves only its
- * own properties invalid, so a var() naming one from outside takes its fallback, as browsers resolve it. A fallback is
- * followed only where it's used. A property whose reading met no cycle reaching above it reads the same wherever it's
- * named, so it's read once.
+ * property in a cycle, a value past LONGEST, a name past LONGEST_NAME, or a reading past DEEPEST, MOST_READS or MOST_WORK.
+ * A cycle leaves only its own properties invalid, so a var() naming one from outside takes its fallback, as browsers
+ * resolve it. A fallback is followed only where it's used. A property whose reading met no cycle reaching above it reads
+ * the same wherever it's named, so it's read once.
  */
 function resolved(name: string, table: Map<string, string>): string | null {
   const cyclic = new Set<string>();
@@ -62,6 +68,10 @@ function resolved(name: string, table: Map<string, string>): string | null {
   let spent = false;
   const read = (current: string, path: readonly string[], depth: number): string | null => {
     if (spent) return null;
+    if (current.length > LONGEST_NAME) {
+      spent = true;
+      return null;
+    }
     if (known.has(current)) return known.get(current) ?? null;
     const start = table.get(current);
     if (start === undefined) return null;
@@ -77,6 +87,10 @@ function resolved(name: string, table: Map<string, string>): string | null {
     const inside = [...path, current];
     let length = 0;
     const value = mapVars(start, (ref, fallback) => {
+      if (ref.length > LONGEST_NAME) {
+        spent = true;
+        return null;
+      }
       const at = inside.indexOf(ref);
       if (at >= 0) {
         reach = Math.min(reach, at);
