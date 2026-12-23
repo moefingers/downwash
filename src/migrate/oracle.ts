@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import postcss, { type AtRule, type ChildNode, type Rule } from "postcss";
-import { escapeClass, readSelector } from "../css/selector.ts";
+import { escapeClass, readSelector, specificity } from "../css/selector.ts";
 import { withRootImports, type RootOptions } from "../css/sheet.ts";
 import type { Decl, Entry } from "../css/cascade.ts";
 
@@ -23,6 +23,12 @@ export interface Oracle {
   sorted(tokens: string[]): string[];
   /** A registered property's initial value; undefined for one with none. */
   initial(name: string): string | undefined;
+  /**
+   * Whether a `--tw-*` name is one a value is composed from on the element that sets it, so that nothing inside inherits
+   * it: Tailwind's own (`--tw-ring-shadow`), and one a class registers with `inherits: false`. Any other is a custom
+   * property the elements inside read (a typography plugin's `--tw-prose-links`).
+   */
+  composed(name: string): boolean;
   /** A theme variable's value, as the theme declares it. */
   theme(name: string): string | undefined;
   /**
@@ -37,6 +43,176 @@ interface DesignSystem {
   candidatesToCss(candidates: string[]): (string | null)[];
   getClassOrder(classes: string[]): [string, bigint | null][];
   theme: { get(names: string[]): string | null };
+}
+
+/** The custom properties the classes read so far register. */
+interface Names {
+  /** Each registered property's initial value; undefined for one with none. */
+  initials: Map<string, string | undefined>;
+  /** Those registered with `inherits: false`. */
+  composed: Set<string>;
+}
+
+const newNames = (): Names => ({ initials: new Map(), composed: new Set() });
+
+/** The names Tailwind composes with: a class that only sets or reads one (`ring-red-500`, `text-sm`) doesn't register it. */
+const COMPOSED = new RegExp(
+  `^--tw-(?:${[
+    "(?:translate|scale|rotate|skew|pan|contain|numeric|gradient|mask|backdrop|drop-shadow|text-shadow|inset-shadow|inset-ring|ring|shadow)-[\\w-]+",
+    "(?:border-spacing-[xy]|(?:space|divide)-[xy]-reverse|scrollbar-(?:thumb|track)|scroll-snap-strictness|pinch-zoom)",
+    "(?:border-style|outline-style|font-weight|leading|tracking|duration|ease|content|ordinal|slashed-zero|sort)",
+    "(?:blur|brightness|contrast|grayscale|hue-rotate|invert|opacity|saturate|sepia|drop-shadow|inset-shadow|shadow)",
+  ].join("|")})$`,
+);
+
+/** A rule's selector with the class written `&`, and whether it, or a rule it nests in, names the class. */
+interface Joined {
+  text: string;
+  named: boolean;
+}
+
+/** A selector's text outside parentheses, brackets, quotes and escapes. */
+function outside(selector: string): string {
+  let out = "";
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i]!;
+    if (ch === "\\") i++;
+    else if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth--;
+    else if (depth === 0) out += ch;
+  }
+  return out;
+}
+
+const isComplex = (selector: string) => /[\s>+~]/.test(outside(selector).trim());
+const endsInPseudoElement = (selector: string) => /::|:(?:before|after|first-line|first-letter)\b/.test(outside(selector));
+
+/** A selector cut at each place it writes the class, and each `&` it writes itself; one in quotes or escaped is text. */
+function cut(selector: string, className: string): (string | { is: "class" | "parent" })[] {
+  const out: (string | { is: "class" | "parent" })[] = [];
+  let text = "";
+  let quote = "";
+  const mark = (is: "class" | "parent") => {
+    if (text) out.push(text);
+    text = "";
+    out.push({ is });
+  };
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i]!;
+    if (ch === "\\") {
+      text += ch + (selector[++i] ?? "");
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "&") {
+      mark("parent");
+      continue;
+    } else if (selector.startsWith(className, i) && !/^(?:[\w\\-]|[^\x00-\x7f])/.test(selector.slice(i + className.length))) {
+      // The whole name: `.prose` isn't in `.prose-lg`.
+      mark("class");
+      i += className.length - 1;
+      continue;
+    }
+    text += ch;
+  }
+  if (text) out.push(text);
+  return out;
+}
+
+/**
+ * A rule's selector as CSS nesting reads it under the rules it nests in, the class written `&`; one for each of their
+ * selectors where they list several, and for each pair where it writes `&` twice (`& + &`). Whether it writes `&` is
+ * read on the text Tailwind gives, where the class is still its name: `:where(.prose > p)` writes none, so it's a
+ * descendant, `& :where(& > p)`. Its own `&` stands for the whole selector it nests in, state included.
+ */
+function joinSelector(raw: string, className: string, parents: Joined[] | null): Joined[] {
+  const own = cut(raw.trim(), className);
+  const says = own.some((piece) => typeof piece !== "string" && piece.is === "class");
+  if (!parents) {
+    // Outside any rule, `&` is the page's root.
+    return [{ text: own.map((piece) => (typeof piece === "string" ? piece : piece.is === "class" ? "&" : ":scope")).join(""), named: says }];
+  }
+  const nests = own.some((piece) => typeof piece !== "string" && piece.is === "parent");
+  const pieces = nests ? own : [{ is: "parent" as const }, " ", ...own];
+  let out: Joined[] = [{ text: "", named: says }];
+  for (const piece of pieces) {
+    if (typeof piece === "string" || piece.is === "class") {
+      out = out.map((row) => ({ ...row, text: row.text + (typeof piece === "string" ? piece : "&") }));
+    } else {
+      // Anywhere but at the start, a selector of several compounds stands in `:is()`, as `&` does.
+      out = out.flatMap((row) =>
+        parents.map((parent) => ({
+          text: row.text + (row.text === "" || (parent.text.startsWith("&") && !isComplex(parent.text)) ? parent.text : `:is(${parent.text})`),
+          named: row.named || parent.named,
+        })),
+      );
+    }
+  }
+  return out;
+}
+
+/** What a class's CSS, as Tailwind compiles it, says: its rules read against the class, or why it can't be one's own. */
+export function readClassCss(css: string, token: string, names: Names = newNames()): ClassCss {
+  const entries: Omit<Entry, "order">[] = [];
+  let refused: string | undefined;
+  const className = `.${escapeClass(token)}`;
+
+  const visit = (nodes: ChildNode[], at: string[], selectors: Joined[] | null, blocked?: string) => {
+    const decls: Decl[] = [];
+    const flush = () => {
+      if (decls.length === 0 || selectors === null) return;
+      const said = decls.splice(0);
+      if (blocked) refused = blocked;
+      for (const { text, named } of selectors) {
+        const inMarker = /:where\(\.(group|peer)\b/.exec(text);
+        if (inMarker) refused = `reads a marker class (${inMarker[1]}) on another element`;
+        if (!named) refused = `selector doesn't name the class: ${text}`;
+        entries.push({ at, ...readSelector(text), decls: [...said] });
+      }
+    };
+    for (const child of nodes) {
+      if (child.type === "decl") {
+        // Kept as written: an important declaration outranks every normal one, whatever its layer.
+        if (child.important) refused = "uses !important";
+        decls.push(child.important ? { prop: child.prop, value: child.value, important: true } : { prop: child.prop, value: child.value });
+      } else if (child.type === "rule") {
+        flush();
+        const raw = (child as Rule).selectors;
+        // `&` can't stand for a pseudo-element, so a rule nested in one's has no selector to write; and it weighs what the heaviest
+        // selector of a list does, which one read apart doesn't say.
+        const why =
+          blocked ??
+          (selectors?.some((parent) => endsInPseudoElement(parent.text))
+            ? `nests ${raw.join(", ")} in a pseudo-element's rule, which & can't stand for`
+            : new Set(selectors?.map((parent) => specificity(parent.text))).size > 1
+              ? `nests ${raw.join(", ")} in a list of selectors that don't weigh the same`
+              : undefined);
+        visit(child.nodes, at, raw.flatMap((each) => joinSelector(each, className, selectors)), why);
+      } else if (child.type === "atrule") {
+        const rule = child as AtRule;
+        if (rule.name === "property") {
+          const said = (prop: string) => rule.nodes?.find((n): n is postcss.Declaration => n.type === "decl" && n.prop === prop)?.value;
+          names.initials.set(rule.params, said("initial-value"));
+          if (said("inherits") === "false") names.composed.add(rule.params);
+        } else if (rule.name === "keyframes") {
+          refused = "brings its own keyframes";
+        } else {
+          flush();
+          visit(rule.nodes ?? [], [...at, `@${rule.name} ${rule.params}`], selectors, blocked);
+        }
+      }
+    }
+    flush();
+  };
+  visit(postcss.parse(css).nodes, [], null);
+  return refused ? { entries, refused } : { entries };
 }
 
 /** Load a package the way the project would resolve it. */
@@ -87,54 +263,12 @@ export async function loadOracle(options: { root: string; stylesheet: string; ro
   const design = await node.__unstable__loadDesignSystem(css, { base: dirname(entry) });
   const merge = await loadMerge(root, options.merge);
 
-  const initials = new Map<string, string | undefined>();
+  const names = newNames();
   const cache = new Map<string, ClassCss | null>();
 
   function compile(token: string): ClassCss | null {
     const [css] = design.candidatesToCss([token]);
-    if (!css) return null;
-    const entries: Omit<Entry, "order">[] = [];
-    let refused: string | undefined;
-    const escaped = `.${escapeClass(token)}`;
-
-    const visit = (nodes: ChildNode[], at: string[], selector: string | null) => {
-      const decls: Decl[] = [];
-      const flush = () => {
-        if (decls.length === 0 || selector === null) return;
-        const inMarker = /:where\(\.(group|peer)\b/.exec(selector);
-        if (inMarker) refused = `reads a marker class (${inMarker[1]}) on another element`;
-        if (!selector.includes("&")) refused = `selector doesn't name the class: ${selector}`;
-        entries.push({ at, ...readSelector(selector), decls: decls.splice(0) });
-      };
-      for (const child of nodes) {
-        if (child.type === "decl") {
-          // Kept as written: an important declaration outranks every normal one, whatever its layer.
-          if (child.important) refused = "uses !important";
-          decls.push(child.important ? { prop: child.prop, value: child.value, important: true } : { prop: child.prop, value: child.value });
-        } else if (child.type === "rule") {
-          flush();
-          for (const part of (child as Rule).selectors) {
-            visit(child.nodes, at, part.replaceAll(escaped, "&"));
-          }
-        } else if (child.type === "atrule") {
-          const rule = child as AtRule;
-          if (rule.name === "property") {
-            const initial = rule.nodes?.find(
-              (n): n is postcss.Declaration => n.type === "decl" && n.prop === "initial-value",
-            );
-            initials.set(rule.params, initial?.value);
-          } else if (rule.name === "keyframes") {
-            refused = "brings its own keyframes";
-          } else {
-            flush();
-            visit(rule.nodes ?? [], [...at, `@${rule.name} ${rule.params}`], selector);
-          }
-        }
-      }
-      flush();
-    };
-    visit(postcss.parse(css).nodes, [], null);
-    return refused ? { entries, refused } : { entries };
+    return css ? readClassCss(css, token, names) : null;
   }
 
   return {
@@ -149,7 +283,8 @@ export async function loadOracle(options: { root: string; stylesheet: string; ro
         .sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0))
         .map(([token]) => token);
     },
-    initial: (name) => initials.get(name),
+    initial: (name) => names.initials.get(name),
+    composed: (name) => names.composed.has(name) || COMPOSED.test(name),
     theme: (name) => design.theme.get([name]) ?? undefined,
     merge: (classes) => merge(classes),
   };

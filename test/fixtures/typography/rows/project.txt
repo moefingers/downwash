@@ -1,0 +1,2 @@
+# The rows about the project every proof shares, one a line (test/typography.test.ts sorts them).
+project test/fixtures/typography/theme.css:5: @plugin "./prose.mjs": a plugin's base styles aren't read here, so each file's proof assumes it adds none

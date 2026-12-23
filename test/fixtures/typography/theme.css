@@ -1,0 +1,5 @@
+/* The stylesheet of test/typography.test.ts's project: Tailwind, a dark mode keyed by a class, and a typography plugin. */
+@layer theme, base, components, utilities;
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@plugin "./prose.mjs";

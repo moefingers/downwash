@@ -9,15 +9,16 @@
 // A rule written `<ancestor> &` (`in-data-[open]:p-2`, `:where([data-open]) &`) styles the element itself:
 // it is read as a condition on the element, so it is ranked against the element's own rules.
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type ts from "typescript";
 import { cascadeWinners, conditionKey, entrySpecificity, holdsIn, outranks, type Condition, type Decl, type Entry, type LayerOrder } from "../css/cascade.ts";
-import { canonical, expand, longhandsOf } from "../css/longhands.ts";
+import { canonical, expand, longhandsOf, withoutBuildTwins } from "../css/longhands.ts";
 import { decoded, escapeClass, nthOf, specificity, writeSelector } from "../css/selector.ts";
 import { globalsUnwrapped, IMPORTED, isImported, kindOf, readModule, valuesOut, type ElementRule, type ModuleRules } from "../css/sheet.ts";
-import { closingBracket, closingParen, comparable, mapVars, tidy } from "../css/values.ts";
-import { COMBINED_CONDITIONS, settle } from "./compose.ts";
+import { closingBracket, closingParen, comparable, mapVars, splitTopLevel, tidy } from "../css/values.ts";
+import { COMBINED_CONDITIONS, isComposition, onBaseline, settle } from "./compose.ts";
 import { DEFAULT_DARK_STATE, matchesProp, moduleAt, sheetPath, siteKey } from "./config.ts";
 import { builtCouldReach, combinations, leavesOf, readSites, sequences, splitBuilt, type BuiltName, type ClassTree, type Leaf, type Opaque, type Site } from "./sites.ts";
 import {
@@ -234,12 +235,46 @@ interface Reach {
   hops: Part[];
 }
 
+/**
+ * Whether a state an element is in holds for every element inside it too: `:where(.dark, .dark *)`, each of whose
+ * selectors is of an element inside another, or stands beside the one of the elements inside it.
+ */
+function passesDown(state: string): boolean {
+  if (!/^:(?:is|where)\(/.test(state)) return false;
+  const list = splitTopLevel(argumentOf(state), ",");
+  return list.every((item) => {
+    const parts = splitComplex(item);
+    const last = parts?.at(-1);
+    return (last !== undefined && last.compound === "*" && last.combinator === " ") || list.includes(`${item} *`);
+  });
+}
+
+/**
+ * A nested rule that names its class again inside what it styles, `& :where(& > p)`, read as `& > p`: the element
+ * styled is inside one with the class (the first `&`), which the one the second names already is. That one is in the
+ * state the first is in too, where the state passes down (passesDown) and no element between it and the one styled can
+ * be the first: one step in, and any others beside. Null for any other selector.
+ */
+function nestedInItself(read: Part[]): Part[] | null {
+  const [outer, inner] = read;
+  if (!outer || !inner || read.length !== 2 || inner.combinator !== " " || splitCompound(inner.compound)?.includes("&") !== false) return null;
+  const [self, ...states] = splitCompound(outer.compound) ?? [];
+  if (self !== "&" || states.some((state) => state === "&" || isPseudoElement(state))) return null;
+  const parts = unwrap([{ combinator: "", compound: inner.compound }], true);
+  const [holder, step] = parts ?? [];
+  if (!parts || !holder || !step || (step.combinator !== ">" && step.combinator !== " ")) return null;
+  if (splitCompound(holder.compound)?.[0] !== "&" || parts.slice(1).some((part) => ampersands(part.compound) > 0)) return null;
+  const near = parts.slice(2).every((part) => part.combinator === "+" || part.combinator === "~");
+  if (states.length > 0 && !(near && states.every(passesDown))) return null;
+  return [{ combinator: "", compound: `&${states.join("")}${holder.compound.slice(1)}` }, ...parts.slice(1)];
+}
+
 /** How a rule reaches another element; "own" when it styles the element itself; null if it can't be read. */
-function readReach(entry: Pick<Entry, "states" | "subject">): Reach | "own" | null {
+export function readReach(entry: Pick<Entry, "states" | "subject">): Reach | "own" | null {
   if (entry.subject === "" || entry.subject.startsWith("::")) return "own";
   const selector = selectorOf(entry);
   const read = splitComplex(selector);
-  const parts = read && unwrap(read, true);
+  const parts = read && (nestedInItself(read) ?? unwrap(read, true));
   if (!parts) return null;
   let at = -1;
   for (let i = 0; i < parts.length; i++) if (splitCompound(parts[i]!.compound)?.includes("&")) at = i;
@@ -281,7 +316,52 @@ export interface Element {
   /** Whether it's the first, the last child of its parent, as far as the JSX shows. */
   first: Tri;
   last: Tri;
+  /**
+   * Whether something may give the element classes and children the file doesn't show, over those it writes too: a
+   * component or a call it may be handed to (`asChild`, `cloneElement`), or a custom element's own script.
+   */
+  wrapped: boolean;
+  /**
+   * Whether it may not be first or last where the JSX shows it is, or be so where it doesn't: by what the page adds or moves
+   * there (gains, HOISTED, inSelect), or as something it's handed to may put it elsewhere (wrapped).
+   */
+  shifts: boolean;
+  /**
+   * Whether it's in a `<select>` or an `<option>`, whose content the browser shows a second time in a `<selectedcontent>`,
+   * or drops the tags of: what's around it is open.
+   */
+  inSelect: boolean;
 }
+
+/** The tags React 19 may move to the page's head from where they're written. */
+const HOISTED = new Set(["title", "meta", "link", "style", "script"]);
+
+/** What a `<table>` holds as it's written: the page's HTML puts any other (a `tr`, a `col`) in a `tbody` or a `colgroup`. */
+const IN_TABLE = new Set(["caption", "colgroup", "thead", "tbody", "tfoot", "template", "style", "script"]);
+
+/** An element whose own `formAction` may be a function, for which React's server render writes hidden inputs. */
+const submits = (element: Element) => element.attributes.has("formAction") || element.spread || element.wrapped;
+
+/**
+ * What the page may add among an element's children, as the file shows them: `any`, anywhere, or around one of them, where
+ * it's a component, wrapped, the page's `html` or `body` (React's own scripts, a portal), or a table that holds a row itself; `first`,
+ * before them all, the hidden inputs React's server render writes in a form or a button whose action is a function. A form
+ * counts whatever its action.
+ */
+function gains(parent: Element, kids: Kid[]): "any" | "first" | undefined {
+  if (parent.wrapped || !parent.intrinsic || documentLevel(parent.tag) > 0) return "any";
+  if (parent.tag === "table") return kids.some((kid) => "element" in kid && kid.element.intrinsic && !IN_TABLE.has(kid.element.tag)) ? "any" : undefined;
+  return parent.tag === "form" || (parent.tag === "button" && submits(parent)) ? "first" : undefined;
+}
+
+/** Whether React may move an element to the page's head (HOISTED). */
+const moves = (kid: Kid) => "element" in kid && HOISTED.has(kid.element.tag);
+
+/** Whether the page may add an element right after this one: the hidden inputs of an `<input>`'s own action. */
+const addsAfter = (kid: Kid) => "element" in kid && kid.element.tag === "input" && submits(kid.element);
+
+/** A custom element's tag. */
+const isCustom = (tag: string) => isIntrinsic(tag) && tag.includes("-");
 
 /** What an element holds: an element, or something the file can't show. */
 type Kid = { element: Element; dynamic: boolean; repeated: boolean } | { unknown: string; component?: Element };
@@ -557,6 +637,108 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
   const kidsCache = new Map<Element, Kid[]>();
   const lineOf = (node: ts.Node) => file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
 
+  /** The name a call calls: `memo`, for `memo(…)` and `React.memo(…)`. */
+  const calleeOf = (call: ts.CallExpression) =>
+    t.isPropertyAccessExpression(call.expression) ? call.expression.name.text : t.isIdentifier(call.expression) ? call.expression.text : "";
+  const makesComponent = (call: ts.CallExpression) => /^(?:memo|forwardRef)$/.test(calleeOf(call));
+  /**
+   * Whether a name stands where no value is read by it: a JSX tag, an export, an import, what memo() or forwardRef() takes,
+   * or the name of what's declared there.
+   */
+  const isNaming = (name: ts.Identifier): boolean => {
+    const at = name.parent;
+    if (t.isJsxOpeningElement(at) || t.isJsxClosingElement(at) || t.isJsxSelfClosingElement(at)) return true;
+    if (t.isExportSpecifier(at) || t.isExportAssignment(at) || t.isImportSpecifier(at) || t.isImportClause(at) || t.isNamespaceImport(at)) return true;
+    if (t.isBindingElement(at)) return at.name === name || at.propertyName === name;
+    if (
+      t.isFunctionDeclaration(at) ||
+      t.isFunctionExpression(at) ||
+      t.isClassDeclaration(at) ||
+      t.isVariableDeclaration(at) ||
+      t.isParameter(at) ||
+      t.isPropertyAccessExpression(at) ||
+      t.isPropertyAssignment(at) ||
+      t.isMethodDeclaration(at) ||
+      t.isJsxAttribute(at)
+    ) {
+      return at.name === name;
+    }
+    return t.isCallExpression(at) && at.expression !== name && makesComponent(at);
+  };
+  // The names the file reads as values: a component's may be called wherever that value goes, and what it returns handed on.
+  const called = new Set<string>();
+  const readCalls = (node: ts.Node) => {
+    // `Row<Item>` is a value with its types.
+    if ((t.isTypeNode(node) && !t.isExpressionWithTypeArguments(node)) || t.isInterfaceDeclaration(node) || t.isTypeAliasDeclaration(node)) return;
+    if (t.isIdentifier(node) && !isNaming(node)) called.add(node.text);
+    t.forEachChild(node, readCalls);
+  };
+  readCalls(file);
+  /** A tag that leaves what it holds as written: no component, and no custom element, whose script may change it. */
+  const isPlain = (tag: string) => isIntrinsic(tag) && !isCustom(tag);
+  const isComponentName = (name: string) => /^[A-Z]/.test(name) && !called.has(name);
+
+  /**
+   * Whether a component or a call may be handed an element (Element.wrapped), by what its JSX is written in. It isn't where
+   * that is a tag, through fragments, conditions, lists and a `.map`'s callback, or where it's what a component returns:
+   * whatever wraps the component gives it props, and it shows what it does with them. Anywhere else it may be: in a
+   * component, a prop, a call's arguments, or a const or a function whose uses may be in any of those, in any file. What's
+   * straight in a custom element is that element's to change, as in a component.
+   */
+  const mayBeWrapped = (node: ts.Node): boolean => {
+    // Whether what holds the element so far is a function that returns it.
+    let returns = false;
+    let from: ts.Node = node;
+    let at: ts.Node | undefined = node.parent;
+    while (at) {
+      if (t.isReturnStatement(at)) {
+        from = at;
+        at = t.findAncestor(at, t.isFunctionLike);
+        if (!at) return true;
+      }
+      if (t.isJsxElement(at)) return !isPlain(at.openingElement.tagName.getText(file));
+      if (t.isJsxAttribute(at)) return at.name.getText(file) !== "children" || !isPlain(at.parent.parent.tagName.getText(file));
+      if (t.isFunctionDeclaration(at)) {
+        const isDefault = at.modifiers?.some((modifier) => modifier.kind === t.SyntaxKind.DefaultKeyword) === true;
+        return at.name ? called.has(at.name.text) || !(isDefault || isComponentName(at.name.text)) : !isDefault;
+      }
+      if (t.isMethodDeclaration(at)) return !(t.isClassLike(at.parent) && at.name.getText(file) === "render");
+      if (t.isVariableDeclaration(at)) return !(returns && t.isIdentifier(at.name) && isComponentName(at.name.text));
+      if (t.isExportAssignment(at)) return !returns;
+      if (t.isArrowFunction(at) || t.isFunctionExpression(at)) returns = true;
+      else if (t.isCallExpression(at)) {
+        // A callback's elements are the list's; a component's own function, what memo() or forwardRef() makes of it.
+        if (!returns || from === at.expression) return true;
+        if (t.isPropertyAccessExpression(at.expression) && /^(?:map|flatMap)$/.test(calleeOf(at))) returns = false;
+        else if (!makesComponent(at)) return true;
+      } else if (t.isBinaryExpression(at)) {
+        const op = at.operatorToken.kind;
+        if (op !== t.SyntaxKind.AmpersandAmpersandToken && op !== t.SyntaxKind.BarBarToken && op !== t.SyntaxKind.QuestionQuestionToken) return true;
+      } else if (
+        !t.isJsxFragment(at) &&
+        !t.isJsxExpression(at) &&
+        !t.isParenthesizedExpression(at) &&
+        !t.isAsExpression(at) &&
+        !t.isNonNullExpression(at) &&
+        !t.isSatisfiesExpression(at) &&
+        !t.isConditionalExpression(at) &&
+        !t.isArrayLiteralExpression(at)
+      ) {
+        return true;
+      }
+      from = at;
+      at = at.parent;
+    }
+    return true;
+  };
+
+  const isInSelect = (node: ts.Node): boolean => {
+    for (let at: ts.Node | undefined = node.parent; at; at = at.parent) {
+      if (t.isJsxElement(at) && /^(?:select|option)$/.test(at.openingElement.tagName.getText(file))) return true;
+    }
+    return false;
+  };
+
   const elementOf = (node: ts.JsxElement | ts.JsxSelfClosingElement): Element => {
     const found = elements.get(node);
     if (found) return found;
@@ -594,6 +776,9 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
       ...(spreadOverClass ? { spreadOverClass } : {}),
       first: "unknown",
       last: "unknown",
+      wrapped: isCustom(tag) || attributes.has("is") || mayBeWrapped(node),
+      shifts: false,
+      inSelect: isInSelect(node),
     };
     elements.set(node, element);
     byOpening.set(opening, element);
@@ -731,9 +916,11 @@ function readElements(t: typeof ts, file: ts.SourceFile, views: SiteView[], pass
   for (const parent of all) {
     if (!parent.closed) continue;
     const kids = kidsOf(parent);
+    const shifts = gains(parent, kids) !== undefined || kids.some((kid) => addsAfter(kid) || moves(kid));
     kids.forEach((kid, index) => {
       if (!("element" in kid)) return;
       const element = kid.element;
+      if (shifts || element.inSelect || element.wrapped) element.shifts = true;
       const side = (others: Kid[]): Tri => {
         if (kid.repeated) return "unknown";
         // A component may render nothing: only an element the file shows rendering settles it.
@@ -799,12 +986,84 @@ export interface Layout extends Placements {
   all: Element[];
   kidsOf: (element: Element) => Kid[];
   elsewhere: { view: SiteView; on: Element }[];
+  beside: Beside;
 }
 
 export function layoutOf(input: ReachInput): Layout {
   const views = input.pairs.map((pair) => viewOf(input, pair));
   const { all, kidsOf, elsewhere, byOpening } = readElements(input.typescript, input.oldFile, views, input.context.config.passThrough ?? []);
-  return { views, all, kidsOf, elsewhere, at: (opening) => byOpening.get(opening), parents: parentsOf(all, kidsOf) };
+  const parents = parentsOf(all, kidsOf);
+  return { views, all, kidsOf, elsewhere, at: (opening) => byOpening.get(opening), parents, beside: besideOf(input, parents, kidsOf) };
+}
+
+/**
+ * What a selector that names an element around another is read against (aroundHolds): the element each sits in, where the
+ * file settles that, what each holds, and the classes each has.
+ */
+export interface Beside {
+  /**
+   * The one element an element is a child of, wherever it renders; undefined where the file can't say, in a `<select>`
+   * (Element.inSelect), and for a child of the page's `html` or `body`, which a script may give a class the file doesn't
+   * show (a theme's).
+   */
+  parentOf: (element: Element) => Element | undefined;
+  kidsOf: (element: Element) => Kid[];
+  /** The classes an element has on both sides; undefined where they can't be read. */
+  classesOf: (element: Element) => Classes | undefined;
+}
+
+function besideOf(input: ReachInput, parents: Map<Element, Element[]>, kidsOf: (element: Element) => Kid[]): Beside {
+  const { typescript: t, context } = input;
+  // An element is where its JSX is written, and nowhere else: one a const or a function holds may be handed to a
+  // component as well, so no parent settles it.
+  const writtenIn = (element: Element, parent: Element): boolean => {
+    for (let node: ts.Node | undefined = element.node.parent; node; node = node.parent) {
+      if (node === parent.node) return true;
+      if (t.isJsxElement(node) || t.isJsxSelfClosingElement(node) || t.isVariableDeclaration(node) || t.isFunctionDeclaration(node)) return false;
+    }
+    return false;
+  };
+  const classes = new Map<Element, Classes | undefined>();
+  return {
+    parentOf: (element) => {
+      const [parent, ...others] = parents.get(element) ?? [];
+      return parent && others.length === 0 && !element.inSelect && documentLevel(parent.tag) === 0 && writtenIn(element, parent) ? parent : undefined;
+    },
+    kidsOf,
+    classesOf: (element) => {
+      if (!classes.has(element)) classes.set(element, sureClasses(element, context));
+      return classes.get(element);
+    },
+  };
+}
+
+/**
+ * What an element's class attribute may hold on either side: the words and Module classes its site gives it on every side
+ * and combination, those it gives on some as there or not (`maybe`), and more joining them where a prop or a spread may
+ * pass some.
+ */
+function eitherSide(element: Element): Classes | undefined {
+  const view = element.site;
+  if (!view) return element.intrinsic && !element.attributes.has("className") && !element.attributes.has("class") ? { words: [], open: element.spread } : undefined;
+  if (!view.combos || view.combos.some((combo) => !combo)) return undefined;
+  const sides = view.combos.flatMap((combo) => [combo!.old, combo!.new]);
+  const common = (lists: string[][]) => lists[0]!.filter((word) => lists.every((list) => list.includes(word)));
+  const words = common(sides.map((side) => side.words));
+  const modules = common(sides.map((side) => side.modules));
+  const maybe = [...new Set(sides.flatMap((side) => [...side.words, ...side.modules]))].filter((word) => !words.includes(word) && !modules.includes(word));
+  return { words, open: element.spread || sides.some((side) => side.open), hashed: sides.some((side) => side.hashed), modules, maybe };
+}
+
+/**
+ * An element's classes (eitherSide), a word it's sure to have only where nothing can take it away: a spread after its
+ * className may replace them all, and a merging function drops one of Tailwind's own beside a word passed in, as a
+ * component that takes the className may beside its own, which may bring more words too.
+ */
+function sureClasses(element: Element, context: VerifyContext): Classes | undefined {
+  const found = element.spreadOverClass ? undefined : eitherSide(element);
+  if (!found || (element.intrinsic && !(element.site?.merged && found.open))) return found;
+  const dropped = found.words.filter((word) => context.oracle.classCss(word));
+  return { ...found, words: found.words.filter((word) => !dropped.includes(word)), open: true, maybe: [...(found.maybe ?? []), ...dropped] };
 }
 
 // Matching a compound against an element, as far as the file can tell.
@@ -1030,7 +1289,7 @@ function attributeMatches(op: string | undefined, actual: string, wanted: string
 }
 
 /** What reading a selector against an element knows of it. */
-type Facts = Pick<Element, "tag" | "intrinsic" | "attributes" | "spread" | "first" | "last">;
+type Facts = Pick<Element, "tag" | "intrinsic" | "attributes" | "spread" | "first" | "last" | "wrapped" | "shifts">;
 
 /** JSX props React writes as an attribute of another name. */
 const DOM_NAMES: Record<string, string> = {
@@ -1093,7 +1352,16 @@ function domAttribute(element: Facts, name: string): string | true | null | unde
   return undefined;
 }
 
-/** Whether one simple selector holds for an element; classes undefined where the side isn't known yet. */
+/** An element the file shows, with what's around it. */
+interface Around {
+  element: Element;
+  beside: Beside;
+}
+
+/**
+ * Whether one simple selector holds for an element, by the element alone as the JSX writes it; classes undefined where the
+ * side isn't known yet. A list's item of more than one compound is open here: compoundReads settles those.
+ */
 function simpleHolds(simple: string, element: Facts, classes: Classes | undefined): Tri {
   if (simple === "*") return true;
   if (simple === "&") return "unknown";
@@ -1132,8 +1400,8 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
   }
   if (simple.startsWith(":") && !simple.startsWith("::")) {
     const name = /^:([\w-]+)/.exec(simple)?.[1]?.toLowerCase();
-    if (name === "not") return not(listHolds(argumentOf(simple), element, classes));
-    if (name === "is" || name === "where" || name === "matches") return listHolds(argumentOf(simple), element, classes);
+    if (name === "not") return not(listAlone(argumentOf(simple), element, classes));
+    if (name === "is" || name === "where" || name === "matches") return listAlone(argumentOf(simple), element, classes);
     if (name === "first-child") return element.first;
     if (name === "last-child") return element.last;
     if (name === "only-child") return and(element.first, element.last);
@@ -1145,15 +1413,120 @@ function simpleHolds(simple: string, element: Facts, classes: Classes | undefine
   return "unknown";
 }
 
-/** A selector list of compounds against an element; a complex one in the list is unknown. */
-function listHolds(list: string, element: Facts, classes: Classes | undefined): Tri {
-  const results: Tri[] = [];
-  for (const item of splitList(list)) {
-    const parts = splitComplex(item);
-    const simples = parts && parts.length === 1 ? splitCompound(parts[0]!.compound) : null;
-    results.push(simples ? simples.reduce<Tri>((held, simple) => and(held, simpleHolds(simple, element, classes)), true) : "unknown");
-  }
-  return or(results);
+/** A selector list against an element by the element alone (simpleHolds): an item of more than one compound is open. */
+function listAlone(list: string, element: Facts, classes: Classes | undefined): Tri {
+  return or(
+    splitList(list).map((item): Tri => {
+      const parts = splitComplex(item);
+      const simples = parts && parts.length === 1 ? splitCompound(parts[0]!.compound) : null;
+      return simples ? simples.reduce<Tri>((held, simple) => and(held, simpleHolds(simple, element, classes)), true) : "unknown";
+    }),
+  );
+}
+
+/**
+ * Whether each simple selector of a compound holds on an element. There are two readings, never mixed: by the element
+ * alone as the JSX writes it (simpleHolds), and, where that leaves one open, by what the file settles whatever the page
+ * does (stepHolds), which reads the elements around it too. So what turns on another element is settled only where nothing
+ * the page may change has a part in it. One the second finds to hold is still open beside one only the first does: the two
+ * hold together only as far as the page leaves that one as written. `restSure` says whether the selector's other compounds
+ * hold by the second too.
+ */
+function compoundReads(simples: string[], element: Facts, classes: Classes | undefined, around?: Around, restSure = true): Tri[] {
+  const written = simples.map((simple) => simpleHolds(simple, element, classes));
+  if (!written.includes("unknown")) return written;
+  const sure = simples.map((simple) => stepHolds(simple, element, classes, around));
+  const allSure = restSure && written.every((held, index) => held !== true || sure[index] === true);
+  return written.map((held, index) => (held !== "unknown" ? held : sure[index] === true && !allSure ? "unknown" : sure[index]!));
+}
+
+/**
+ * A selector list against an element, by what the file settles whatever the page does: true where one item is, false where
+ * every item is. An item's last compound is on the element itself (`a code` never holds on a `<p>`), and the compounds
+ * before it on the elements around it (aroundHolds), each as a step (stepHolds).
+ */
+function listHolds(list: string, element: Facts, classes: Classes | undefined, around?: Around): Tri {
+  return or(
+    splitList(list).map((item): Tri => {
+      const parts = splitComplex(item);
+      if (!parts) return "unknown";
+      const own = stepHolds(parts.at(-1)!.compound, element, classes, around);
+      return own === false ? false : and(own, aroundHolds(parts, parts.length - 2, around));
+    }),
+  );
+}
+
+/**
+ * Whether a compound holds on an element, by what the file settles whatever the page does:
+ * - its tag, which nothing changes;
+ * - a class, where nothing may give or take one unseen (Element.wrapped), as a script may the page's `html` or `body` one,
+ *   and a component the tag it renders;
+ * - whether it's the first or the last child, where nothing may come beside it or move (Element.shifts);
+ * - `:is()`, `:where()` and `:not()` of those.
+ * Anything else is open, a state and any other attribute, written or not: the browser sets some (`open`), a script any, and
+ * React writes some otherwise than the JSX does (`aria-hidden` as "true").
+ */
+function stepHolds(compound: string, element: Facts, classes: Classes | undefined, around?: Around): Tri {
+  const simples = splitCompound(compound);
+  if (!simples) return "unknown";
+  return simples.reduce<Tri>((held, simple) => {
+    if (held === false) return false;
+    if (/^(?:\*|[a-zA-Z][\w-]*)$/.test(simple)) return and(held, simpleHolds(simple, element, classes));
+    if (simple.startsWith(".") || ATTRIBUTE.exec(simple)?.[1]?.toLowerCase() === "class") return and(held, element.wrapped || !element.intrinsic || documentLevel(element.tag) > 0 ? "unknown" : simpleHolds(simple, element, classes));
+    const name = /^:([\w-]+)/.exec(simple)?.[1]?.toLowerCase();
+    if (name === "not") return and(held, not(listHolds(argumentOf(simple), element, classes, around)));
+    if (name === "is" || name === "where" || name === "matches") return and(held, listHolds(argumentOf(simple), element, classes, around));
+    if (name === "first-child" || name === "last-child" || name === "only-child") return and(held, element.shifts ? "unknown" : simpleHolds(simple, element, classes));
+    return "unknown";
+  }, true);
+}
+
+/**
+ * Whether the compounds up to `index` hold around an element, by the combinator after them, read on what the file
+ * settles alone, so that a rule read as never holding here never does on the page:
+ * - the element's parent, where its JSX is written straight in one the file shows (Beside.parentOf). A component there, or
+ *   the file's root, leaves it open, so a descendant's combinator is never false for want of an ancestor: the page has
+ *   more above the root. One the file shows with the ancestor named is true, whatever is above;
+ * - the children written before it there. One that may not render, may render more than once, or is a component or
+ *   `{children}` leaves it open: it may be the sibling named, or leave the one before it next to this one. So does a tag
+ *   React may move to the head (HOISTED), and the one before it is read as well;
+ * - what the page may add among them (gains, addsAfter): an input before them all or after one is a sibling nothing is known
+ *   of. Where it may add anywhere, or put one of them in something else, what's right around them is open; the parent is
+ *   still around them, so it still settles a descendant's combinator.
+ * Each element is read as a step (stepHolds). Text between two elements isn't a sibling, as it isn't in CSS.
+ */
+function aroundHolds(parts: Part[], index: number, around: Around | undefined, depth = 0): Tri {
+  if (index < 0) return true;
+  if (!around || depth > 32) return "unknown";
+  const { element, beside } = around;
+  const parent = beside.parentOf(element);
+  if (!parent) return "unknown";
+  const holdsOn = (other: Element): Tri => {
+    const at = { element: other, beside };
+    const held = stepHolds(parts[index]!.compound, other, beside.classesOf(other), at);
+    return held === false ? false : and(held, aroundHolds(parts, index - 1, at, depth + 1));
+  };
+  const { combinator } = parts[index + 1]!;
+  if (combinator === " ") return or([holdsOn(parent), aroundHolds(parts, index, { element: parent, beside }, depth + 1)]);
+  const kids = beside.kidsOf(parent);
+  const gained = gains(parent, kids);
+  if (gained === "any") return "unknown";
+  if (combinator === ">") return holdsOn(parent);
+  const own = kids.findIndex((kid) => "element" in kid && kid.element === element);
+  const self = kids[own];
+  if (!self || !("element" in self) || self.repeated) return "unknown";
+  const added: Kid = { unknown: "what the page adds" };
+  const before = [...(gained ? [added] : []), ...kids.slice(0, own).flatMap((kid) => (addsAfter(kid) ? [kid, added] : [kid]))].reverse();
+  // The one next to it is the nearest that stays where it's written, or one nearer that may.
+  const stays = before.findIndex((kid) => !moves(kid));
+  const read = combinator === "~" || stays < 0 ? before : before.slice(0, stays + 1);
+  const open = combinator === "+" && before[0] !== undefined && moves(before[0]);
+  return or(
+    read.map((kid): Tri => {
+      const held = "element" in kid && !kid.dynamic && !kid.repeated && kid.element.closed ? holdsOn(kid.element) : "unknown";
+      return held !== false && (open || moves(kid)) ? "unknown" : held;
+    }),
+  );
 }
 
 function splitList(list: string): string[] {
@@ -1187,15 +1560,16 @@ function splitList(list: string): string[] {
 }
 
 /** A compound on an element: false where it can't hold, else the parts that may or may not, as conditions. */
-function compoundOn(simples: string[], element: Facts, classes: Classes | undefined): { pseudo: string; open: string[] } | false {
+function compoundOn(simples: string[], element: Facts, classes: Classes | undefined, around?: Around): { pseudo: string; open: string[] } | false {
   const open: string[] = [];
   let pseudo = "";
-  for (const simple of simples) {
+  const reads = compoundReads(simples, element, classes, around);
+  for (const [index, simple] of simples.entries()) {
     if (isPseudoElement(simple) || pseudo) {
       pseudo += simple;
       continue;
     }
-    const held = simpleHolds(simple, element, classes);
+    const held = reads[index]!;
     if (held === false) return false;
     if (held === "unknown") open.push(simple);
   }
@@ -1222,7 +1596,7 @@ export interface Place {
 }
 
 /** An element the file doesn't show (what a component renders, or wherever a class string lands): nothing is known of it. */
-const UNSHOWN: Facts = { tag: "", intrinsic: false, attributes: new Map(), spread: true, first: "unknown", last: "unknown" };
+const UNSHOWN: Facts = { tag: "", intrinsic: false, attributes: new Map(), spread: true, first: "unknown", last: "unknown", wrapped: true, shifts: true };
 
 /** Pseudo-elements written with one colon, as CSS 2 wrote them. */
 const LEGACY_PSEUDO = /^:(?:before|after|first-line|first-letter)$/i;
@@ -1330,40 +1704,43 @@ function holdsAbove(parts: Part[], index: number, from: Place | undefined, paren
  * own compound the file can't settle is a state; the parts above the element, where the file shows them but can't
  * settle them, are one state, `:is(<above> *)`, as an `<ancestor> &` rule's are. What only the page around the file
  * could settle, or a selector this can't read, is said in `uncertain`. `classes` are the element's own, on one side;
- * every other element's are unknown, and the class attribute itself is never read (testsClassAttribute).
+ * every other element's are those `beside` gives, in a list of its own compound's (`:not(.x *)`), and unknown elsewhere;
+ * the class attribute itself is never read (testsClassAttribute).
  */
-export function landOn(selector: string, place: Place | undefined, classes: Classes | undefined, parents: Map<Element, Element[]>): RuleLanding | false {
+export function landOn(selector: string, place: Place | undefined, classes: Classes | undefined, parents: Map<Element, Element[]>, beside?: Beside): RuleLanding | false {
   const parts = partsOf(selector);
   const last = parts?.at(-1);
   const simples = last && splitCompound(last.compound);
   if (!parts || !last || !simples) return { pseudo: "", states: [], uncertain: "this proof can't read its selector" };
   const shown = place !== undefined && place.exact && place.element.intrinsic;
   const facts: Facts = shown && place ? place.element : UNSHOWN;
+  const around = shown && place && beside ? { element: place.element, beside } : undefined;
   const states: string[] = [];
   const why: string[] = [];
   const found = { outside: false };
   let pseudo = "";
   let unshown = false;
-  for (const simple of simples.map(asPseudo)) {
+  const own = simples.map(asPseudo);
+  const above = parts.length > 1 ? holdsAbove(parts, parts.length - 2, place, parents, found) : true;
+  const aboveSure = parts.length === 1 || above !== true || aroundHolds(parts, parts.length - 2, around) === true;
+  const reads = compoundReads(own, facts, classes, around, aboveSure);
+  for (const [index, simple] of own.entries()) {
     if (isPseudoElement(simple) || pseudo) {
       pseudo += simple;
       continue;
     }
-    const held = simpleHolds(simple, facts, classes);
+    const held = reads[index]!;
     if (held === false) return false;
     if (held === true) continue;
     if (shown || RUNTIME.test(simple)) states.push(simple);
     else unshown = true;
   }
   if (unshown) why.push("this file doesn't show what element that is");
-  if (parts.length > 1) {
-    const above = holdsAbove(parts, parts.length - 2, place, parents, found);
-    if (above === false) return false;
-    if (above === "unknown" && found.outside) why.push("what's around it is outside this file");
-    else if (above === "unknown") {
-      const before = joinParts(parts.slice(0, -1));
-      states.push(last.combinator === " " ? `:is(${before} *)` : `:is(${before} ${last.combinator} *)`);
-    }
+  if (above === false) return false;
+  if (above === "unknown" && found.outside) why.push("what's around it is outside this file");
+  else if (above === "unknown") {
+    const before = joinParts(parts.slice(0, -1));
+    states.push(last.combinator === " " ? `:is(${before} *)` : `:is(${before} ${last.combinator} *)`);
   }
   return { pseudo, states, ...(why.length > 0 ? { uncertain: why.join(", and ") } : {}) };
 }
@@ -1639,6 +2016,7 @@ function follow(
   hops: Part[],
   kidsOf: (element: Element) => Kid[],
   parents: Map<Element, Element[]>,
+  beside: Beside,
   /** A component whose root takes the caller's className and renders the caller's children, and nothing else. */
   straight: (element: Element) => boolean = () => false,
 ): { landings: Landing[]; unknown: Map<string, Element[]> } {
@@ -1697,11 +2075,11 @@ function follow(
       }
     }
     for (const { element, path: way } of candidates) {
+      const held = compoundOn(simples, element, undefined, { element, beside });
       if (lastHop) {
-        if (compoundOn(simples, element, undefined) !== false) landings.push({ element, path: way, simples });
+        if (held !== false) landings.push({ element, path: way, simples });
         continue;
       }
-      const held = compoundOn(simples, element, undefined);
       if (held === false) continue;
       if (held.pseudo) continue;
       step(element, index + 1, [...way, ...held.open.map((simple) => `${labelOf(element)}${simple}`)]);
@@ -1762,7 +2140,6 @@ function jointUtilities(context: VerifyContext, lists: string[][]): Entry[][] {
   );
 }
 
-const TW = /^--tw-/;
 /** A value no declaration can have: a held utility's declaration invalid at computed-value time. */
 const INVALID = "invalid-at-computed-value-time";
 
@@ -1772,10 +2149,10 @@ const INVALID = "invalid-at-computed-value-time";
  * read `var(--spacing)` where the old side read 1rem.
  */
 function asBefore(prop: string, raw: string, compositions: Map<string, string>, context: VerifyContext, theme: Theme): string {
-  if (TW.test(prop)) return raw;
+  if (isComposition(prop, context.oracle)) return raw;
   let invalid = false;
   const composed = mapVars(raw, (name, fallback) => {
-    if (!TW.test(name)) return null;
+    if (!isComposition(name, context.oracle)) return null;
     const set = compositions.get(name);
     if (set !== undefined) return set;
     if (fallback !== undefined) return fallback;
@@ -1803,14 +2180,136 @@ function asBefore(prop: string, raw: string, compositions: Map<string, string>, 
  */
 function newSideValues(entries: Entry[], when: Condition, context: VerifyContext, theme: Theme): Map<string, string> {
   const compositions = new Map<string, string>();
-  for (const [prop, winner] of cascadeWinners(entries, when, context.layers)) if (TW.test(prop)) compositions.set(prop, winner.value);
+  for (const [prop, winner] of cascadeWinners(entries, when, context.layers)) if (isComposition(prop, context.oracle)) compositions.set(prop, winner.value);
   const valued = entries.map((entry) =>
     (entry as Tagged)[HELD] ? { ...entry, decls: entry.decls.map((decl) => ({ ...decl, value: asBefore(decl.prop, decl.value, compositions, context, theme) })) } : entry,
   );
   const out = newValues(valued, when, context, theme);
   // A composition's own inputs are not compared, as on the old side (resolveCompositions).
-  for (const [prop, value] of out) if (value.includes(INVALID) || TW.test(prop)) out.delete(prop);
+  for (const [prop, value] of out) if (value.includes(INVALID) || isComposition(prop, context.oracle)) out.delete(prop);
   return out;
+}
+
+/** The custom properties a value names. */
+const customIn = (value: string) => [...value.matchAll(/--[^\s,()]+/g)].map((match) => match[0]);
+
+/**
+ * A box's rules on both sides, apart by what they decide: two declarations go together where they set a longhand in
+ * common, or one reads a custom property the other sets, and so on through each. What a longhand comes to turns only on
+ * the declarations that set it and on what those read, so each part compared alone gives its longhands what the whole box
+ * does, in every condition, and no condition of a rule that has nothing to do with them.
+ */
+function partsApart(old: Entry[], next: Entry[]): { old: Entry[]; new: Entry[] }[] {
+  const up = new Map<string, string>();
+  const root = (name: string): string => {
+    let at = name;
+    for (let above = up.get(at); above !== undefined; above = up.get(at)) at = above;
+    return at;
+  };
+  const join = (a: string, b: string) => {
+    const x = root(a);
+    const y = root(b);
+    if (x !== y) up.set(x, y);
+  };
+  // A prefix the build adds goes with its twin, which stands in for it (withoutBuildTwins).
+  const plain = (entries: Entry[]) => entries.map((entry) => ({ ...entry, decls: withoutBuildTwins(entry.decls) }));
+  const sides = { old: plain(old), new: plain(next) };
+  const decls = [...sides.old, ...sides.new].flatMap((entry) => entry.decls);
+  const set = new Set(decls.flatMap((decl) => longhandsOf(decl.prop)));
+  for (const decl of decls) {
+    const [first, ...rest] = longhandsOf(decl.prop);
+    for (const name of [...rest, ...customIn(decl.value).filter((custom) => set.has(custom))]) join(first!, name);
+  }
+  const out = new Map<string, { old: Entry[]; new: Entry[] }>();
+  for (const side of ["old", "new"] as const) {
+    for (const entry of sides[side]) {
+      const parts = new Map<string, Decl[]>();
+      for (const decl of entry.decls) {
+        const key = root(longhandsOf(decl.prop)[0]!);
+        parts.set(key, [...(parts.get(key) ?? []), decl]);
+      }
+      for (const [key, own] of parts) {
+        const part = out.get(key) ?? { old: [], new: [] };
+        part[side].push({ ...entry, decls: own });
+        out.set(key, part);
+      }
+    }
+  }
+  return [...out.values()];
+}
+
+/**
+ * Whether two sides give a box the same in every condition there is, however many: their declarations, ranked as the
+ * cascade ranks them, are the same ones, each under the same condition and of the same value as compared. Whichever hold,
+ * the highest that does is then the same on both sides. One that another above it covers, holding wherever it does, never
+ * wins and is left out. A value worked out from a composition turns on what else holds, so it's never read here.
+ */
+function sameInAll(old: Entry[], next: Entry[], context: VerifyContext, baselineAt: number): boolean {
+  const { layers } = context;
+  const subject = (old[0] ?? next[0])?.subject ?? "";
+  const ranked = (entries: Entry[]) => {
+    const items = onBaseline(subject, entries, context.config.baseline, baselineAt).flatMap((entry) =>
+      withoutBuildTwins(entry.decls).flatMap((decl) => expand(canonical(decl.prop), decl.value).map(([prop, value]) => ({ entry, decl: { ...decl, prop, value } }))),
+    );
+    items.sort((a, b) => (outranks(a, b, layers) ? 1 : outranks(b, a, layers) ? -1 : 0));
+    const covers = (over: string, under: string) => {
+      const sets = longhandsOf(over);
+      return longhandsOf(under).every((longhand) => sets.includes(longhand));
+    };
+    return items.filter((item, index) => !items.slice(index + 1).some((over) => covers(over.decl.prop, item.decl.prop) && holdsIn(over.entry, item.entry)));
+  };
+  const x = ranked(old);
+  const y = ranked(next);
+  if (x.length !== y.length) return false;
+  const composed = (decl: Decl) => [decl.prop, ...customIn(decl.value)].some((name) => isComposition(name, context.oracle));
+  if ([...x, ...y].some((item) => composed(item.decl))) return false;
+  const under = (entry: Entry) => conditionKey({ at: entry.at, states: entry.states.map(globalsUnwrapped) });
+  // Each value alone on its box, as the comparison reads it: with no base layer beneath, which could stand in for it.
+  const { baseline: _, ...config } = context.config;
+  const alone = { ...context, config };
+  const one = (item: { entry: Entry; decl: Decl }): Entry[] => [{ ...item.entry, at: [], states: [], decls: [item.decl] }];
+  return x.every((a, index) => {
+    const b = y[index]!;
+    if (a.decl.prop !== b.decl.prop || Boolean(a.decl.important) !== Boolean(b.decl.important) || under(a.entry) !== under(b.entry)) return false;
+    const read = compareEntries(one(a), one(b), alone, { line: 0, classes: "" }, newSideValues, 0);
+    return read.differences.length === 0 && read.ledger.size === 0 && read.unproved.length === 0;
+  });
+}
+
+/**
+ * Two sides of a box compared (compareEntries) part by part (partsApart), each in the conditions of its own rules. One both
+ * sides give alike in every condition (sameInAll) needs none worked out, so it's never cut short; any other with more
+ * conditions than are combined is, and says so (Comparison.cut).
+ */
+function compareApart(old: Entry[], next: Entry[], context: VerifyContext, where: { line: number; classes: string }, baselineAt: number): Comparison {
+  const out: Comparison = { differences: [], ledger: new Map(), cut: [], unproved: [], conditions: new Map() };
+  for (const part of partsApart(old, next)) {
+    if (sameInAll(part.old, part.new, context, baselineAt)) continue;
+    const one = compareEntries(part.old, part.new, context, where, newSideValues, baselineAt);
+    out.differences.push(...one.differences);
+    for (const [id, count] of one.ledger) out.ledger.set(id, (out.ledger.get(id) ?? 0) + count);
+    out.cut.push(...one.cut);
+    out.unproved.push(...one.unproved);
+    for (const [text, when] of one.conditions) out.conditions.set(text, when);
+  }
+  return out;
+}
+
+/**
+ * Each change once, for its least condition: a difference is left out where another gives the same element the same
+ * property's same change, in the same theme, wherever this one's condition holds. One whose values differ is another
+ * change, and stays; so does one whose condition only overlaps. No change is lost: the one that says it holds there too.
+ */
+function leastConditions(rows: { difference: Difference; when: Condition }[]): Difference[] {
+  const alike = new Map<string, { difference: Difference; when: Condition }[]>();
+  for (const row of rows) alike.set(changeKey(row.difference), [...(alike.get(changeKey(row.difference)) ?? []), row]);
+  return rows
+    .filter((row) => {
+      const same = alike.get(changeKey(row.difference))!;
+      const at = same.indexOf(row);
+      return !same.some((other, index) => index !== at && holdsIn(other.when, row.when) && (index < at || !holdsIn(row.when, other.when)));
+    })
+    .map((row) => row.difference);
 }
 
 /** The properties a rule sets, as written, compositions aside. */
@@ -2037,7 +2536,7 @@ function landingOf(
         attributes.set(property.name.getText(found.file), !init ? true : t.isStringLiteral(init) ? init.text : null);
       }
     }
-    elements.push({ ...component, node: root, opening, tag, intrinsic: true, closed: true, attributes, spread: opening.attributes.properties.some((p) => t.isJsxSpreadAttribute(p)) });
+    elements.push({ ...component, node: root, opening, tag, intrinsic: true, closed: true, wrapped: component.wrapped || isCustom(tag) || attributes.has("is"), attributes, spread: opening.attributes.properties.some((p) => t.isJsxSpreadAttribute(p)) });
     for (const site of read.sites) {
       if (!site.attribute || !t.isJsxAttribute(site.node) || site.node.parent.parent !== opening) continue;
       if (site.attribute !== "className" && site.attribute !== "class") continue;
@@ -2271,7 +2770,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     if (!unproved.has(key)) unproved.set(key, { line, reason, ...(site !== undefined ? { site } : {}), ...(rule !== undefined ? { rule } : {}) });
   };
 
-  const { views, all, kidsOf, elsewhere, parents } = layout;
+  const { views, all, kidsOf, elsewhere, parents, beside } = layout;
 
   /** Whether `inner` is among the elements `outer` holds, as the JSX shows them. */
   const holds = new Map<Element, Set<Element>>();
@@ -2327,6 +2826,37 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     return straightRoots.get(element) !== undefined;
   };
 
+  type RulesBySelector = Map<string, { old: Entry[]; new: Entry[] }>;
+  /**
+   * What a site's rules reach that the file can't show, each with those rules by selector: one row for each, as what
+   * settles it is a look at that one thing, whichever of the rules it meets. No change goes unsaid: the row stands
+   * wherever one rule alone would have it, and names every property they set.
+   */
+  const unseen = new Map<SiteView, Map<string, RulesBySelector>>();
+  const reachUnseen = (view: SiteView, what: string, selector: string, row: { old: Entry[]; new: Entry[] }) => {
+    const byWhat = unseen.get(view) ?? new Map<string, RulesBySelector>();
+    const rules: RulesBySelector = byWhat.get(what) ?? new Map();
+    unseen.set(view, byWhat.set(what, rules.set(selector, row)));
+  };
+  /**
+   * How several rules reach, and every property they set between them; one alone, as describe says it. The hash is of each
+   * rule's selector and the names of the properties it sets, sorted: an `accept` that takes this row by its text is asked
+   * again once a rule joins or leaves, or its selector or the names it sets change. A rule's values and its conditions
+   * aren't in it, as they aren't in the row of a rule alone.
+   */
+  const describeAll = (rules: RulesBySelector) => {
+    const [only, ...more] = [...rules];
+    if (only && more.length === 0) return describe(only[0], only[1]);
+    const each = [...rules.values()].map((rule) => propsOf(rule.old.length > 0 ? rule.old : rule.new));
+    const props = [...new Set(each.flat()), ...(each.some((list) => list.length === 0) ? ["custom properties"] : [])];
+    const texts = [...rules].map(([selector, rule]) => {
+      const set = (rule.old.length > 0 ? rule.old : rule.new).flatMap((entry) => entry.decls.map((decl) => decl.prop));
+      return JSON.stringify([selector, [...new Set(set)].sort()]);
+    });
+    const hash = createHash("sha1").update(texts.sort().join("\n")).digest("hex").slice(0, 6);
+    return `through ${rules.size} rules (${hash}): ${props.join(", ")}`;
+  };
+
   // Reported: what a site's rules reach that the file can't show, where the conversion touched the site.
   const hits = new Map<Element, { view: SiteView; selector: string; row: { old: Entry[]; new: Entry[] }; reach: Reach; what: string }[]>();
   const incoming = new Map<Element, { view: SiteView; from: Element; reach: Reach; landing: Landing[] }[]>();
@@ -2369,22 +2899,6 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     return { near: [...near], open };
   };
 
-  /**
-   * What an element's class attribute may hold on either side, for whether a rule may land on it: the words and Module
-   * classes its site gives it on every side and combination, those it gives on some as there or not (`maybe`), and more
-   * joining them where a prop or a spread may pass some.
-   */
-  const eitherSide = (element: Element): Classes | undefined => {
-    const view = element.site;
-    if (!view) return element.intrinsic && !element.attributes.has("className") && !element.attributes.has("class") ? { words: [], open: element.spread } : undefined;
-    if (!view.combos || view.combos.some((combo) => !combo)) return undefined;
-    const sides = view.combos.flatMap((combo) => [combo!.old, combo!.new]);
-    const common = (lists: string[][]) => lists[0]!.filter((word) => lists.every((list) => list.includes(word)));
-    const words = common(sides.map((side) => side.words));
-    const modules = common(sides.map((side) => side.modules));
-    const maybe = [...new Set(sides.flatMap((side) => [...side.words, ...side.modules]))].filter((word) => !words.includes(word) && !modules.includes(word));
-    return { words, open: element.spread || sides.some((side) => side.open), hashed: sides.some((side) => side.hashed), modules, maybe };
-  };
   /**
    * Whether a site's conversion changes whether the element has any of these classes, as its class attribute holds them
    * whether or not their rules are found: its own words and Module classes (a Module's class one a read by a computed key
@@ -2510,9 +3024,8 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       // One this can't follow is said at its site, where that changed. One that writes `&` where this can't follow it
       // (`[:has(>&)]:p-2`, which styles the parent; `&` inside `:not()` or an `of S`; an `:is()` list with `&` in two of its
       // selectors) may style any element around the one it starts from: said at each converted site around that element
-      // too, as above. One that writes no `&` (a utility's nested `:where(p)`) styles, as CSS nesting reads it, a descendant
-      // of that element, never one above or beside it: it isn't said around it, and what it gives a descendant isn't
-      // compared (the README's "It doesn't cover").
+      // too, as above. A utility's nested rule that writes no `&` is a descendant of that element, `& :where(p)` as the
+      // oracle gives it, and followed.
       if (!reach) {
         if (view.changed) report(view.line, `reaches through a selector this can't follow, ${describe(selector, row)}`, view);
         if (from && ampersands(selector) > 0) {
@@ -2528,7 +3041,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         if (view.changed) report(view.line, `reaches from ${where}, ${describe(selector, row)}`, view);
         continue;
       }
-      const { landings, unknown } = follow(from, reach.hops, kidsOf, parents, straight);
+      const { landings, unknown } = follow(from, reach.hops, kidsOf, parents, beside, straight);
       // One step to a component: its root is the element reached, and its file can say what that sets.
       const direct = reach.hops.length === 1 && reach.hops[0]!.combinator !== " ";
       for (const [what, components] of unknown) {
@@ -2537,7 +3050,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         if (!touched) continue;
         if (direct && components.length > 0 && /^<[^>]+>(?: in .*)?$/.test(what)) {
           for (const component of components) hits.set(component, [...(hits.get(component) ?? []), { view, selector, row, reach, what }]);
-        } else report(view.line, `reaches ${what} ${describe(selector, row)}`, view);
+        } else reachUnseen(view, what, selector, row);
       }
       const byElement = new Map<Element, Landing[]>();
       for (const landing of landings) byElement.set(landing.element, [...(byElement.get(landing.element) ?? []), landing]);
@@ -2563,7 +3076,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       if (!reach || reach === "own" || followed.has(reach.selector)) continue;
       followed.add(reach.selector);
       const byElement = new Map<Element, Landing[]>();
-      for (const landing of follow(from, reach.hops, kidsOf, parents, straight).landings) byElement.set(landing.element, [...(byElement.get(landing.element) ?? []), landing]);
+      for (const landing of follow(from, reach.hops, kidsOf, parents, beside, straight).landings) byElement.set(landing.element, [...(byElement.get(landing.element) ?? []), landing]);
       for (const [element, landing] of byElement) rootIncoming.set(element, [...(rootIncoming.get(element) ?? []), { from, root, reach, landing }]);
     }
   }
@@ -2652,9 +3165,10 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         const lands = !simples || landing.elements.some((element) => compoundOn(simples, element, undefined) !== false);
         if (!lands || (!touch(all(hit), landing.entries) && !rootRulesCompete(landing.elements, hit.row))) continue;
       }
-      report(hit.view.line, `reaches ${hit.what} ${describe(hit.selector, hit.row)}`, hit.view);
+      reachUnseen(hit.view, hit.what, hit.selector, hit.row);
     }
   }
+  for (const [view, byWhat] of unseen) for (const [what, rules] of byWhat) report(view.line, `reaches ${what} ${describeAll(rules)}`, view);
 
   // Compared: each element the file shows a rule reaching, a rule of its own sites' or a straight root's, with its
   // own rules and every other rule reaching it.
@@ -2686,7 +3200,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
       const selector = matchedOf(rule);
       const key = classes ? `${selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : selector;
       let found = landings.get(key);
-      if (found === undefined) landings.set(key, (found = landOn(selector, { element, exact: true }, classes, parents)));
+      if (found === undefined) landings.set(key, (found = landOn(selector, { element, exact: true }, classes, parents, beside)));
       return found;
     };
     // One with an at-rule this reader doesn't read could give it anything.
@@ -2705,6 +3219,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
     const froms = [...new Set(rows.map((row) => row.from))];
     const apart = froms.some((x, i) => froms.some((y, j) => i < j && !within(x, y) && !within(y, x)));
     const seen = new Set<string>();
+    const found: { difference: Difference; when: Condition }[] = [];
     const cut = new Map<string, Condition>();
     const rootRows = rootIncoming.get(element) ?? [];
     // A spread written after its className may pass one in its place, or not: both are compared. Where it does, neither
@@ -2756,7 +3271,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
             const above = reach.above ? [`${reach.above} ${tag}`] : [];
             if (apart) above.push(`under ${tag}`);
             for (const landing of row.landing) {
-              const held = compoundOn(landing.simples, element, classes);
+              const held = compoundOn(landing.simples, element, classes, { element, beside });
               if (held === false) continue;
               // Each rule is a source of its own, by its site (not its line: two sites can share one) and selector, so
               // two rules that reach this element are ranked against each other here; one selector's rules from one
@@ -2776,7 +3291,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
             const theirs = reach.states.map((state) => `${tag}${state}`);
             const above = reach.above ? [`${reach.above} ${tag}`] : [];
             for (const landing of row.landing) {
-              const held = compoundOn(landing.simples, element, classes);
+              const held = compoundOn(landing.simples, element, classes, { element, beside });
               if (held === false) continue;
               const source = `root of ${tag} ${row.reach.selector}`;
               add(held.pseudo, boxed(entry, weight, held.pseudo, entry.at, [...theirs, ...above, ...landing.path, ...held.open], source, side === "new" && Boolean((entry as Tagged)[UTILITY])));
@@ -2819,7 +3334,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
             const old = [...x, ...oldExtra];
             const next = [...y, ...newExtra];
             // Where the project's base layer may stand (verify's baselinePlaces), as a box of no weight: compared at each.
-            const [first, ...rest] = baselinePlaces(context, [...old, ...next], SHIFT).map((at) => compareEntries(old, next, context, { line, classes: text }, newSideValues, at));
+            const [first, ...rest] = baselinePlaces(context, [...old, ...next], SHIFT).map((at) => compareApart(old, next, context, { line, classes: text }, at));
             if (rest.some((other) => sameRows(other) !== sameRows(first!))) unplaced = true;
             return first!;
           }, here);
@@ -2834,7 +3349,10 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
           const key = JSON.stringify([pseudo, difference.theme, difference.condition, difference.prop, difference.before, difference.after]);
           if (seen.has(key)) continue;
           seen.add(key);
-          differences.push({ ...difference, subject: `${label}${pseudo}${passed ? ", where a spread passes its className" : ""}` });
+          found.push({
+            difference: { ...difference, subject: `${label}${pseudo}${passed ? ", where a spread passes its className" : ""}` },
+            when: result.conditions.get(difference.condition)!,
+          });
         }
         // A sheet a Module imports is the Module's where a bundler inlines it; where one scopes it on its own, the
         // Module's classes get none of its rules. Both readings are compared, as verify compares a site's own.
@@ -2850,6 +3368,7 @@ export function checkReach(input: ReachInput, layout: Layout = layoutOf(input)):
         }
       }
     }
+    differences.push(...leastConditions(found));
     if (cut.size > 0) {
       const named = [...cut.values()].map((when) => [...when.at, ...when.states].join(" ")).join("; ");
       report(line, `more than ${COMBINED_CONDITIONS} conditions where rules reach ${labelOf(element)}: where these meet another, nothing was worked out: ${named}`, element.site);

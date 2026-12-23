@@ -1,0 +1,5 @@
+# The post page (Post.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+migrate Post.tsx: 3 sites proved
+state Post.tsx:3 <main> converted "px-4 py-12"
+state Post.tsx:4 <article> converted "prose md:prose-lg dark:prose-invert mx-auto"
+verify Post.tsx: 3 sites proved

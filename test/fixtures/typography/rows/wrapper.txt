@@ -1,0 +1,9 @@
+# The wrapper page (Prose.tsx, Story.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+migrate Prose.tsx: 0 sites proved
+migrate Prose.tsx:4 unread at <div> className="prose md:prose-lg dark:prose-invert mx-auto": reaches {children} through 44 rules (3f061d): margin-top, margin-bottom, color, font-size, line-height, text-decoration, font-weight, list-style-type, padding-inline-start, border-color, border-top-width, font-style, border-inline-start-width, border-inline-start-color, quotes, content, background-color, overflow-x, border-radius, padding-top, padding-inline-end, padding-bottom, border-width, padding, font-family, width, table-layout, border-bottom-width, border-bottom-color, vertical-align, text-align
+migrate Story.tsx: 2 sites proved
+state Prose.tsx:4 <div> converted "prose md:prose-lg dark:prose-invert mx-auto"
+state Story.tsx:5 <main> converted "px-4 py-12"
+verify Prose.tsx: 0 sites proved
+verify Prose.tsx:4 unread at <div> className="prose md:prose-lg dark:prose-invert mx-auto": reaches {children} through 44 rules (3f061d): margin-top, margin-bottom, color, font-size, line-height, text-decoration, font-weight, list-style-type, padding-inline-start, border-color, border-top-width, font-style, border-inline-start-width, border-inline-start-color, quotes, content, background-color, overflow-x, border-radius, padding-top, padding-inline-end, padding-bottom, border-width, padding, font-family, width, table-layout, border-bottom-width, border-bottom-color, vertical-align, text-align
+verify Story.tsx: 2 sites proved
