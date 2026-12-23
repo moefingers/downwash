@@ -1,0 +1,4 @@
+# The variants page (Notes.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+migrate Notes.tsx: 1 sites proved
+state Notes.tsx:3 <article> converted "prose prose-a:text-blue-600 prose-headings:font-semibold prose-img:rounded-xl"
+verify Notes.tsx: 1 sites proved

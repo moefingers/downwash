@@ -6,7 +6,7 @@
 // value is worked out for each condition from everything that applies in it, and a condition gets
 // a declaration only where the rules so far don't already give that value.
 
-import { bySubject, cascade, conditionKey, conditionsOf, holdsIn, union, type Condition, type Decl, type Entry } from "../css/cascade.ts";
+import { bySubject, cascade, conditionKey, conditionsOf, entrySpecificity, holdsIn, union, type Condition, type Decl, type Entry } from "../css/cascade.ts";
 import { exclusive } from "../css/selector.ts";
 import { byLonghand, canonical, expand, longhandsOf, setterText } from "../css/longhands.ts";
 import { lengthInRem, mapVars, reduceCalc, splitTopLevel, tidy } from "../css/values.ts";
@@ -20,18 +20,26 @@ export interface Block extends Condition {
 
 const TW = /^--tw-/;
 
+/** What working out a composition asks of the oracle. */
+export type Compositions = Pick<Oracle, "initial" | "composed">;
+
+/** Whether a property is one compositions are worked out from, so no rule says it (Oracle.composed). */
+export const isComposition = (prop: string, oracle: Compositions) => TW.test(prop) && oracle.composed(prop);
+
 /**
  * A condition's values with its compositions resolved. Each `--tw-*` takes the value set in this
  * condition, else the var()'s own fallback, else its registered initial value. One with none of
- * those makes the declaration invalid at computed-value time, so it's dropped, as a browser would.
+ * those makes the declaration invalid at computed-value time, so it's dropped, as a browser would. A `--tw-*` name
+ * the elements inside inherit isn't one (Oracle.composed): a rule that sets it keeps it, and a var() of it stays as
+ * written, its value whatever an element around gives.
  */
-export function resolveCompositions(props: Map<string, string>, oracle: Pick<Oracle, "initial">): Map<string, string> {
+export function resolveCompositions(props: Map<string, string>, oracle: Compositions): Map<string, string> {
   const out = new Map<string, string>();
   for (const [prop, raw] of props) {
-    if (TW.test(prop)) continue;
+    if (isComposition(prop, oracle)) continue;
     let invalid = false;
     const value = mapVars(raw, (name, fallback) => {
-      if (!TW.test(name)) return null;
+      if (!isComposition(name, oracle)) return null;
       const set = props.get(name);
       if (set !== undefined) return set;
       if (fallback !== undefined) return fallback;
@@ -152,11 +160,11 @@ export function settle(prop: string, value: string): string {
 }
 
 /** Values for a list of entries, per box and condition, before any token mapping. */
-export function valuesIn(entries: Entry[], when: Condition, oracle: Pick<Oracle, "initial">): Map<string, string> {
+export function valuesIn(entries: Entry[], when: Condition, oracle: Compositions): Map<string, string> {
   return valuesAt(entries, when, oracle);
 }
 
-export function blocksOf(entries: Entry[], oracle: Pick<Oracle, "initial">): Block[] {
+export function blocksOf(entries: Entry[], oracle: Compositions): Block[] {
   const blocks: Block[] = [];
   for (const [subject, list] of bySubject(entries)) {
     for (const condition of conditionsOf(list)) {
@@ -168,7 +176,7 @@ export function blocksOf(entries: Entry[], oracle: Pick<Oracle, "initial">): Blo
 
 // A prefix the build adds beside its twin with the same value doesn't come out of the cascade (withoutBuildTwins), so
 // it isn't written; one alone, or with a value of its own, is written as it is.
-function valuesAt(list: Entry[], when: Condition, oracle: Pick<Oracle, "initial">): Map<string, string> {
+function valuesAt(list: Entry[], when: Condition, oracle: Compositions): Map<string, string> {
   const resolved = resolveCompositions(cascade(list, when), oracle);
   const out = new Map<string, string>();
   for (const [prop, value] of resolved) out.set(prop, settle(prop, value));
@@ -211,14 +219,45 @@ function needed(have: Map<string, string>, want: Map<string, string>): Decl[] {
 /** A value's token form, or the value itself. */
 export type TokenMap = (prop: string, value: string, condition: Condition & { subject: string }) => string;
 
+/** Whether a subject is past the element: another element, which a second such subject may name too (`& h2 + *` and `& p`). */
+export const isPast = (subject: string) => subject !== "" && !subject.startsWith("::");
+
+const longhandsSet = (entry: Pick<Entry, "decls">) => new Set(entry.decls.flatMap((decl) => longhandsOf(decl.prop)));
+
+/**
+ * The subjects past the element whose rules can't be written subject by subject: one's rule comes between two of
+ * another's, sets a longhand the later one sets, and doesn't outweigh it, so on an element both name the order decides.
+ * With each, every subject that sets a longhand with it, and theirs.
+ */
+function interleaved(entries: Entry[]): Set<string> {
+  const past = entries.filter((entry) => isPast(entry.subject)).map((entry) => ({ subject: entry.subject, sets: longhandsSet(entry), weight: entrySpecificity(entry) }));
+  const meet = (a: Set<string>, b: Set<string>) => [...a].some((longhand) => b.has(longhand));
+  const out = new Set<string>();
+  const begun = new Map<string, number>();
+  past.forEach((later, index) => {
+    const first = begun.get(later.subject);
+    if (first === undefined) begun.set(later.subject, index);
+    else if (past.slice(first + 1, index).some((between) => between.subject !== later.subject && between.weight <= later.weight && meet(between.sets, later.sets))) out.add(later.subject);
+  });
+  let size = 0;
+  while (size !== out.size) {
+    size = out.size;
+    const theirs = new Set(past.filter((row) => out.has(row.subject)).flatMap((row) => [...row.sets]));
+    for (const row of past) if (meet(row.sets, theirs)) out.add(row.subject);
+  }
+  return out;
+}
+
 /**
  * The rules to write for a list of entries: values mapped to tokens, then only what each condition
  * needs on top of the rules before it. Two conditions at once can need a rule of their own, when
- * each sets a different part of one composition, and those are added at the end.
+ * each sets a different part of one composition, and those are added at the end. Subjects whose order
+ * against each other decides (interleaved) keep every rule, in the order given (writeInOrder).
  */
-export function writeRules(entries: Entry[], oracle: Pick<Oracle, "initial">, map: TokenMap): Entry[] {
+export function writeRules(entries: Entry[], oracle: Compositions, map: TokenMap): Entry[] {
   const out: Entry[] = [];
-  for (const [subject, list] of bySubject(entries)) {
+  const mixed = interleaved(entries);
+  for (const [subject, list] of bySubject(entries.filter((entry) => !mixed.has(entry.subject)))) {
     const mapped = (when: Condition): Map<string, string> => {
       const values = valuesAt(list, when, oracle);
       for (const [prop, value] of values) values.set(prop, map(prop, value, { ...when, subject }));
@@ -234,7 +273,43 @@ export function writeRules(entries: Entry[], oracle: Pick<Oracle, "initial">, ma
     for (const when of combinations(conditions)) add(when);
     out.push(...emitted);
   }
+  out.push(...writeInOrder(entries.filter((entry) => mixed.has(entry.subject)), oracle, map));
   return out.map((entry, order) => ({ ...entry, order }));
+}
+
+/**
+ * The rules for subjects that may name one element, each where it stands: a rule says what it sets, valued in its
+ * condition, though a rule before it gives its subject the same, since another subject's may come between. What a
+ * later rule of the same subject and condition sets again is left to that one.
+ */
+function writeInOrder(entries: Entry[], oracle: Compositions, map: TokenMap): Entry[] {
+  const emitted: Entry[] = [];
+  const lists = bySubject(entries);
+  const write = (subject: string, when: Condition, own: Set<string>, whole: boolean) => {
+    const want = valuesAt(lists.get(subject)!, when, oracle);
+    for (const [prop, value] of want) want.set(prop, map(prop, value, { at: when.at, states: when.states, subject }));
+    const more = whole ? needed(cascade(emitted.filter((entry) => entry.subject === subject), when), want) : [];
+    const written = new Set<string>();
+    const decls: Decl[] = [];
+    for (const [prop, value] of want) {
+      const members = longhandsOf(prop);
+      // One that sets a longhand of a shorthand just written goes after it, as the cascade applies them.
+      if (!members.some((longhand) => own.has(longhand) || written.has(longhand)) && !more.some((decl) => decl.prop === prop)) continue;
+      decls.push({ prop, value });
+      for (const longhand of members) written.add(longhand);
+    }
+    // What goes back to its initial value here (needed).
+    decls.push(...more.filter((decl) => !want.has(decl.prop)));
+    if (decls.length > 0) emitted.push({ at: when.at, states: when.states, subject, decls, order: emitted.length });
+  };
+  entries.forEach((entry, index) => {
+    const again = entries.slice(index + 1).filter((later) => later.subject === entry.subject && conditionKey(later) === conditionKey(entry));
+    const own = longhandsSet(entry);
+    for (const later of again) for (const longhand of longhandsSet(later)) own.delete(longhand);
+    write(entry.subject, entry, own, again.length === 0);
+  });
+  for (const [subject, list] of lists) for (const when of combinations(conditionsOf(list))) write(subject, when, new Set(), true);
+  return emitted;
 }
 
 /** How many of an element's conditions are combined with each other; past it, the rest are cut. */
@@ -280,13 +355,13 @@ export function combine(conditions: Condition[]): { combinations: Condition[]; c
 export function orphans(tokens: string[], oracle: Oracle): string[] {
   const out: string[] = [];
   for (const token of tokens) {
-    const entries = oracle.classCss(token)?.entries ?? [];
-    const decls = entries.flatMap((entry) => entry.decls);
-    if (decls.length === 0 || !decls.every((decl) => TW.test(decl.prop))) continue;
+    // Every class is read first: one may register what another sets.
     const all = tokens.flatMap((other) => (oracle.classCss(other)?.entries ?? []).flatMap((entry) => entry.decls));
+    const decls = (oracle.classCss(token)?.entries ?? []).flatMap((entry) => entry.decls);
+    if (decls.length === 0 || !decls.every((decl) => isComposition(decl.prop, oracle))) continue;
     const written = decls.map((decl) => decl.prop);
     const reader = all.some(
-      (decl) => !TW.test(decl.prop) && reads(decl.value, written, all),
+      (decl) => !isComposition(decl.prop, oracle) && reads(decl.value, written, all),
     );
     if (!reader) out.push(token);
   }

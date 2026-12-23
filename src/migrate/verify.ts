@@ -418,6 +418,8 @@ export interface Comparison {
   cut: Condition[];
   /** Why some value couldn't be compared: one that resolves by the cascade's layers (`revert-layer`). */
   unproved: string[];
+  /** Each condition a difference names, by its text there. */
+  conditions: Map<string, Condition>;
 }
 
 /** A value that rolls back to what a lower layer gives: what that is depends on every layer below, not on its text. */
@@ -446,6 +448,7 @@ export function compareEntries(
   const ledger = new Map<string, number>();
   const cut = new Map<string, Condition>();
   const unproved = new Set<string>();
+  const named = new Map<string, Condition>();
   // A rule written `<ancestor> &` (in-*) styles the element itself, in a state (asElementConditions).
   const oldOnes = asElementConditions(oldEntries);
   const newOnes = asElementConditions(newEntries);
@@ -474,11 +477,13 @@ export function compareEntries(
           const id = values ? ledgerFor(context, values.prop, values.before, values.after, theme) : undefined;
           if (id) ledger.set(id, (ledger.get(id) ?? 0) + 1);
           else {
+            const condition = [...when.at, ...when.states].join(" ") || "(always)";
+            named.set(condition, when);
             differences.push({
               ...where,
               theme,
               subject,
-              condition: [...when.at, ...when.states].join(" ") || "(always)",
+              condition,
               prop,
               before,
               after,
@@ -488,7 +493,7 @@ export function compareEntries(
       }
     }
   }
-  return { differences, ledger, cut: [...cut.values()], unproved: [...unproved] };
+  return { differences, ledger, cut: [...cut.values()], unproved: [...unproved], conditions: named };
 }
 
 // Structure: the file with its class sites blanked must read the same.
@@ -1186,7 +1191,7 @@ export function verify(context: VerifyContext, input: VerifyInput): VerifyReport
       const selector = matchedOf(rule);
       const key = classes ? `${selector}\u0000${classes.open}\u0000${Boolean(classes.hashed)}\u0000${classes.words.join(" ")}\u0000${(classes.modules ?? []).join(" ")}` : selector;
       let found = landings.get(key);
-      if (found === undefined) landings.set(key, (found = landOn(selector, place, classes, layout?.parents ?? new Map())));
+      if (found === undefined) landings.set(key, (found = landOn(selector, place, classes, layout?.parents ?? new Map(), layout?.beside)));
       return found;
     };
   };

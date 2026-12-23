@@ -1,0 +1,12 @@
+# The content page (Guide.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+migrate Guide.tsx: 3 sites proved
+migrate Guide.tsx:5 [dark] @media (width >= 64rem) :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 3 margin-bottom: 1.3333333em -> 8px
+migrate Guide.tsx:5 [light] @media (width >= 64rem) :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 3 margin-bottom: 1.3333333em -> 8px
+state Guide.tsx:13 <img> converted "rounded-xl"
+state Guide.tsx:3 <div> converted "prose lg:prose-lg"
+state Guide.tsx:4 <h2> converted "mt-0"
+state Guide.tsx:5 <p> converted "mb-2 text-sm"
+state Guide.tsx:8 <a> converted "font-bold"
+verify Guide.tsx: 3 sites proved
+verify Guide.tsx:5 [dark] @media (width >= 64rem) :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 3 margin-bottom: 1.3333333em -> 8px
+verify Guide.tsx:5 [light] @media (width >= 64rem) :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 3 margin-bottom: 1.3333333em -> 8px

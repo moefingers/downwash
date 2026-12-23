@@ -1,0 +1,14 @@
+# How the oracle reads each class of the plugin the pages use, one class a line (test/typography.test.ts sorts them).
+oracle dark:prose-invert: reads; 1 rules: 1 on the element, 0 past it, 0 with & inside, 0 without &; at none; states :where(.dark, .dark *)
+oracle dark:prose: reads; 46 rules: 2 on the element, 44 past it, 0 with & inside, 0 without &; at none; states :where(.dark, .dark *)
+oracle lead: unknown
+oracle lg:prose-lg: reads; 21 rules: 1 on the element, 20 past it, 0 with & inside, 0 without &; at @media (width >= 64rem); states none
+oracle md:prose-lg: reads; 21 rules: 1 on the element, 20 past it, 0 with & inside, 0 without &; at @media (width >= 48rem); states none
+oracle not-prose: unknown
+oracle prose-a:text-blue-600: reads; 1 rules: 0 on the element, 1 past it, 0 with & inside, 0 without &; at none; states none
+oracle prose-headings:font-semibold: reads; 1 rules: 0 on the element, 1 past it, 0 with & inside, 0 without &; at none; states none
+oracle prose-img:rounded-xl: reads; 1 rules: 0 on the element, 1 past it, 0 with & inside, 0 without &; at none; states none
+oracle prose-invert: reads; 1 rules: 1 on the element, 0 past it, 0 with & inside, 0 without &; at none; states none
+oracle prose-lg: reads; 21 rules: 1 on the element, 20 past it, 0 with & inside, 0 without &; at none; states none
+oracle prose-sm: reads; 15 rules: 1 on the element, 14 past it, 0 with & inside, 0 without &; at none; states none
+oracle prose: reads; 46 rules: 2 on the element, 44 past it, 0 with & inside, 0 without &; at none; states none

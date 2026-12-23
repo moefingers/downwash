@@ -96,7 +96,7 @@ const SHEETS: Record<string, string> = {
   ".element-rules-spread.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\na { color: green; }\n`,
   // A plugin, whose base styles no sheet here holds.
   ".element-rules-plugin.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@plugin "@example/forms";\n`,
-  // A utility whose nested rule writes no `&`, as a typography plugin's `prose` does: the class is refused, and held.
+  // A utility whose nested rule writes no `&`, as a typography plugin's `prose` does: a descendant's.
   ".element-rules-prose.tmp.css": `@layer theme, base, components, utilities;\n@import "tailwindcss";\n@utility prose {\n  color: red;\n  :where(p):not(:where([class~="not-prose"], [class~="not-prose"] *)) {\n    margin-top: 1rem;\n  }\n}\n`,
   // A sheet imported ahead of Tailwind, with a rule in the utilities layer: Tailwind's utilities come after it.
   ".element-rules-legacy.tmp.css": `@layer theme, base, components, utilities;\n@import "./.element-rules-legacy-part.tmp.css";\n@import "tailwindcss";\n`,
@@ -968,6 +968,327 @@ test("`*|class` is the class attribute, and `:nth-child(… of S)` holds S on th
   assert.deepEqual(aroundWords("&:nth-last-child(2 of :not(.hidden))"), ["hidden"]);
 });
 
+/**
+ * How a selector in a list is read on a p whose `font-bold` converts, by a sheet's `p:where(<selector>)` that beats the
+ * utility and loses to the Module: true where the change is said always, "open" where it's said under the selector, false
+ * where the rule is read as never holding there, and nothing is said. `@` stands for the p's className.
+ */
+const heldOn = (name: string) => {
+  let n = 0;
+  return (selector: string, markup: string): boolean | "open" => {
+    const own = `${name}${n++}`;
+    writeFileSync(file(`${own}.css`), `p:where(${selector}) {\n  font-weight: 900;\n}\n`);
+    const source = (head: string, className: string) =>
+      `import { cloneElement } from "react";\nimport { cn } from "./cn";\nimport clsx from "clsx";\nimport { Title, Box } from "./parts";\nimport "./${own}.css";\n${head}export const A = (on: boolean, children: unknown, rows: string[], className: string, rest: object) => ${markup.replace("@", className)};\n`;
+    const report = verify(context, {
+      file: file(`${own}.tsx`),
+      oldSource: source("", `className="font-bold"`),
+      newSource: source(`import styles from "./${own}.module.css";\n`, "className={styles.c0}"),
+      moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+      oldModuleCss: "",
+    });
+    const rows = report.differences.filter((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700");
+    if (rows.length === 0) return false;
+    return rows.some((row) => row.condition === "(always)") ? true : "open";
+  };
+};
+
+test("a complex selector in a list: its last compound is the element's own, and an ancestor is read where the file shows it", () => {
+  const held = heldOn("Ancestors");
+  const rows: [string, string, boolean | "open"][] = [
+    // The last compound isn't a p: never, whatever is around it.
+    ["thead th", "<article><p @>x</p></article>", false],
+    ["article code, h2 + ul", "<article><p @>x</p></article>", false],
+    // An ancestor the file shows, a parent or further up; a parent that isn't the one named.
+    ["article *", "<article><section><p @>x</p></section></article>", true],
+    ["article > section p", "<article><section><p @>x</p></section></article>", true],
+    ["figure > *", "<figure><p @>x</p></figure>", true],
+    ["figure > *", "<article><p @>x</p></article>", false],
+    ["figure > *", "<article>{rows.map((row) => <p key={row} @>x</p>)}</article>", false],
+    // One the file doesn't show may be past its root, or in a component between.
+    ["figure p", "<article><p @>x</p></article>", "open"],
+    ["figure > *", "<Box><p @>x</p></Box>", "open"],
+    ["figure > *", "<p @>x</p>", "open"],
+    // A script may give the page's body a class or an attribute.
+    ['[class~="night"] > *', "<body><p @>x</p></body>", "open"],
+    // An ancestor's classes: a word it's sure to have, one it hasn't, one a prop may bring, one its merging may drop.
+    ['[class~="quiet"] *', '<div className="quiet"><p @>x</p></div>', true],
+    ['[class~="quiet"] > *', '<div className="loud"><p @>x</p></div>', false],
+    ['[class~="quiet"] > *', "<div className={clsx('loud', className)}><p @>x</p></div>", "open"],
+    ['[class~="flex"] > *', '<div className={cn("flex", className)}><p @>x</p></div>', "open"],
+    ['[class~="flex"] > *', '<div className={clsx("flex", className)}><p @>x</p></div>', true],
+    ['[class~="flex"] > *', '<div className="flex" {...rest}><p @>x</p></div>', "open"],
+  ];
+  for (const [selector, markup, expected] of rows) assert.equal(held(selector, markup), expected, `${selector} on ${markup}`);
+});
+
+test("a complex selector in a list: a sibling is read where the file shows what's before the element", () => {
+  const held = heldOn("Siblings");
+  const rows: [string, string, boolean | "open"][] = [
+    ["h2 + *", "<article><h2>t</h2><p @>x</p></article>", true],
+    // Text isn't a sibling.
+    ["h2 + *", "<article><h2>t</h2> then <p @>x</p></article>", true],
+    ["h2 + *", "<article><h2>t</h2><hr /><p @>x</p></article>", false],
+    ["h2 ~ *", "<article><h2>t</h2><hr /><p @>x</p></article>", true],
+    ["h2 ~ *", "<article><hr /><p @>x</p><h2>t</h2></article>", false],
+    ["h2 + *", "<article><p @>x</p></article>", false],
+    // One that may not render, a component, what a caller passes, a list, and what's beside the file's root.
+    ["h2 + *", "<article>{on && <h2>t</h2>}<p @>x</p></article>", "open"],
+    ["h2 + *", "<article><h2>t</h2>{on && <hr />}<p @>x</p></article>", "open"],
+    ["h2 + *", "<article><Title /><p @>x</p></article>", "open"],
+    ["h2 ~ *", "<article>{children}<hr /><p @>x</p></article>", "open"],
+    ["p + *", "<article>{rows.map((row) => <p key={row} @>x</p>)}</article>", "open"],
+    ["h2 + *", "<><h2>t</h2><p @>x</p></>", "open"],
+  ];
+  for (const [selector, markup, expected] of rows) assert.equal(held(selector, markup), expected, `${selector} on ${markup}`);
+});
+
+test("a complex selector in a list: a sibling's classes are read as the file writes them, and any other attribute is open", () => {
+  const held = heldOn("Written");
+  const beside = (attributes: string) => `<article><hr ${attributes} /><p @>x</p></article>`;
+  const rows: [string, string, boolean | "open"][] = [
+    // The browser, React or a script may set any attribute, over what the file writes or where it writes none.
+    ['[data-state="open"] > *', '<section data-state="open"><p @>x</p></section>', "open"],
+    ['[data-state="open"] > *', '<section data-state="shut"><p @>x</p></section>', "open"],
+    ["#top > *", '<section id="top"><p @>x</p></section>', "open"],
+    ["section:not([hidden]) > *", "<section><p @>x</p></section>", "open"],
+    ['[data-state="open"] > *', "<section data-state={className}><p @>x</p></section>", "open"],
+    ['[data-state="open"] > *', "<section {...rest}><p @>x</p></section>", "open"],
+    ['[class~="quiet"] + *', beside('className="quiet"'), true],
+    ['[class~="quiet"] + *', beside('className="loud"'), false],
+    ['[class~="quiet"] + *', beside('className={clsx("loud", className)}'), "open"],
+    ['[class~="quiet"] + *', beside('className={on ? "quiet" : "loud"}'), "open"],
+    ['[class~="quiet"] ~ *', '<article><hr className="quiet" /><hr /><p @>x</p></article>', true],
+    ['[data-tone="low"] + *', beside('data-tone="low"'), "open"],
+    ['[data-tone="low"] + *', beside(""), "open"],
+    ['[data-tone="low"] + *', beside("{...rest}"), "open"],
+  ];
+  const wrong = rows.map(([selector, markup, expected]) => ({ selector, markup, expected, given: held(selector, markup) })).filter((row) => row.given !== row.expected);
+  assert.deepEqual(wrong, []);
+});
+
+test("an element a component or a call may wrap has whatever attributes and classes that gives it: each is open", () => {
+  const held = heldOn("Wrapped");
+  const inside = "<div><p @>x</p></div>";
+  const rows: [string, string, boolean | "open"][] = [
+    // A slot hands its child its own attributes and classes (`asChild`): straight in it, or through what it's written in.
+    ['[data-state="open"] > *', `<Box asChild>${inside}</Box>`, "open"],
+    ['[class~="active"] > *', `<Box className="active">${inside}</Box>`, "open"],
+    ['[data-state="open"] > *', `<Box><>{on && ${inside}}</></Box>`, "open"],
+    ['[data-state="open"] > *', "<Box>{rows.map((row) => <div key={row}><p @>x</p></div>)}</Box>", "open"],
+    ['[data-state="open"] > *', `<Box>{() => ${inside}}</Box>`, "open"],
+    ['[data-state="open"] > *', `<Box trigger={${inside}} />`, "open"],
+    ['[data-state="open"] > *', `{ const held = ${inside}; return <Box>{held}</Box>; }`, "open"],
+    ['[data-state="open"] > *', `{ const held = () => ${inside}; return <Box>{held()}</Box>; }`, "open"],
+    ['[data-state="open"] > *', `cloneElement(${inside}, { "data-state": "open" })`, "open"],
+    // What the element writes itself, the wrapper may write over.
+    ['[data-state="open"] > *', '<Box><div data-state="shut"><p @>x</p></div></Box>', "open"],
+    ['[data-state="shut"] > *', '<Box><div data-state="shut"><p @>x</p></div></Box>', "open"],
+    ['[class~="quiet"] > *', '<Box><div className="quiet"><p @>x</p></div></Box>', "open"],
+    // It may put more beside the children the element was written with, or something around them; its tag stays.
+    ["h2 + *", `<Box>${inside}</Box>`, "open"],
+    ["div > *", `<Box>${inside}</Box>`, "open"],
+    ["div > :first-child", "<Box><div><hr /><p @>x</p></div></Box>", "open"],
+    ["div *", `<Box>${inside}</Box>`, true],
+    // The element itself, in a selector with an element around it.
+    ['article [data-state="open"]', "<article><Box><p @>x</p></Box></article>", "open"],
+    // Controls: an element further in, one in a tag, and a component's root, which is handed only what it takes.
+    ['[class~="active"] > *', `<Box><section>${inside}</section></Box>`, false],
+    ['[class~="active"] > *', `<article>${inside}</article>`, false],
+    ['[class~="active"] > *', `{ const Row = () => ${inside}; return <Box><Row /></Box>; }`, false],
+    ['[class~="active"] > *', `{ const Row = () => ${inside}; const Fast = memo(Row); return <Box><Fast /></Box>; }`, false],
+    // A component's name read as a value may be called, and what it returns handed on.
+    ['[class~="active"] > *', `{ const Row = () => ${inside}; return <Box>{rows.map(Row)}</Box>; }`, "open"],
+    ['[class~="active"] > *', `{ const Row = () => ${inside}; return <Box render={Row} />; }`, "open"],
+    ['[class~="active"] > *', `{ const Row = () => ${inside}; const parts = { Row }; return <Box {...parts} />; }`, "open"],
+    // A custom element gives itself classes, and what it holds others beside it.
+    ['[class~="active"] > *', "<my-panel><p @>x</p></my-panel>", "open"],
+    ['[class~="active"] > *', '<div is="my-panel"><p @>x</p></div>', "open"],
+    ["my-panel > *", "<my-panel><p @>x</p></my-panel>", "open"],
+    ["h2 + *", "<my-panel><p @>x</p></my-panel>", "open"],
+    ["my-panel *", "<my-panel><p @>x</p></my-panel>", true],
+  ];
+  const wrong = rows.map(([selector, markup, expected]) => ({ selector, markup, expected, given: held(selector, markup) })).filter((row) => row.given !== row.expected);
+  assert.deepEqual(wrong, []);
+});
+
+test("a rule on what sits in an open trigger is said where the trigger's child is a tag of the page's own", () => {
+  writeFileSync(file("Menu.css"), `span:where([data-state="open"] > *) {\n  font-weight: 900;\n}\n`);
+  const source = (head: string, className: string) =>
+    `import { DropdownMenuTrigger } from "@example/menu";\nimport "./Menu.css";\n${head}export function Menu() {\n  return (\n    <DropdownMenuTrigger asChild>\n      <button>\n        <span ${className}>Menu</span>\n      </button>\n    </DropdownMenuTrigger>\n  );\n}\n`;
+  const report = verify(context, {
+    file: file("Menu.tsx"),
+    oldSource: source("", `className="font-bold"`),
+    newSource: source(`import styles from "./Menu.module.css";\n`, "className={styles.c0}"),
+    moduleCss: [".c0 {\n  font-weight: 700;\n}\n"],
+    oldModuleCss: "",
+  });
+  assert.ok(
+    report.differences.some((row) => row.prop === "font-weight" && row.before === "900" && row.after === "700" && /data-state="open"/.test(row.condition)),
+    JSON.stringify(report),
+  );
+});
+
+test("a rule in a list on an element around another is said where the browser or React sets what it tests", () => {
+  /** What verify says of a file whose one class site converts, beside a sheet of the project's. */
+  const changes = (name: string, sheet: string, markup: string, utility: string, css: string, prop: string) => {
+    writeFileSync(file(`${name}.css`), sheet);
+    const source = (head: string, className: string) =>
+      `import { save } from "./save";\nimport "./${name}.css";\n${head}export function ${name}() {\n  return ${markup.replace("@", className)};\n}\n`;
+    const report = verify(context, {
+      file: file(`${name}.tsx`),
+      oldSource: source("", `className="${utility}"`),
+      newSource: source(`import styles from "./${name}.module.css";\n`, "className={styles.c0}"),
+      moduleCss: [`.c0 {\n  ${css}\n}\n`],
+      oldModuleCss: "",
+    });
+    return report.differences.filter((row) => row.prop === prop && row.theme === "light").map((row) => `${row.before} -> ${row.after}`);
+  };
+  // The person opens a <details>, a script a <dialog>: neither is written open.
+  const heavy = (tag: string) => `${tag}:where([open] > *) {\n  font-weight: 900;\n}\n`;
+  assert.deepEqual(changes("Details", heavy("summary"), "<details><summary @>More</summary></details>", "font-bold", "font-weight: 700;", "font-weight"), ["900 -> 700"]);
+  assert.deepEqual(changes("Dialog", heavy("h2"), "<dialog><h2 @>Sure?</h2></dialog>", "font-bold", "font-weight: 700;", "font-weight"), ["900 -> 700"]);
+  // React writes a bare `aria-hidden` as "true".
+  assert.deepEqual(
+    changes("Glyph", `svg:where([aria-hidden="true"] > *) {\n  width: 1.5rem;\n}\n`, "<span aria-hidden><svg @ /></span>", "size-4", "width: 1rem;\n  height: 1rem;", "width"),
+    ["24px -> 16px"],
+  );
+  // A script gives the page's root and its body classes (a theme's).
+  assert.deepEqual(
+    changes("Night", "html:where(.night, main code) {\n  font-weight: 900;\n}\n", "<html @><body><main /></body></html>", "font-bold", "font-weight: 700;", "font-weight"),
+    ["900 -> 700"],
+  );
+  // It writes a hidden input first in a form whose action is a function.
+  assert.deepEqual(
+    changes("Fields", "label:where(form > * + *) {\n  margin-top: 1rem;\n}\n", "<form action={save}><label @>Name</label></form>", "mt-2", "margin-top: 0.5rem;", "margin-top"),
+    ["16px -> 8px"],
+  );
+});
+
+test("where React or the browser puts more beside an element, or it in something else, its place is open", () => {
+  const held = heldOn("Added");
+  const cell = "<tr><td><p @>x</p></td></tr>";
+  const rows: [string, string, boolean | "open"][] = [
+    // A form's hidden inputs come first in it, whatever its action: what's written before an element is still before it.
+    ["h2 + *", "<form><p @>x</p></form>", "open"],
+    ["h2 ~ *", "<form><hr /><p @>x</p></form>", "open"],
+    ["form > :first-child", "<form><p @>x</p></form>", "open"],
+    ["form > *", "<form><p @>x</p></form>", true],
+    ["h2 + *", "<form><h2>t</h2><p @>x</p></form>", true],
+    ["h2 + *", "<form><hr /><p @>x</p></form>", false],
+    ["h2 ~ *", "<form><h2>t</h2><hr /><p @>x</p></form>", true],
+    // So do a button's with an action of its own; an input's come right after it.
+    ["h2 + *", "<button formAction={rest}><p @>x</p></button>", "open"],
+    ["h2 + *", '<button type="button"><p @>x</p></button>', false],
+    ["input + *", '<div><input type="submit" formAction={rest} /><p @>x</p></div>', "open"],
+    ["input ~ *", '<div><input type="submit" formAction={rest} /><p @>x</p></div>', true],
+    ["input + *", '<div><input type="text" /><p @>x</p></div>', true],
+    // React's server render, the framework and a script put more in the page's body, before what's written there or after.
+    ["body > :first-child", "<html><body><p @>x</p></body></html>", "open"],
+    ["body > :not(:last-child)", "<html><body><p @>x</p></body></html>", "open"],
+    // The page's HTML puts a table's own rows in a tbody.
+    ["table > tr > td > *", `<table>${cell}</table>`, "open"],
+    ["table td > *", `<table>${cell}</table>`, true],
+    ["table > tbody > tr > td > *", `<table><tbody>${cell}</tbody></table>`, true],
+    // A select shows its chosen option's content a second time, elsewhere in it, or drops the tags in it.
+    ["option > *", "<select><option><p @>x</p></option></select>", "open"],
+    ["option *", "<select><option><p @>x</p></option></select>", "open"],
+    ["h2 + *", "<select><option><p @>x</p></option></select>", "open"],
+  ];
+  const wrong = rows.map(([selector, markup, expected]) => ({ selector, markup, expected, given: held(selector, markup) })).filter((row) => row.given !== row.expected);
+  assert.deepEqual(wrong, []);
+});
+
+test("a tag React moves to the page's head leaves the one before it next to the element", () => {
+  const held = heldOn("Hoisted");
+  const rows: [string, string, boolean | "open"][] = [
+    ...["<title>x</title>", '<meta name="x" />', '<link rel="icon" href="/x.png" />', '<style href="x" precedence="low" />', '<script async src="/x.js" />'].map(
+      (moved): [string, string, "open"] => ["h2 + *", `<article><h2>t</h2>${moved}<p @>x</p></article>`, "open"],
+    ),
+    // One that stays where it's written is the element's own sibling.
+    ["title + *", "<article><title>x</title><p @>x</p></article>", "open"],
+    ["article > :first-child", "<article><title>x</title><p @>x</p></article>", "open"],
+    // Controls: what's before it is no h2, and `~` counts one wherever it is.
+    ["h2 + *", "<article><hr /><title>x</title><p @>x</p></article>", false],
+    ["h2 ~ *", "<article><h2>t</h2><title>x</title><p @>x</p></article>", true],
+  ];
+  const wrong = rows.map(([selector, markup, expected]) => ({ selector, markup, expected, given: held(selector, markup) })).filter((row) => row.given !== row.expected);
+  assert.deepEqual(wrong, []);
+});
+
+test("a list with a complex selector: true where one is, false where each is, else open; an element a const holds is open", () => {
+  const held = heldOn("Lists");
+  const article = "<article><p @>x</p></article>";
+  assert.equal(held("thead th, article p", article), true);
+  assert.equal(held("thead th, hr + *", article), false);
+  assert.equal(held("thead th, figure p, hr + *", article), "open");
+  // `:not()` of each.
+  assert.equal(held(":not(article p)", article), false);
+  assert.equal(held(":not(:where(thead th, hr + *))", article), true);
+  assert.equal(held(":not(:where(thead th, figure p))", article), "open");
+  // The element a const holds may be handed to a component too.
+  assert.equal(held("article > *", "{ const text = <p @>x</p>; return <article>{text}<Box title={text} /></article>; }"), "open");
+  // So may its place be another one there.
+  assert.equal(held("article > p:last-child, blockquote > p:last-child", "{ const text = <p @>x</p>; return on ? <Box footer={text} /> : <article>{text}<hr /></article>; }"), "open");
+  assert.equal(held("article > p:last-child, blockquote > p:last-child", "<article><p @>x</p><hr /></article>"), false);
+});
+
+test("a list settled by the elements around stays a state where the rest of the selector holds only as the JSX writes it", () => {
+  type Shown = NonNullable<Parameters<typeof landOn>[1]>["element"];
+  const shown = (tag: string, attributes: Record<string, string> = {}) =>
+    ({ tag, intrinsic: true, closed: true, attributes: new Map(Object.entries(attributes)), spread: false, first: true, last: true, wrapped: false, shifts: false, inSelect: false }) as unknown as Shown;
+  const states = (selector: string) => {
+    const [parent, child] = [shown("details", { open: "" }), shown("p")];
+    const beside = {
+      parentOf: (element: Shown) => (element === child ? parent : undefined),
+      kidsOf: (element: Shown) => (element === parent ? [{ element: child, dynamic: false, repeated: false }] : []),
+      classesOf: () => ({ words: [], open: false }),
+    };
+    const landing = landOn(selector, { element: child, exact: true }, { words: [], open: false }, new Map([[child, [parent]]]), beside);
+    return landing && landing.states;
+  };
+  assert.deepEqual(states("details[open] > p:where(details *)"), [":where(details *)"]);
+  assert.deepEqual(states("details > p:where(details *)"), []);
+  assert.equal(states("details > p:where(figure > *)"), false);
+});
+
+test("beside a complex selector in a list, one on the element itself is never read as missing by what the page may change", () => {
+  const held = heldOn("Mixed");
+  const article = "<article><p @>x</p></article>";
+  const rows: [string, string, boolean | "open"][] = [
+    ['[aria-hidden="true"], figure > *', "<article><p aria-hidden @>x</p></article>", "open"],
+    ["figure > *, [data-open]", article, "open"],
+    [":not(:where([data-open], figure > *))", article, "open"],
+    // The longer one further in, in either's own list.
+    ['[aria-hidden="true"], :not(article *)', "<article><p aria-hidden @>x</p></article>", "open"],
+    ['[aria-hidden="true"], :is(:not(:is(article *)))', "<article><p aria-hidden @>x</p></article>", "open"],
+    [':not([aria-hidden="true"]):not(figure > *)', "<article><p aria-hidden @>x</p></article>", "open"],
+    ["h2, :not(article *)", article, false],
+    [":not(h2):not(figure > *)", article, true],
+    // Controls: a tag and a class settle it, and one that holds as written still does.
+    ["h2, figure > *", article, false],
+    ['[class~="loud"], figure > *', article, false],
+    ['[data-tone="low"], figure > *', '<article><p data-tone="low" @>x</p></article>', true],
+  ];
+  const wrong = rows.map(([selector, markup, expected]) => ({ selector, markup, expected, given: held(selector, markup) })).filter((row) => row.given !== row.expected);
+  assert.deepEqual(wrong, []);
+});
+
+test("a held rule on what follows a heading is compared with the p that follows one, and said nowhere else", () => {
+  const holding: typeof context = {
+    ...context,
+    config: { ...context.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("text-red-500") ? "held here" : undefined) },
+  };
+  const after = (before: string, name: string) =>
+    convert(`export const A = () => (\n  <article className="[&_p:where(h2+*)]:mt-0 text-red-500">\n    ${before}\n    <p className="mt-4">x</p>\n  </article>\n);\n`, name, holding).check();
+  // The held rule beat the p's own margin (0,1,1 to 0,1,0); the Module's beats it now.
+  const heading = after("<h2>t</h2>", "AfterHeading.tsx");
+  const rows = heading.differences.filter((row) => row.line === 4 && row.prop === "margin-top" && row.theme === "light");
+  assert.deepEqual(rows.map((row) => [row.condition, row.before, row.after]), [["(always)", "0", "16px"]], JSON.stringify(heading));
+  // Control: after a rule across the page, the held rule never applies.
+  assert.deepEqual(after("<hr />", "AfterRule.tsx").differences, []);
+});
+
 test("`[*|class~=\"w\"]` and `[|class~=\"w\"]` land as `.w` does", () => {
   const land = (selector: string, words: string[]) => landOn(selector, undefined, { words, open: false }, new Map());
   for (const selector of ['[*|class~="w"]', '[|class~="w"]', "[*|class~=w]"]) {
@@ -1161,14 +1482,22 @@ test("a held variant that styles an element by a selector this can't follow is s
 });
 
 test("a held utility's nested rule that writes no `&` styles only what its element holds: nothing is said around it", async () => {
-  // `prose` is refused, its nested `:where(p):not(…)` naming no class of its own; CSS nesting reads that rule as a
-  // descendant of the prose element. Converting the section above it and the aside beside it changes nothing it gives.
-  const prosed = await contextOn("test/.element-rules-prose.tmp.css");
+  // The nested `:where(p):not(…)` is a descendant of the prose element, as CSS nesting reads it. Converting the section
+  // above it and the aside beside it changes nothing it gives.
+  const plain = await contextOn("test/.element-rules-prose.tmp.css");
+  const prosed: typeof context = {
+    ...plain,
+    config: { ...plain.config, refuse: (node, sourceFile) => (node.getText(sourceFile).includes("prose") ? "held here" : undefined) },
+  };
   const source = `export const a = (\n  <section className="p-4">\n    <div className="prose">\n      <p>x</p>\n    </div>\n    <aside className="mt-2">y</aside>\n  </section>\n);\n`;
   const { draft, check } = convert(source, "Prosed.tsx", prosed);
-  assert.ok(draft.refused.some((row) => row.line === 3 && /doesn't name the class/.test(row.reason)), JSON.stringify(draft.refused));
+  assert.ok(draft.refused.some((row) => row.line === 3 && /held here/.test(row.reason)), JSON.stringify(draft.refused));
   const report = check();
   assert.ok(!report.unproved.some((row) => /can't follow/.test(row.reason)), JSON.stringify(report.unproved));
+  // Not held, it converts, its nested rule a descendant's in the Module too.
+  const converted = convert(source, "Prosed2.tsx", plain).draft;
+  assert.ok(!converted.refused.some((row) => row.line === 3), JSON.stringify(converted.refused));
+  assert.match(converted.moduleCss, /:where\(p\):not\(/);
 });
 
 test("a site whose Module class has no rule of its own isn't counted as changed", () => {

@@ -1,0 +1,32 @@
+# The held page (Changelog.tsx, Anchor.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+migrate Anchor.tsx: 0 sites proved
+migrate Changelog.tsx: 5 sites proved
+migrate Changelog.tsx:5 unread at <article> className="prose dark:prose-invert max-w-none!": reaches <Anchor> through 41 rules (12240a): margin-top, margin-bottom, color, font-size, line-height, text-decoration, font-weight, list-style-type, padding-inline-start, border-color, border-top-width, font-style, border-inline-start-width, border-inline-start-color, quotes, content, background-color, overflow-x, border-radius, padding-top, padding-inline-end, padding-bottom, border-width, padding, font-family, width, table-layout, border-bottom-width, border-bottom-color, vertical-align, text-align
+migrate Changelog.tsx:6 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 24px
+migrate Changelog.tsx:6 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 0 -> 24px
+migrate Changelog.tsx:6 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 24px
+migrate Changelog.tsx:6 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 0 -> 24px
+migrate Changelog.tsx:9 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 0
+migrate Changelog.tsx:9 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 1.25em -> 0
+migrate Changelog.tsx:9 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 0
+migrate Changelog.tsx:9 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 1.25em -> 0
+state Changelog.tsx:10 <div> converted "not-prose rounded-md border p-3"
+state Changelog.tsx:10 kept "not-prose"
+state Changelog.tsx:11 <p> converted "m-0 text-sm"
+state Changelog.tsx:15 <Anchor> converted "font-semibold"
+state Changelog.tsx:5 held "prose dark:prose-invert max-w-none!": max-w-none! uses !important
+state Changelog.tsx:6 <p> converted "my-6 text-lg"
+state Changelog.tsx:7 <h2> converted "text-2xl"
+state Changelog.tsx:8 <p> converted "mb-2"
+state Changelog.tsx:9 <p> converted "m-0"
+verify Anchor.tsx: 0 sites proved
+verify Changelog.tsx: 5 sites proved
+verify Changelog.tsx:5 unread at <article> className="prose dark:prose-invert max-w-none!": reaches <Anchor> through 41 rules (12240a): margin-top, margin-bottom, color, font-size, line-height, text-decoration, font-weight, list-style-type, padding-inline-start, border-color, border-top-width, font-style, border-inline-start-width, border-inline-start-color, quotes, content, background-color, overflow-x, border-radius, padding-top, padding-inline-end, padding-bottom, border-width, padding, font-family, width, table-layout, border-bottom-width, border-bottom-color, vertical-align, text-align
+verify Changelog.tsx:6 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 24px
+verify Changelog.tsx:6 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 0 -> 24px
+verify Changelog.tsx:6 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 24px
+verify Changelog.tsx:6 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 0 -> 24px
+verify Changelog.tsx:9 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 0
+verify Changelog.tsx:9 [dark] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 1.25em -> 0
+verify Changelog.tsx:9 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-bottom: 1.25em -> 0
+verify Changelog.tsx:9 [light] :not(:where([class~="not-prose"], [class~="not-prose"] *)) on <p>, reached from line 5 margin-top: 1.25em -> 0

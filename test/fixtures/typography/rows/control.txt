@@ -1,0 +1,7 @@
+# The control page (Card.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+state Card.tsx:3 <div> converted "rounded-xl border p-6 shadow-sm"
+state Card.tsx:4 <h3> converted "text-lg font-semibold"
+state Card.tsx:5 <p> converted "mt-2 text-sm text-gray-600"
+state Card.tsx:6 <a> converted "mt-4 inline-block text-sm font-medium text-blue-600"
+migrate Card.tsx: 4 sites proved
+verify Card.tsx: 4 sites proved

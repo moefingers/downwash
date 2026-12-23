@@ -5,10 +5,10 @@ import { createHash } from "node:crypto";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { readdirSync, readFileSync, type Dirent } from "node:fs";
 import type ts from "typescript";
-import { cascadeLonghands, conditionKey, conditionsOf, bySubject, type Condition, type Entry } from "../css/cascade.ts";
+import { cascadeLonghands, conditionKey, conditionsOf, bySubject, entrySpecificity, type Condition, type Entry } from "../css/cascade.ts";
 import { longhandsOf } from "../css/longhands.ts";
 import { combinations, hasOpaque, leavesOf, readSites, type Leaf, type Site } from "./sites.ts";
-import { combinations as heldTogether, downwashToken, iconToken, leftToBaseline, onBaseline, onNewTokens, orphans, ownProperties, writeRules, type TokenMap } from "./compose.ts";
+import { combinations as heldTogether, downwashToken, iconToken, isPast, leftToBaseline, onBaseline, onNewTokens, orphans, ownProperties, writeRules, type TokenMap } from "./compose.ts";
 import { entriesFor, type Oracle } from "./oracle.ts";
 import { classKind, fileClasses, matchesProp, moduleAt, sheetPath, type LedgerEntry, type MigrateConfig, type SharedRule } from "./config.ts";
 import { factorGroups, factorWith, type Block, type FactorGroup } from "./factor.ts";
@@ -166,6 +166,50 @@ export function sameEffect(a: Entry[], b: Entry[], baseline?: Record<string, str
 }
 
 /**
+ * Whether two printings of the same rules keep the order of those that may meet on one element past the site's: two
+ * subjects (`& h2 + *` and `& p`) of one weight that give a longhand two values, where the later wins. sameEffect
+ * compares one subject at a time.
+ */
+export function sameOrder(a: Entry[], b: Entry[]): boolean {
+  interface Row {
+    subject: string;
+    weight: number;
+    order: number;
+    text: string;
+  }
+  /** By longhand, then by subject and condition: the last rule that sets it. */
+  const lastOf = (entries: Entry[]) => {
+    const out = new Map<string, Map<string, Row>>();
+    entries.forEach((entry, order) => {
+      if (!isPast(entry.subject)) return;
+      const weight = entrySpecificity(entry);
+      const key = JSON.stringify([entry.subject, conditionKey(entry)]);
+      for (const decl of entry.decls) {
+        for (const longhand of longhandsOf(decl.prop)) {
+          const rows = out.get(longhand) ?? new Map<string, Row>();
+          rows.set(key, { subject: entry.subject, weight, order, text: `${decl.prop}: ${decl.value}` });
+          out.set(longhand, rows);
+        }
+      }
+    });
+    return out;
+  };
+  const right = lastOf(b);
+  for (const [longhand, rows] of lastOf(a)) {
+    const list = [...rows];
+    for (const [x, one] of list) {
+      for (const [y, two] of list) {
+        if (one.order >= two.order || one.subject === two.subject || one.weight !== two.weight || one.text === two.text) continue;
+        const first = right.get(longhand)?.get(x);
+        const second = right.get(longhand)?.get(y);
+        if (first && second && first.order > second.order) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Whether a shared Module's layer is below this file's, so wherever both speak, the file's rule wins
  * whatever order the chunks arrive in. Unlayered is above every layer, so an unlayered Module is below
  * nothing. A project with no layers leaves the order to its bundler, which puts a composed sheet first.
@@ -272,6 +316,7 @@ export function keepingProjectClasses(oracle: Oracle, project: Set<string>): Ora
     classCss: (token) => (theirs(token) ? null : oracle.classCss(token)),
     sorted: (tokens) => oracle.sorted(tokens.filter((token) => !theirs(token))),
     initial: (name) => oracle.initial(name),
+    composed: (name) => oracle.composed(name),
     theme: (name) => oracle.theme(name),
     merge: (classes) => oracle.merge(classes),
   };
@@ -687,7 +732,9 @@ export function translate(context: MigrateContext, file: string, source = readFi
     for (const site of read.sites) {
       if (refusals.has(site.id)) continue;
       for (const combo of combinations(site.tree) ?? []) {
-        if (!sameEffect(before(combo), after(combo), config.baseline)) return site.line;
+        const was = before(combo);
+        const is = after(combo);
+        if (!sameEffect(was, is, config.baseline) || !sameOrder(was, is)) return site.line;
       }
     }
     return null;

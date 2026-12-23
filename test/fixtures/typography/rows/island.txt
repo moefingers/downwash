@@ -1,0 +1,12 @@
+# The island page (Install.tsx): each class string's state and every proof row, one a line (test/typography.test.ts sorts them).
+migrate Install.tsx: 7 sites proved
+state Install.tsx:10 <figure> converted "not-prose my-8"
+state Install.tsx:10 kept "not-prose"
+state Install.tsx:11 <img> converted "rounded-lg"
+state Install.tsx:12 <figcaption> converted "mt-2 text-sm"
+state Install.tsx:3 <article> converted "prose prose-sm"
+state Install.tsx:6 <div> converted "not-prose flex gap-2"
+state Install.tsx:6 kept "not-prose"
+state Install.tsx:7 <button> converted "rounded-md bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white"
+state Install.tsx:8 <button> converted "rounded-md border px-3 py-1.5 text-sm"
+verify Install.tsx: 7 sites proved
